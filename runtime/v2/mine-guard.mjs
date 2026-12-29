@@ -165,6 +165,8 @@ export function makeMineGuard(pc,readMs,info){
         }
       }
       for(const tr of [tracks.L,tracks.R])for(const c of tr.slots[k]){
+        // An uncertain fan may not extend into even a soft mine detour.
+        if(c.kind==='slide'&&(w.soft||w.hard))c.guardWindow=true;
         const old=prior.get(c.j);
         const prev=old?.k===k-1?old.dx:0;
         const q=route(w,[c.x],c.l-c.x,c.r-c.x,prev);

@@ -1,3 +1,4 @@
+import {fanGuard,riseFromHold} from './fan-guard.mjs';
 import {coupledGrip} from './phrase-flow.mjs';
 import {steadyHalves} from './steady-halves.mjs';
 import {stackCue,stackPalm} from './air-stack.mjs';
@@ -144,6 +145,11 @@ export function allocateFlights(rows,airs,tracks,jobs,info,preview){
       }
     }
     if(info.airStack)owner=stackCue(g,tracks,k,lock,info)??owner;
+    if(info.followFlow&&!hasLong&&!lock&&ar.length===1&&!first.spring&&!first.fixed&&
+       !near.some(n=>n.ms-g.t<166&&n.kind==='hold')){
+      const own=riseFromHold(first,tracks,k,byId.get(first.n.parentId));
+      if(own){owner=own;first.heldRise=own;info.heldRises=(info.heldRises||0)+1}
+    }
     if(first.fixed)owner=first.fixed;
     else if(first.spring)owner=first.spring;
     if(!owner) owner=pref('L')<=pref('R')?'L':'R';
@@ -297,6 +303,7 @@ function badge(j,h){
 }
 export function shareGrips(tracks,info) {
   const {L,R}=tracks;
+  const guarding={};
   const last={L:{k:-1e4,x:4.6},R:{k:-1e4,x:11.4}};
   info.flowFrames=0;info.flowRelays=0;
   info.shared=0;info.relay=0;info.rebalance=0;info.openAir=0;
@@ -304,7 +311,7 @@ export function shareGrips(tracks,info) {
     if(!L.slots[k].length&&!R.slots[k].length)continue;
     L.center[k]=R.center[k]=0;
     const a=L.slots[k].concat(R.slots[k]);
-    const directed=info.followFlow&&coupledGrip(a,L,R,k,info);
+    const directed=info.followFlow&&(fanGuard(a,L,R,k,guarding,info)||coupledGrip(a,L,R,k,info));
     if(!directed&&(L.holdArm[k]||R.holdArm[k]))spreadSisters(a,info);
     if(!directed)layeredGrip(a,k,info);
     const laid=directed||((info.threeSheets||info.pulsePair||info.openCatch)&&steadyHalves(a,L,R,k,info))||(info.airStack&&stackPalm(a,L,R,k,info))||(info.rimPulse&&supportPulse(a,L,R,k,info))||
@@ -397,6 +404,11 @@ export function settleFlights(airs,tracks,preview,info){
   info.freeReleases=0;
   for(const a of airs){
     if(a.fixed||a.spring||a.sustain)continue;
+    // Only preserve the rise if an independent guard actually took over.
+    if(a.heldRise&&a.h===a.heldRise){
+       const rail=tracks[a.h==='L'?'R':'L'],pos=frame(a.t);
+       if(rail.slots[pos]?.some(c=>c.uncertain)&&!tracks[a.h].ground[pos+6])continue;
+    }
     const k=frame(a.t),down=a.n.airDir?.startsWith('down');
     const count=down?18:Math.min(17,preview);
     if(count<6)continue;

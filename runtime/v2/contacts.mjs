@@ -856,6 +856,7 @@ export function buildContactTimeline(pc,notes,plan) {
   info.edgeBrush=human&&plan.edgeBrush!==false;
   info.ribbonCross=info.followFlow&&plan.ribbonCross!==false;
   if(human)recognize(a,info);
+  if(typeof plan.inspectGeometry==='function')a.pressureBook=[];
   const duet=human?describeDuet(a,info):null;
   linkFlicks(jobs,info);
   rememberRails(jobs,info);
@@ -920,7 +921,7 @@ export function buildContactTimeline(pc,notes,plan) {
   guard?.finish(tracks);
   for(const tr of [tracks.L,tracks.R])shapeFingers(tr,ahead-radius);
   capMotion(tracks,Math.min(4,Math.max(0,preview-9)),info);
-  if(typeof plan.inspectGeometry==='function')plan.inspectGeometry({tracks,airs,jobs,info});
+  if(typeof plan.inspectGeometry==='function')plan.inspectGeometry({tracks,airs,jobs,info,pressureBook:a.pressureBook});
   const body=new Float64Array(n);
   body[0]=8;
   for(let k=1;k<n;k++)body[k]=body[k-1]+clamp(.015*(clamp((tracks.L.x[k]+tracks.R.x[k])*.5,5.8,10.2)-body[k-1]),-.045,.045);

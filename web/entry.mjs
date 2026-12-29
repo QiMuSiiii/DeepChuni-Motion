@@ -1,4 +1,4 @@
-const RELEASE="v3_h19";
+const RELEASE="v3_h20";
 import {compileChart} from './lexer.mjs';
 import {extractNoteFeatures} from '../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../runtime/v2/contacts.mjs';

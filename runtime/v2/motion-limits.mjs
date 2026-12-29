@@ -141,7 +141,7 @@ function effortBudget19() {
   return {radius, commit};
 }
 
-function wristStep(t,k,raw,lead,v,last,budget){
+function wristStep(t,k,raw,lead,v,last,budget,fast){
   const p=k-1,x=t.x[p],z=t.z[p],r=t.rock[p];
   const ground=!!t.ground[k];
   let want=raw.x[k],height=raw.z[k];
@@ -161,20 +161,25 @@ function wristStep(t,k,raw,lead,v,last,budget){
 
   const A=B.armDxChange;
   // The extra travel budget is for a short stroke, not a sustained pace.
-  let fast=0;
-  for(let b=p;b>0&&b>p-30;b--)fast+=+(Math.abs(t.x[b]-t.x[b-1])*unit>218.001);
   // A brief transfer off the deck is allowed to outrun a normal
   // swipe. Reserve a brake and enforce the rolling count also used
   // by the independent final-pose audit.
+  // A brief travelling pair may approach the existing free-flight
+  // speed. The acceleration, braking, one- and two-second budgets,
+  // finger-relative limits and the independent observer are unchanged.
   let peak=fast>=16?218:247;
-  if(!ground && fast<16 && Math.abs(want-x)>.65){
+  const extra=ground?!!t.waveFlight?.[k]:Math.abs(want-x)>.65;
+  // All excursions, including elevated ground swipes, spend the same
+  // impulse budget. Starting a third pulse is not a valid acceleration.
+  if(extra && fast<16){
     let impulses=0,lastSign=0;
     for(let b=Math.max(1,k-16);b<k;b++){
       const step=t.x[b]-t.x[b-1],sign=Math.abs(step)>.7?Math.sign(step):0;
       if(sign&&lastSign!==sign)impulses++;
       lastSign=sign;
     }
-    if(impulses<2||lastSign===Math.sign(want-x))peak=B.x;
+    if(impulses<2||(lastSign!==0&&lastSign===Math.sign(want-x)))
+      peak=ground?Math.min(277,B.x):B.x;
   }
   let L=Math.max(-peak,v-A);
   let H=Math.min(peak,v+A);
@@ -363,11 +368,11 @@ export function capMotion(tracks,lead,info){
     t.bones=t.fingers.map(()=>new Float32Array(9*n));
 
     let previous=Array(5).fill(null);
-    let v=0,last=0;const budget=effortBudget19();
+    let v=0,last=0,fast=0;const budget=effortBudget19();
 
     for(let k=0;k<n;k++){
       const p=Math.max(0,k-1);
-      const w=k?wristStep(t,k,raw,lead,v,last,budget):{
+      const w=k?wristStep(t,k,raw,lead,v,last,budget,fast):{
         x:raw.x[0],r:raw.r[0],z:Math.max(0,raw.z[0])
       };
       if(!Number.isFinite(w.x+w.r+w.z))
@@ -427,6 +432,10 @@ export function capMotion(tracks,lead,info){
         stats.liftCorrections++;
       if(t.ground[k]&&w.z>.012)stats.lateLandings++;
 
+      if(k){
+        fast+=+(Math.abs(t.x[k]-t.x[k-1])*unit>218.001);
+        if(k>30)fast-=+(Math.abs(t.x[k-30]-t.x[k-31])*unit>218.001);
+      }
       v=V.x;
       if(Math.abs(v)>.015*unit)last=v;
       previous=out;

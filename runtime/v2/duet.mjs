@@ -1,3 +1,4 @@
+import {linkedArc} from './orbit-path.mjs';
 import {pressureSections,crossFeeds} from './pressure-sections.mjs';
 import {splitFlicks,sideOf} from './split-flicks.mjs';
 // Bimanual gestures. Recognition uses onset time, extents and visible
@@ -29,6 +30,11 @@ function motor(tr,k,j,mode,x,row=0,shape=null){
  // A pad group has one motor command and one row. MCP separation is
  // maintained while neighbouring pads travel in the same direction.
  const z=tr.s,unit=j.duet?.unit??j.n.id+1;
+ if(j.n.kind==='flick'){
+   j.finalStroke20??={first:k,last:k,h:tr.h};
+   j.finalStroke20.first=Math.min(j.finalStroke20.first,k);
+   j.finalStroke20.last=Math.max(j.finalStroke20.last,k);
+ }
  const grip=shape??{ds:[1,2],xs:[x-z*.245,x+z*.245]};
  const {ds,xs}=grip;
  clear(tr,k);
@@ -137,7 +143,12 @@ export function describeDuet(a,info){
    while(ix<a.airs.length&&a.airs[ix].t<=r.t+.1){const u=a.airs[ix++];if(u.sustain)lock=Math.max(lock,u.n.endMs)}
    r.air=airAt.has(frame(r.t))||lock>r.t+.01;
  }
- const palms19=prescore(rows,stats);
+ const returns20=returnStroke20(a,rows,stats);
+ const railRuns20=railArc20(a,rows,stats);
+ const splits20=pairedRub20(rows,stats),repeat20=doubleFlick20(a,rows,stats);
+ repeat20.push(...airReturns20(a,rows,stats));
+ const pairs20=motorPairs20(a,rows,stats);
+ const palms19=prescore(rows,stats,a.pressureBook);
 
  const feeds=bridge19(a,rows,stats);
  const loops=turns19(a,rows,stats);
@@ -153,7 +164,7 @@ export function describeDuet(a,info){
  const relay19=rallies19(a,rows,rush,stats);
  const strikes=pulses(rows,stats);
  strikes.push(...bothAvailable(rows,stats));strikes.sort((a,b)=>a.k-b.k);
- return {sky,rows,stats,sweeps,rub,strikes,rush,sheets,twins,palms19,feeds,loops,gold,close19,cloth19,relay19};
+ return {returns20,railRuns20,splits20,repeat20,pairs20,sky,rows,stats,sweeps,rub,strikes,rush,sheets,twins,palms19,feeds,loops,gold,close19,cloth19,relay19};
 }
 export function performDuet(d,tr,a,lead){
  if(!d)return;
@@ -165,7 +176,7 @@ export function performDuet(d,tr,a,lead){
  for(const v of d.sheets)driveSheets(v,tr,lead);
  for(const v of d.twins)driveTwin(v,tr,lead);
  for(const v of d.sky)enactAir(v,tr,d.stats,lead);
- for(const p of d.palms19)fingerPulse(p,tr,lead);
+ for(const p of connectPress20(d.palms19,tr,d.stats))fingerPulse(p,tr,lead);
 
  for(const v of d.feeds)drawBridge19(v,tr,lead);
  for(const p of d.loops)drawTurn19(p,tr,lead);
@@ -173,6 +184,19 @@ export function performDuet(d,tr,a,lead){
  for(const v of d.close19)drawPosts19(v,tr,lead);
  for(const v of d.relay19)drawRally19(v,tr,lead);
  for(const v of d.cloth19)paintWrap19(v,tr,lead,d.stats);
+ drawPairs20(d.pairs20,tr,lead);
+ for(const p of d.splits20)pressRub20(p,tr,lead);
+ for(const p of d.repeat20)drawDouble20(p,tr,lead);
+ for(const v of d.railRuns20)drawArc20(v,tr,lead);
+ for(const p of d.returns20)drawReturn20(p,tr,lead);
+ const orbits=makeCircles20(a);
+ for(const env of orbits)if(env.prev)env.prev.next=env;
+ for(const env of orbits)circlePad20(env,tr,lead);
+ d.stats.orbitArcs=orbits.filter(x=>x.arc).length;
+ d.stats.orbits=orbits.filter(x=>x.done).length;
+ finishFlicks20(tr,a.jobs,d.stats);
+ keepRiseEnds(a,tr);
+ reassignSingles20(a,tr,lead,d.stats);
 }
 
 // One hand owns the curving sustain. The free hand reaches around it,
@@ -222,6 +246,72 @@ function traversals(rows,airs,stats){
  }
  return moves;
 }
+// Reconsider a late independent head only at the last in-strip sample.
+// Keep the original hand and the existing free-hand landing. The same
+// constant-width path test distinguishes a return from a level takeoff.
+function thinEnd(j,arm,free,k,rise=null){
+ const n=j.n,cut=time(k)+j.read,w=width(j);
+ if(j.read<175||k<1||k>=arm.n||k!==frame(n.endMs)||n.endMs>cut||j.h!==arm.h||
+    j.fork||w<1||w>6.01||!n.nodes?.length)return false;
+ if(arm.ground[k]||arm.forms[k]||arm.soft?.[k]||!freeGap19(arm,k,k+1,new Set())||
+    free.soft?.[k]||free.reserved?.[k]||free.holdArm?.[k]||free.returnArc?.[k])return false;
+ // Leave the normal two-frame lift before another independent attack.
+ for(let b=k+1;b<=k+2&&b<arm.n;b++){
+   if(arm.slots[b].some(c=>c.on&&c.j!==j)||arm.pads.some(p=>p[b]&&p[b].j!==j))return false;
+ }
+ const slot=free.slots[k][0],q=slot?.j;
+ if(free.slots[k].length!==1||!slot.on||slot.merged?.length||!tap(q)||q.duet||
+    q.h!==free.h||q.t>cut||!same(q.t,n.endMs)||q.group?.g?.length!==1||
+    q.sweep||q.stroke||q.run||q.follow||q.coast||q.rail)return false;
+ const [l,r]=spanAt(n,time(k),cut),end=n.nodes.at(-1);
+ if(end.ms>cut||!same(end.ms,n.endMs))return false;
+ // Adjacent half-open intervals are fine. Overlap is not an independent key.
+ const separate=free.s>0?q.n.l>=Math.max(r,end.r+1):q.n.r+1<=Math.min(l,end.l);
+ if(!separate||Math.abs(q.x-(l+r)/2)<2.85)return false;
+ if(arm.pads.some(p=>p[k-1]&&p[k-1].x>=q.n.l&&p[k-1].x<q.n.r+1))return false;
+ if(free.pads.some(p=>p[k-1]||p[k]&&p[k].j!==q)||
+    !free.pads.some(p=>p[k]?.j===q&&p[k].x>=q.n.l&&p[k].x<q.n.r+1))return false;
+ let x=center(n),d=0,turns=0,reach=0;
+ for(const p of n.nodes){
+   if(p.ms>cut||p.r+1-p.l!==w)return false;
+   const dx=Math.sign(center(p)-x);
+   if(dx&&d&&dx!==d)turns++;
+   if(dx)d=dx;
+   x=center(p);
+   reach=Math.max(reach,(center(n)-x)*arm.s);
+ }
+ if(reach<5.5||!arm.pads.some(p=>p[k-1]?.j===j&&p[k-1].x>=l&&p[k-1].x<r))return false;
+ const air=q.group.a??[];
+ if(!rise)return !air.length&&turns===1&&d===arm.s&&Math.abs(x-center(n))<w;
+ const before=n.nodes.at(-2);
+ return before&&before.ms<=time(k-1)&&before.l===end.l&&before.r===end.r&&
+   air.length===1&&air[0]===rise.n&&rise.h===arm.h&&turns===0&&
+   d===-arm.s&&same(l,end.l)&&same(r,end.r+1);
+}
+
+// A plateau into its own vertical AIR needs no new stroke. Retain the
+// already seated finger on an otherwise empty final frame, then release.
+function keepRiseEnds(a,tr){
+ const rises=new Map();
+ for(const u of a.airs)if(u.n.kind==='air'&&u.n.airDir==='up'&&!u.sustain)
+   rises.set(u.n.parentId,u);
+ if(!rises.size)return;
+ for(const j of a.jobs){
+   if(j.n.kind!=='slide'||j.duet||j.rail||j.coast||j.sweep||j.stroke||j.releaseAt||j.runOut||j.gateEnd)continue;
+   const rise=rises.get(j.n.id),k=frame(j.n.endMs);
+   if(!rise||j.stop!==k-1||!same(rise.t,j.n.endMs))continue;
+   const arm=tr[j.h];
+   if(!thinEnd(j,arm,tr[other(j.h)],k,rise))continue;
+   const [l,r]=spanAt(j.n,time(k),time(k)+j.read);
+   for(const p of arm.pads){
+     const prev=p[k-1];
+     if(prev?.j!==j||prev.x<l||prev.x>=r)continue;
+     p[k]={...prev,head:null};
+   }
+   arm.ground[k]=1;
+   arm.z[k]=0;
+ }
+}
 function drawTraverse(v,tr,lead){
  const {j,h,dir,side,at,exit,cut}=v,arm=tr[h],free=tr[other(h)],n=j.n,start=frame(j.t);
  const stop=Math.min(frame(n.endMs),arm.n-1);
@@ -235,7 +325,9 @@ function drawTraverse(v,tr,lead){
  const toward=k=>spanAt(n,time(k),time(k)+j.read);
  const endx=exit[0]?.x??0;
  for(let k=start;k<=stop;k++){
-   if(time(k)>cut&&tr.L.slots[k].concat(tr.R.slots[k]).some(c=>c.j!==j&&c.j.duet?.kind!=='assist'))break;
+   if(time(k)>cut&&tr.L.slots[k].concat(tr.R.slots[k]).some(c=>c.j!==j&&c.j.duet?.kind!=='assist')){
+     if(exit.length||!thinEnd(j,arm,free,k))break;
+   }
    const [l,r]=toward(k),x0=(l+r)*.5;
    let x=x0;
    if(k<=start+9&&r-l>3.7)x+=dir*Math.min(1.85,(r-l)*.32)*(1-(k-start)/10);
@@ -461,14 +553,26 @@ function pulses(g,stats){
     const h=ending.h,x=(ll+rr)*.5;
     if(Math.abs(x-anchor)>5.6&&Math.abs(x-reply)+2<Math.abs(x-anchor))score=h==='L'?-5:5;
   }
-  const start=score>=0?'L':'R';
+  const old=g[i-1]?.g[0],past=g[i-2]?.g[0];
+  // The single and double voices can cross to the opposite side. When
+  // the previous group leaves one palm stranded, preserve the rhythm
+  // instead of forcing the same wrist to jump on the next subdivision.
+  const split=two&&old?.duet?.kind==='cluster'&&past?.duet?.kind==='cluster'&&
+    old.h!==past.h&&Math.abs(a.before-gap)<2.6&&pair(g[i-1])!==pair(a)&&
+    pair(g[i-2])===pair(a)&&Math.abs(beat(g[i-1])-anchor)>gap*.104&&
+    Math.abs(beat(g[i-2])-anchor)<gap*.211;
+  const start=split?past.h:score>=0?'L':'R';
+  if(split&&!pair(a)){
+    const prev=out.at(-2);
+    if(prev&&prev.r===g[i-2]&&!prev.palm)prev.x+=Math.sign(anchor-prev.x)*Math.min(width(past)*.35,1.19);
+  }
   let b=i+2;
   while(b<g.length&&rowOK(b))b++;
   if(b-i<4)continue;
   let phase=0;
   for(let t=i;t<b;t++){
    const r=g[t],h=(t-i)%2?other(start):start;
-   const x=beat(r);
+   const x=beat(r)+(split&&t===i&&!pair(a)?Math.sign(beat(g[i-2])-anchor)*Math.min(width(a.g[0])*.36,1.25):0);
    if(t>i){
     const order=(h==='L'?-1:1)*(x-beat(g[t-1]));
     if(order<-1.6)stats.inverted++;
@@ -546,7 +650,7 @@ function drawBeats(group,tracks,lead){
 function rushing(rows,stats){
  const moves=[];let prev;
  for(let i=0;i<rows.length;i++){
-  const a=rows[i],candidate=r=>r&&!r.rails.length&&r.g.length===1&&!r.g[0].duet&&
+  const a=rows[i],candidate=r=>r&&!r.rails.length&&r.g.length===1&&!r.g[0].duet&&r.g[0].flow!=='circle'&&
    (tap(r.g[0])||r.g[0].n.kind==='flick');
   if(!candidate(a)||a.read<90||!candidate(rows[i+1])||a.after>67.1)continue;
   const j=a.g[0],dir=Math.sign(rows[i+1].g[0].x-j.x);
@@ -591,6 +695,16 @@ function rushing(rows,stats){
   const v={h,j,end,chain,dir,unit,flick};
   if(reset){
    v.release=next;
+   const after=rows[next.index+1],n=after?.g[0],gap=after?.t-next.t;
+   // The traversing hand is already at the next single's flank.
+   // The opposite palm should not leap back off a distant chord.
+   if(chain.length>=5&&next.g.length===2&&next.g.every(w=>w.n.isEx)&&
+     next.t-j.t<=j.read&&after&&after.t<=j.t+j.read&&after.g.length===1&&
+     !after.rails.length&&!after.air&&gap>=52&&gap<=100&&tap(n)&&!n.n.isEx&&
+     !n.duet&&width(n)>=2.8&&Math.abs(n.x-end.x)<5.2&&Math.abs(n.x-beat(next))>6.9){
+     lockShot(n,h,'receive',1,+(h==='L'),n.n.id+1);
+     v.second=after;
+   }
    const f=other(h);
    for(const u of next.g)lockShot(u,f,'receive',0,+(f==='L'),next.g[0].n.id+1);
   }
@@ -627,6 +741,10 @@ function driveRush(s,tr,lead){
  if(s.release){
   const r=s.release,b=other(h);
   drawBeats([{r,h:b,kind:'receive',rank:0,row:+(b==='L'),x:beat(r),palm:r.g.length>1,k:frame(r.t)}],tr,lead);
+  if(s.second){
+    const rr=s.second,p=rr.g[0],x=p.x+Math.sign(beat(r)-p.x)*Math.min(1,width(p)*.24);
+    drawBeats([{r:rr,h,kind:'receive',rank:1,row:+(h==='L'),x,palm:false,k:frame(rr.t)}],tr,lead);
+  }
  }
 }
 
@@ -651,9 +769,9 @@ function coupleFlicks(tracks,jobs,lead,stats){
     if(!ids.includes(a.j))ids.push(a.j);
     x+=a.x;chosen.push(p);
    }
-   if(ids.every(j=>j.duet?.kind==='return'||j.duet?.kind==='rush'))continue;
+   if(ids.every(j=>['return','rush','fullBlade'].includes(j.duet?.kind)))continue;
    const base=ids[0],a=arr[chosen[0]][k],f=tr.forms[k];
-   const current=tr.x[k],split=ids.length>1&&Math.max(...ids.map(j=>j.x))-Math.min(...ids.map(j=>j.x))>1.42;
+   const current=tr.x[k],wide=ids.length>1&&Math.max(...ids.map(j=>j.x))-Math.min(...ids.map(j=>j.x))>1.42;
    x=clamp(x/chosen.length,.46,15.54);
    // Keep a physically moving coupled blade. Lock it throughout its
    // series, including the touch at each new key.
@@ -661,7 +779,8 @@ function coupleFlicks(tracks,jobs,lead,stats){
    let ds,tipXs,wx;
    let unit=prior?.unit??a.unit??base.n.id+1;
    const deck=prior?.deck??+(a.v>.5),row=deck?.632:.38;
-   if(split){
+   const split=prior?prior.ds.length===4:wide;
+   if(split&&![1,2,3,4].some(i=>other.includes(i))){
      const cells=ids.slice().sort((a,b)=>a.x-b.x);
      const l=Math.min(...chosen.map(d=>arr[d][k].x)),r=Math.max(...chosen.map(d=>arr[d][k].x));
      const span=clamp((r-l)*.5,1.02,1.74);ds=[1,2,3,4];
@@ -672,10 +791,23 @@ function coupleFlicks(tracks,jobs,lead,stats){
      const tail=p+1;
      const rest=(root[p]+root[tail])*.5;
      const wx0=clamp(x-z*rest,.42,15.58);
-     let loss=(other.includes(p)?35:0)+(other.includes(tail)?35:0)+
-       Math.abs(current-wx0)+(p===3?.18:0)+
-       (prior&&prior.ds[0]!==p?12:0)-(chosen.includes(p)?1:0)-(chosen.includes(tail)?1:0);
+     if(split||other.includes(p)||other.includes(tail)||prior&&
+         (prior.ds[0]!==p||prior.ds.length!==2))continue;
+     let conflicts=0;
+     if(!prior)for(let u=k+1;u<=Math.min(base.stop,k+lead,k+9);u++)
+       for(const d of [p,tail])if(arr[d][u]&&arr[d][u].j.n.kind!=='flick')conflicts++;
+     let loss=conflicts*15+Math.abs(current-wx0)+(p===3?.18:0)-
+       (chosen.includes(p)?1:0)-(chosen.includes(tail)?1:0);
      if(loss<low){low=loss;ds=[p,tail];wx=wx0}
+    }
+    if(!ds){
+      // A bar or a different incoming action owns the old pair. Decline
+      // the infeasible contact instead of overwriting or rotating fingers.
+      for(const i of chosen)arr[i][k]=undefined;
+      tr.forms[k]=undefined;
+      tr.ground[k]=Number(other.length>0);
+      stats.busyFlickFrames=(stats.busyFlickFrames??0)+1;
+      continue;
     }
     tipXs=[x-z*.245,x+z*.245];
    }
@@ -899,13 +1031,36 @@ function bothAvailable(g,stats){
 
 // A separate motor action for every struck column. The two active
 // digits alternate in time, never issue a simultaneous spread command.
-function prescore(rows,stats){
+function prescore(rows,stats,book){
  const plan=[];
- for(const f of pressureSections(rows)){
+ const selected=pressureSections(rows);
+ // Distinct columns returning to the same four-key stations. Yellow
+ // outriggers need fresh strikes too if the next reds do not overlap.
+ // Keep this observation out of the red-only reference and its labels.
+ const used=new Set();
+ for(const f of selected)for(let i=f.start;i<=f.end;i++)used.add(i);
+ for(let i=0;i+4<rows.length;i++){
+   const r=rows[i],gap=r.after;
+   if(r.g.length!==2||!r.g.every(q=>q.n.isEx)||gap<52||gap>91||gap*4>r.read)continue;
+   const ok=(v,index)=>{
+     if(!v||v.air||used.has(v.index)||v.rails.length||v.g.length!==2||
+       (index&&Math.abs(v.before-gap)>1.8))return false;
+     const x=index%2?6:2;
+     return v.g.every((q,z)=>!q.duet&&tap(q)&&!!q.n.isEx===(index%2===0)&&
+       Math.abs(width(q)-4)<.51&&Math.abs(q.x-(z?16-x:x))<.65);
+   };
+   if(!rows.slice(i,i+5).every(ok))continue;
+   let end=i+4;while(ok(rows[end+1],end+1-i))end++;
+   selected.push({start:i,end,kind:'counter',dt:gap,wings:true});
+   for(let j=i;j<=end;j++)used.add(j);
+   i=end;
+ }
+ selected.sort((a,b)=>a.start-b.start);
+ for(const f of selected){
   const seq=rows.slice(f.start,f.end+1);
   const L=f.kind==='four'?f.g.slice(0,2):seq.map(x=>x.g[0]);
   const R=f.kind==='four'?f.g.slice(2):seq.map(x=>x.g[1]);
-  const pair={kind:f.kind};
+  const pair={kind:f.kind,a:f.start,b:f.end,d:f.dir,dt:f.dt,mixed:!!f.mixed};
   let ok=true;
   for(const [slot,js] of [L,R].entries()){
    const h=hands[slot],z=sign(h),pts=[];
@@ -922,11 +1077,19 @@ function prescore(rows,stats){
    }
    pair[h]=pts.sort((a,b)=>a.k-b.k);
   }
+  const second=plan.at(-1)?.mixed&&plan.at(-1).b+1===f.start&&f.kind==='four';
+  if(book&&!f.wings){
+    const ids=seq.flatMap(r=>r.g.map(j=>j.n.id));
+    if(second&&book.at(-1)?.kind===7){
+      book.at(-1).ids.push(...ids);book.at(-1).planned&&=ok;
+    }else book.push({kind:f.mixed?7:f.kind==='four'?1:2,planned:ok,ids});
+  }
   if(!ok)continue;
   for(const h of hands){
    for(const [idx,p] of pair[h].entries()){
     const j=p.j;
     lockShot(j,h,f.kind,idx,0,j.n.id+1);
+    if(f.mixed||second)j.pressIntro=true;
     j.beat=null;j.redPartner=null;j.flow='keyPress';j.fixed=h;
     j.role=j.entry.role='TAP';j.digit=p.digit;
     j.gateEnd=false;j.swoop=null;
@@ -935,6 +1098,42 @@ function prescore(rows,stats){
   plan.push(pair);stats[f.kind]=(stats[f.kind]||0)+1;
  }
  return plan;
+}
+// Two consecutive independent stairs can share stable neutral wrists.
+// Require both hands to be physically available over the entire join.
+function connectPress20(list,tr,stats){
+ const out=[];
+ for(const v of list){
+   const u=out.at(-1);
+   if(u?.kind!=='four'||v.kind!=='four'||u.b+1!==v.a||u.d!==v.d||
+      u.L.length!==2||Math.abs(v.dt-u.dt)>Math.max(3,.09*u.dt)){out.push(v);continue}
+   const z={kind:'four',L:[...u.L,...v.L],R:[...u.R,...v.R],a:u.a,b:v.b,d:u.d,dt:u.dt};
+   const total=z.L.concat(z.R).sort((a,b)=>a.k-b.k);
+   const head=total[0].j,tail=total.at(-1).j;
+   if(tail.t>head.t+head.read||Math.abs(total[4].j.t-total[3].j.t-u.dt)>Math.max(3,u.dt*.13)){
+      out.push(v);continue;
+   }
+   const owned=new Set(total.map(p=>p.j));
+   let ok=true;
+   const wrists={};
+   for(const h of hands){
+     const arm=tr[h],s=sign(h),seq=z[h];
+     let lo=.44,hi=15.56;
+     for(const {aim,digit}of seq){
+       const center=aim-s*(digit===1?-1.02:.34);
+       lo=Math.max(lo,center-.815);hi=Math.min(hi,center+.815);
+     }
+     if(lo>hi){ok=false;break}
+     wrists[h]=(lo+hi)/2;
+     for(let k=seq[0].k;k<=seq.at(-1).k;k++)if(arm.reserved?.[k]||arm.holdArm?.[k]||
+        arm.pads.some(p=>p[k]&&!owned.has(p[k].j))||arm.slots[k].some(p=>!owned.has(p.j))){ok=false;break}
+   }
+   if(!ok){out.push(v);continue}
+   for(const h of hands)for(const p of z[h])p.wx=wrists[h];
+   out[out.length-1]=z;
+   stats.joinedPress=(stats.joinedPress||0)+1;
+ }
+ return out;
 }
 function fingerPulse(pair,tr,lead){
  for(const h of hands){
@@ -1099,6 +1298,29 @@ function drawBridge19(v,tr,lead){
 }
 
 
+// After a FLICK return, the other hand may carry two SLIDEs across
+// the deck. Reserve only the isolated answer at their common release.
+function turnExitTap(tail,next,last,landing,arrive,airs,s){
+ if(!landing||arrive.length!==2||tail.g.length!==4||tail.rails.length||
+    last.n.kind!=='flick'||!next||next.t+75>tail.t+tail.read||
+    next.t-tail.t<235||next.g.length!==1||next.rails.length||next.air||next.after<75)return;
+ const j=next.g[0],cut=tail.t+tail.read;
+ if(!tap(j)||j.n.isEx||width(j)<2||width(j)>5||j.fixed||j.duet||j.flow||j.stroke||
+    j.sweep||j.follow||j.rail||j.fork||j.airSeat||j.run||j.coast||j.redPartner||
+    j.entry.gestureId||j.entry.gestures?.length||s*(j.x-8)<2||
+    Math.abs(j.x-last.x)>(next.t-tail.t-65)*.058)return;
+ for(const bar of arrive){
+   if(bar.n.kind!=='slide'||Math.abs(bar.n.endMs-next.t)>.1||
+      Math.abs(bar.x-landing.x)>1||s*(bar.x-8)<3)return;
+   const [l,r]=spanAt(bar.n,next.t,cut);
+   if(s>0?r>6||j.n.l-r<4:l<10||l-j.n.r-1<4)return;
+ }
+ // The station's down arrow is allowed. No borrowing from a live AIR.
+ if(airs.some(e=>e.t<=next.t+75&&(e.t>=tail.t-.01||
+    e.sustain&&e.n.endMs>tail.t+.01)&&!(Math.abs(e.t-tail.t)<.01&&
+    !e.sustain&&!e.spring&&e.n.parentId===landing.n.id&&e.n.airDir?.startsWith('down'))))return;
+ return j;
+}
 // Preserve the side which began a broad out-and-back stroke. A station
 // on the other side, or the lift ending in that station, is a separate job.
 function turns19(a,rows,stats){
@@ -1141,6 +1363,14 @@ function turns19(a,rows,stats){
   const tail=rows[i+chain.length-1],arrive=tail.g.filter(q=>life(q)&&Math.abs(q.x-first.x)>6&&q.n.endMs-q.t>80);
   const landing=tail.g.find(q=>q!==chain.at(-1)&&tap(q)&&Math.abs(q.x-first.x)>6);
   if(landing&&arrive.length){lay19(a,landing,y,'station');for(const bar of arrive)lay19(a,bar,y,'station')}
+  const answer=turnExitTap(tail,rows[i+chain.length],chain.at(-1),landing,arrive,a.airs,s);
+  if(answer){
+    assigned(answer,h,'turnExit',0,0);
+    const finger=h+'3';
+    Object.assign(answer.entry,{primaryFinger:finger,assistFinger:null,fingers:[finger],
+      strikes:[finger],shortBadge:finger,badgeText:finger});
+    stats.turnExits=(stats.turnExits??0)+1;
+  }
   result.push({chain,h,y,s,turns,paired,held,bearing,arrive,landing});
   i+=chain.length-2;
  }
@@ -1287,60 +1517,324 @@ function rallies19(a,rows,moves,stats){
  }
  stats.relays=plans.length;return plans;
 }
-function drawRally19(p,tr,lead){
- const {A,B,list,wind,reply}=p,prior={};
- if(wind){
-  const hand=tr[B],a=frame(wind[0].t),b=frame(wind.at(-1).t);
-  approach19(hand,a,wind[0].x,lead,.12);
-  stroke19(hand,wind,{low:B==='L',begin:a,end:b,path:(k,j,m)=>{
-   const next=wind[m+1];
-   const f=x=>8+(x.x-8)*.84;
-   return next?mix(f(j),f(next),(k-frame(j.t))/Math.max(1,frame(next.t)-frame(j.t))):f(j);
-  }});
-  prior[B]=b;
- }
- function over(h,start,x,low){
-  const arm=tr[h],end=prior[h];
-  if(end==null){
-   approach19(arm,start,x,lead,low?.138:-.086);return;
+import {IR as rallyIR20} from '../../air-physics/air-sensor-refined.mjs';
+import {limits as rallyLimits20} from './motion-limits.mjs';
+import {U_ROOT as rallyRoot20, ABD_CAP as rallyAbd20} from './digit-ik.mjs';
+
+const rallyUnit20=120*rallyIR20.pitch;
+const rallyAcc20=(rallyLimits20.armDxChange-.2)/rallyUnit20;
+
+// One monotone contact stroke. Brake while the two pads can still move
+// relative to the wrist. Use the actual number of intervals, not rounded ms.
+function rallyStroke20(a,b,n,peak,enter,leave){
+  if(n<1)return null;
+  const v=[],d=Math.sign(b-a);
+  let room=0;
+  for(let i=0;i<n;i++){
+    const step=Math.min(peak/rallyUnit20,enter+i*rallyAcc20,leave+(n-1-i)*rallyAcc20);
+    room+=step;
+    v.push(step);
   }
-  const z=arm.x[end],r=arm.rock[end],u0=Math.max(end,start-lead);
-  for(let k=u0+1;k<start;k++){
-    const v=(k-u0)/(start-u0);
-    clear(arm,k);
-    arm.x[k]=mix(z,x,v);arm.z[k]=.94*Math.sin(Math.PI*v);
-    arm.rock[k]=mix(r,low?.138:-.086,v);
-  }
- }
- for(const v of list){
-  const {h,dir,chain}=v,hand=tr[h],low=h==='L';
-  const start=frame(v.j.t),stop=frame(v.end.t),x1=v.j.x+dir*.51,x2=v.end.x-dir*.27;
-  over(h,start,x1+dir*.84,low);
-  for(const j of chain)label(j,h,'red',[2,3],+low,v.unit);
-  let m=0;
-  for(let k=start;k<=stop;k++){
-   while(m+1<chain.length&&frame(chain[m+1].t)<=k)m++;
-   const u=(k-start)/(stop-start);
-   aim19(hand,k,chain[m],'red',mix(x1,x2,u),low,dir*.865*(1-2*u),.317);
-  }
-  if(stop+1<hand.n){aim19(hand,stop+1,chain.at(-1),'red',x2+dir*.42,low,-dir*.865,.31)}
-  prior[h]=stop+1;
- }
- for(const {h,list:[cap,f,hold]}of reply){
-  const arm=tr[h],z=sign(h),low=h==='L';
-  const start=frame(cap.t),mid=frame(f.t),stop=frame(hold.t);
-  const x1=cap.x-z*Math.min(width(cap)*.31,1.14),x2=f.x-z*.35;
-  const x3=h==='L'?hold.n.l+.95:hold.n.r+.05;
-  over(h,start,x1-z*.55,low);
-  for(const [j,type]of [[cap,'join'],[f,'flick'],[hold,'glide']])label(j,h,type,[2,3],+low,cap.n.id+1);
-  for(let k=start;k<=stop+2;k++){
-   const x=k<=mid?mix(x1,x2,(k-start)/(mid-start)):mix(x2,x3,Math.min(1,(k-mid)/(stop-mid)));
-   const n=k<mid?cap:k<stop?f:hold;
-   aim19(arm,k,n,k<mid?'join':k<stop?'flick':'glide',x,low,z*mix(-.62,.62,Math.min(1,(k-start)/(stop-start))));
-  }
-  prior[h]=stop+2;
- }
+  if(!d||Math.abs(b-a)>room)return null;
+  const w=[a];
+  for(const step of v)w.push(w.at(-1)+step*(b-a)/room);
+  w[n]=b;
+  return w;
 }
+
+// Intersect both digit workspaces with each required onset. On wide
+// endpoints one real pad may carry the attack. Never reverse inside a run.
+function rallyPads20(arm,g,w){
+  const {jobs,start,half,turn,dir,exit}=g;
+  const n=w.length-1,lo=[],hi=[],minStep=[],maxStep=[],want=[];
+  const relative=(rallyLimits20.relX-.5)/rallyUnit20;
+  const world=(rallyLimits20.tip-.5)/rallyUnit20;
+  let m=0;
+  for(let i=0;i<=n;i++){
+    const k=start+i;
+    lo[i]=.341; hi[i]=15.659;
+    if(!(w[i]>=.441&&w[i]<=15.559))return null;
+    for(const f of [2,3]){
+      const center=w[i]+arm.s*(rallyRoot20[f]-(f===2?-half:half));
+      lo[i]=Math.max(lo[i],center-rallyAbd20[f]+.006);
+      hi[i]=Math.min(hi[i],center+rallyAbd20[f]-.006);
+    }
+    while(m+1<jobs.length&&frame(jobs[m+1].t)<=k)m++;
+    const j=jobs[m],q=jobs[m+1];
+    want[i]=q?mix(j.x,q.x,(k-frame(j.t))/Math.max(1,frame(q.t)-frame(j.t))):j.x;
+    if(exit&&m===2){
+      const [l,r]=spanAt(j.n,time(k),time(k)+j.read);
+      lo[i]=Math.max(lo[i],l+half+.035);
+      hi[i]=Math.min(hi[i],r-half-.035);
+    }
+    if(i){
+      const d=turn!=null&&k>turn?-dir:dir;
+      const dx=w[i]-w[i-1],flow=exit&&k>frame(jobs[2].t)?0:.024;
+      minStep[i]=Math.max(dx-relative,d>0?flow:-world);
+      maxStep[i]=Math.min(dx+relative,d<0?-flow:world);
+      if(minStep[i]>maxStep[i])return null;
+    }
+  }
+  for(const j of jobs){
+    const i=frame(j.t)-start;
+    // The union of the two pad intervals is connected for unit-width keys.
+    const margin=exit?.08:.045;
+    lo[i]=Math.max(lo[i],j.n.l+margin-half);
+    hi[i]=Math.min(hi[i],j.n.r+1-margin+half);
+    if(exit&&j===jobs[1]){
+      lo[i]=Math.max(lo[i],j.n.l+.28);
+      hi[i]=Math.min(hi[i],j.n.r+.72);
+    }
+  }
+  for(let i=n;i>=0;i--){
+    if(lo[i]>hi[i])return null;
+    if(i){
+      lo[i-1]=Math.max(lo[i-1],lo[i]-maxStep[i]);
+      hi[i-1]=Math.min(hi[i-1],hi[i]-minStep[i]);
+    }
+  }
+  const x=[clamp(want[0],lo[0],hi[0])];
+  for(let i=1;i<=n;i++){
+    const l=Math.max(lo[i],x[i-1]+minStep[i]),r=Math.min(hi[i],x[i-1]+maxStep[i]);
+    if(l>r+1e-8)return null;
+    x.push(clamp(want[i],l,r));
+  }
+  return x;
+}
+
+// Candidate positions are derived from live key widths and the shared
+// abduction interval. The wind keeps one unit and one short reversal.
+function* rallyChoices20(arm,g){
+  const {jobs,start,stop,turn,dir,exit,half}=g;
+  const first=jobs[0],last=jobs.at(-1),n=stop-start;
+  const reach=Math.min(...[2,3].map(i=>rallyAbd20[i]-Math.abs(Math.abs(rallyRoot20[i])-half)))-.012;
+  for(const peak of [217.5,237,246.5]){
+    for(const inset of (exit?[.52,.36]:[.38,.12,-.10,-half+.052])){
+      const offset=exit?Math.min(.79,reach):reach;
+      const edge=j=>Math.max(0,width(j)/2-inset)+offset;
+      const a=first.x+dir*edge(first);
+      let w;
+      if(turn!=null){
+        const pivot=jobs.find(j=>frame(j.t)===turn);
+        const b=pivot.x-dir*edge(pivot),c=last.x+dir*edge(last);
+        if(dir*(b-a)<=0||dir*(b-c)<=0)continue;
+        const out=rallyStroke20(a,b,turn-start,peak,.148,.09);
+        if(!out)continue;
+        for(const tail of [.148,.32,.54]){
+          const back=rallyStroke20(b,c,stop-turn,peak,.148,tail);
+          if(!back)continue;
+          w=out.concat(back.slice(1));
+          const x=rallyPads20(arm,g,w);
+          if(x)yield {w,x};
+        }
+        continue;
+      }
+      const b=last.x-dir*edge(last);
+      if(dir*(b-a)<=0)continue;
+      const count=exit?frame(last.t)-start:n;
+      w=rallyStroke20(a,b,count,peak,.148,.148);
+      if(!w)continue;
+      while(w.length<=n)w.push(b);
+      const x=rallyPads20(arm,g,w);
+      if(x)yield {w,x};
+    }
+  }
+}
+
+// Signed velocity envelopes keep the unavoidable old-direction travel.
+// At a reversal, use a real small step instead of relying on a zero frame
+// to reset the limiter's direction memory.
+function rallyFlight20(arm,base,g,w,peak,boundary=null){
+  const n=g.start-base,origin=boundary?.w.at(-1)??arm.x[base],distance=w[0]-origin;
+  if(n<1||!Number.isFinite(distance))return null;
+  const before=boundary?origin-boundary.w.at(-2):base?origin-arm.x[base-1]:0,after=w[1]-w[0];
+  const d=Math.sign(distance)||1,A=rallyAcc20;
+  let last=boundary?before:0;
+  for(let k=base;!boundary&&k>0;k--){
+    const u=arm.x[k]-arm.x[k-1];
+    if(Math.abs(u)>.015){last=u;break}
+  }
+  const lo=[],hi=[],z=[boundary?0:arm.z[base]],rock=[boundary?.rock??arm.rock?.[base]??0];
+  const Z=120*rallyIR20.zScale,Y=120*rallyIR20.depth;
+  for(let i=1;i<=n;i++){
+    const u=i/n;
+    rock.push(mix(rock[0],g.low?.132:-.081,smooth(u)));
+    const arch=.94*Math.sin(Math.PI*u);
+    z.push(Math.min((n-i)*rallyIR20.down/Z,z[0]+i*rallyIR20.up/Z,
+      Math.max(arch,z[0]*(1-u))));
+    const vy=(rock[i]-rock[i-1])*Y,vz=(z[i]-z[i-1])*Z;
+    if(Math.abs(vy)>rallyLimits20.y||vz>rallyIR20.up+1e-7||vz<-rallyIR20.down-1e-7)return null;
+    const r=Math.min(rallyLimits20.arm-.5,peak<=237?237.8:rallyLimits20.arm-.5);
+    if(vy*vy+vz*vz>=r*r)return null;
+    const v=Math.min(i===n?Math.min(peak,246.5):peak,
+      Math.sqrt(r*r-vy*vy-vz*vz))/rallyUnit20;
+    let l=Math.max(-v,d*before-i*A,d*after-(n+1-i)*A);
+    let h=Math.min(v,d*before+i*A,d*after+(n+1-i)*A);
+    if(i===1&&last*d<-.109)h=Math.min(h,.09);
+    if(i===n&&after*d<-.095)h=Math.min(h,.09);
+    // Do not add a counter-stroke just to use up time.
+    if(h>=0)l=Math.max(l,0);
+    lo.push(l); hi.push(h);
+  }
+  for(let i=1;i<n;i++){
+    lo[i]=Math.max(lo[i],lo[i-1]-A); hi[i]=Math.min(hi[i],hi[i-1]+A);
+  }
+  for(let i=n-2;i>=0;i--){
+    lo[i]=Math.max(lo[i],lo[i+1]-A); hi[i]=Math.min(hi[i],hi[i+1]+A);
+  }
+  let lower=0,upper=0;
+  for(let i=0;i<n;i++){
+    if(lo[i]>hi[i])return null;
+    lower+=lo[i];upper+=hi[i];
+  }
+  const len=Math.abs(distance);
+  if(len<lower||len>upper)return null;
+  const t=upper>lower?(len-lower)/(upper-lower):0,x=[origin];
+  for(let i=0;i<n;i++)x.push(x[i]+d*mix(lo[i],hi[i],t));
+  x[n]=w[0];
+  // Check both seams with the same memory. Target history is only an
+  // estimate until capMotion applies the real rolling and 3D budgets.
+  const path=x.concat(w.slice(1));
+  let prev=before;
+  for(let i=1;i<path.length;i++){
+    const v=path[i]-path[i-1];
+    if(Math.abs(v-prev)>A+1e-7||last>.109&&v<-.095||last<-.109&&v>.095)return null;
+    if(Math.abs(v)>.015)last=v;
+    prev=v;
+  }
+  return {x,z,rock};
+}
+
+// Use the pre-limit history only to rank reachable targets. The limiter has
+// the authoritative post-IK state and still owns every speed/effort limit.
+function rallyCost20(arm,base,flight,w){
+  const hot=[],u=rallyUnit20;
+  let count=0,run=0,cost=0;
+  for(let k=Math.max(1,base-29);k<=base;k++){
+    const v=Math.abs(arm.x[k]-arm.x[k-1])*u;
+    hot.push(+(v>218));count+=hot.at(-1);
+    run=v>238?run+1:0;
+  }
+  const x=flight.x.concat(w.slice(1));
+  for(let i=1;i<x.length;i++){
+    const v=Math.abs(x[i]-x[i-1])*u;
+    const speed=i<flight.x.length?Math.hypot(v,
+      (flight.z[i]-flight.z[i-1])*120*rallyIR20.zScale,
+      (flight.rock[i]-flight.rock[i-1])*120*rallyIR20.depth):v;
+    run=speed>238?run+1:0;
+    if(count>=16&&v>218||run>15)cost+=100;
+    cost+=Math.max(0,v-218)*.01+Math.max(0,speed-238)*.03;
+    hot.push(+(v>218)); count+=hot.at(-1);
+    if(hot.length>30)count-=hot.shift();
+  }
+  return cost;
+}
+
+function drawRally19(p,tr,lead){
+  const queues={L:[],R:[]};
+  function add(h,jobs,dir,unit,exit=false,turn=null){
+    const head=jobs[0],end=jobs.at(-1),start=frame(head.t);
+    const stop=frame(end.t)+(exit?2:0);
+    const visible=Math.ceil((end.t-head.read)*.12-1e-6);
+    queues[h].push({jobs,start,stop,dir,unit,exit,turn,visible,
+      low:h==='L',half:exit?.265:.317,owned:new Set(jobs)});
+  }
+  if(p.wind){
+    const jobs=p.wind,d=Math.sign(jobs[1].x-jobs[0].x);
+    const apex=jobs.reduce((a,b)=>d*(a.x-b.x)>=0?a:b);
+    add(p.B,jobs,d,jobs[0].duet.unit,false,frame(apex.t));
+  }
+  for(const v of p.list)add(v.h,v.chain,v.dir,v.unit);
+  for(const {h,list} of p.reply)add(h,list,-sign(h),list[0].n.id+1,true);
+
+  for(const h of hands){
+    const arm=tr[h],queue=queues[h];
+    let prior=null,heldUntil=-Infinity;
+    const choices=g=>g.options??=Array.from(rallyChoices20(arm,g));
+    const usable=g=>g.start>=0&&g.stop>g.start&&g.stop<arm.n&&
+      g.visible<=g.start&&freeGap19(arm,g.start,g.stop+1,g.owned);
+    // Previous bar jobs are never in this set, even for a later relay exit.
+    function gap(prev,g,b){
+      const allowed=new Set();
+      for(const j of [...(prev?.jobs??[]),...g.jobs])if(!life(j))allowed.add(j);
+      return freeGap19(arm,b+1,g.start,allowed);
+    }
+    for(let q=0;q<queue.length;q++){
+      const g=queue[q],prev=prior;
+      prior=g;
+      const {start,stop,low,jobs,exit}=g;
+      const blocked=time(start)<heldUntil;
+      if(exit)heldUntil=Math.max(heldUntil,jobs.at(-1).n.endMs);
+      if(blocked||!usable(g))continue;
+      let base=Math.max(0,start-lead,g.visible,prev?.stop??start-21);
+      if(!prev){
+        // Keep the nearest independent command as the actual boundary.
+        while(base<start&&!gap(null,g,base))base++;
+      }
+      if(base>=start||!gap(prev,g,base))continue;
+
+      // A visible following group can influence endpoint selection, never
+      // ownership. A later group outside the read horizon cannot vote.
+      const next=queue[q+1];
+      const preview=!exit&&next&&next.visible<=base&&next.start>stop&&
+        next.start-stop<=lead&&usable(next)&&gap(g,next,stop);
+      let best=null;
+      for(const option of choices(g)){
+        const {w,x}=option;
+        let future=0;
+        if(preview){
+          future=50;
+          const boundary={w,rock:low?.132:-.081};
+          for(const peak of [217.5,237,246.5,289]){
+            if(choices(next).some(o=>rallyFlight20(arm,stop,next,o.w,peak,boundary))){
+              future=(peak-217.5)*.1;break;
+            }
+          }
+        }
+        for(const peak of [217.5,237,246.5,289]){
+          const flight=rallyFlight20(arm,base,g,w,peak);
+          if(!flight)continue;
+          const cost=future+rallyCost20(arm,base,flight,w)+
+            .1*(Math.abs(x[0]-jobs[0].x)+Math.abs(x.at(-1)-jobs.at(-1).x));
+          if(!best||cost<best.cost)best={cost,flight,w,x};
+          if(peak<=237)break;
+        }
+      }
+      // Retain the already generated whole movement on conflict or failure.
+      if(!best)continue;
+      const {flight,w,x}=best;
+      arm.rock??=new Float64Array(arm.n);
+      for(let k=base+1;k<start;k++){
+        const i=k-base;
+        clear(arm,k);arm.forms[k]=undefined;
+        arm.x[k]=flight.x[i];arm.z[k]=flight.z[i];arm.rock[k]=flight.rock[i];
+      }
+      const mode=m=>exit?['join','flick','glide'][m]:'red';
+      jobs.forEach((j,m)=>label(j,h,mode(m),[2,3],+low,g.unit));
+      let m=0;
+      for(let k=start;k<=stop;k++){
+        while(m+1<jobs.length&&frame(jobs[m+1].t)<=k)m++;
+        const i=k-start;
+        aim19(arm,k,jobs[m],mode(m),x[i],low,w[i]-x[i],g.half);
+      }
+      // driveRush may already have drawn an extension. Release just that
+      // contiguous residue, never the next job or a continuing support.
+      if(!exit){
+        let v=w.at(-1)-w.at(-2);
+        for(let k=stop+1;k<arm.n&&k<=stop+6;k++){
+          if(!arm.pads.some(a=>a[k]&&g.owned.has(a[k].j))||
+             !freeGap19(arm,k,k+1,g.owned))break;
+          clear(arm,k);arm.forms[k]=undefined;
+          v=Math.sign(v)*Math.max(0,Math.abs(v)-rallyAcc20);
+          arm.x[k]=arm.x[k-1]+v;
+          arm.rock[k]=arm.rock[stop];
+          arm.z[k]=Math.min(.6,(k-stop)*.24);
+        }
+      }
+    }
+  }
+}
+
 
 // Three separated supports. The central HOLD and outer rails dictate
 // stationary wrist anchors. Inner taps are independent index strokes.
@@ -1518,7 +2012,7 @@ function paintWrap19(group,tr,lead,stats){
  const arm=tr[h],free=tr[y],k=frame(r.t);
  const start=k-(type==='cloth'?1:0),finish=k+5;
  const occupied=(a,j)=>a.pads.some(p=>p[j]&&p[j].j!==f&&p[j].j!==d&&!companion.includes(p[j].j));
- if(start<1||finish>=arm.n||[start,k,k+1,k+2,k+3,k+4].some(b=>occupied(arm,b))){
+ if(start<1||finish>=arm.n||[start,k,k+1,k+2,k+3,k+4,k+5].some(b=>occupied(arm,b))){
    stats.wipeConflicts=(stats.wipeConflicts??0)+1;return;
  }
  label(f,h,'flick',[2,3],0,f.n.id+1);
@@ -1587,4 +2081,890 @@ function freeGap19(arm,begin,end,owned){
       return false;
   }
   return true;
+}
+
+// Rows with two distinct contacts may be the END of one sweep and
+// the START of its successor. Resolve their clock before local four-key
+// decisions. The two contacts keep separate wrists throughout the seam.
+function motorPairs20(a,rows,stats){
+ const waves=[],stacks=[];
+ const rowOk=r=>r&&r.g.length&&!r.air&&!r.rails.length&&r.g.every(j=>!j.duet);
+ const one=r=>rowOk(r)&&r.g.length===1;
+ const sideSort=(r,d)=>r.g.slice().sort((u,v)=>d*(u.x-v.x));
+ const endOf=r=>rowOk(r)&&r.g.length===2&&Math.abs(r.g[0].x-r.g[1].x)>4.8;
+ const open=r=>endOf(r)&&r.g.every(tap);
+ function extend(i,d){
+   const A=rows[i];if(!open(A)||A.read<126)return;
+   const start=sideSort(A,d)[0],g=[start];
+   let index=i+1;
+   while(index<i+14&&one(rows[index])&&tap(rows[index].g[0])&&rows[index].t-A.t<=A.read){
+     g.push(rows[index].g[0]);index++;
+   }
+   const E=rows[index];
+   if(g.length<4||!endOf(E)||E.t>A.t+A.read)return;
+   const [next,tail]=sideSort(E,d);
+   if(!tap(tail)||!tap(next)&&!life(next))return;
+   g.push(tail);
+   const dur=E.t-A.t,dt=dur/(g.length-1),reach=d*(tail.x-start.x);
+   if(dt<13||dt>47||dur<119||dur>300||reach<6.6||reach>16||reach>(frame(E.t)-frame(A.t))*.825+1)return;
+   if(g[0].n.isEx!==g.at(-1).n.isEx||g.some(j=>j.n.isEx!==g[0].n.isEx||width(j)>3.2))return;
+   let last=start;
+   for(const j of g.slice(1)){
+     const dx=d*(j.x-last.x);
+     if(dx<.68||dx>3.75||Math.abs(j.t-last.t-dt)>Math.max(2,.17*dt))return;
+     last=j;
+   }
+   return {i,index,d,g,dt,dur,next};
+ }
+ for(let i=0;i<rows.length-1;i++){
+   if(!open(rows[i]))continue;
+   let parts=[];
+   // A red approach can be admitted from the visible first two
+   // strokes and the beginning of the next red sequence alone.
+   for(const d of [1,-1]){
+     const ex=extend(i,d);if(!ex||!ex.g[0].n.isEx||ex.g.length<5||i<3)continue;
+     const fourth=sideSort(rows[i],d)[1],rise=rows.slice(i-3,i);
+     if(!rise.every(one)||!tap(fourth)||fourth.n.isEx)continue;
+     const g=rise.map(r=>r.g[0]);g.push(fourth);
+     const t=g[0].t,dur=fourth.t-t,dt=dur/3;
+     const next=rows[ex.index+1],second=ex.next;
+     if(!one(next)||next.t>t+g[0].read||!tap(second)||second.n.isEx||
+       !tap(next.g[0])||next.g[0].n.isEx||next.t-second.t>ex.dt+1.5||
+       (next.g[0].x-second.x)*d<.75||Math.abs(second.x-g[0].x)>3.25||
+       dt>59||dt<ex.dt+2||Math.abs(dur-ex.dur)>.125*dur||
+       g.some((n,b)=>!tap(n)||n.n.isEx||width(n)>2.5||Math.abs(n.t-t-b*dt)>2.2||
+       (b&&((n.x-g[b-1].x)*d<.81||(n.x-g[b-1].x)*d>3.18))))continue;
+     parts=[{g,i:i-3,index:i,d,dt,dur},ex];break;
+   }
+   const visibleEntrance=parts.length>0;
+   for(const d of [1,-1]){
+     if(visibleEntrance)break;
+     const first=extend(i,d);if(!first)continue;
+     const second=extend(first.index,d);
+     if(!second||Math.abs(second.dur-first.dur)>first.dur*.175||
+        rows[second.index].t>rows[i].t+rows[i].read||
+        (first.g[0].n.isEx===second.g[0].n.isEx&&
+           (first.g.length<6||second.g.length<6||first.dt>44||second.dt>44)))continue;
+     parts=[first,second];break;
+   }
+   if(!parts.length)continue;
+   const d=parts[0].d, prior=rows[i-1];
+   // A leading group of exactly four plain reds is only attached when
+   // its last member is simultaneous with the next EX sweep and the
+   // next visible group continues the same faster clock.
+   if(!visibleEntrance&&one(prior)&&tap(prior.g[0])){
+     const g=[sideSort(rows[i],d)[1]];
+     for(let k=i-1;k>=Math.max(i-11,0);k--){
+       const b=rows[k];
+       if(!one(b)||!tap(b.g[0])||b.g[0].n.isEx!==g[0].n.isEx)break;
+       const step=d*(g[0].x-b.g[0].x);
+       if(step<.8||step>3.22||width(b.g[0])>2.5||g[0].t-b.t>59)break;
+       g.unshift(b.g[0]);
+     }
+     const dur=g.at(-1).t-g[0].t,dt=dur/Math.max(1,g.length-1);
+     if(g.length>=4&&Math.abs(dur-parts[0].dur)<.13*dur&&
+       (g.length===4&&!g[0].n.isEx&&dt>parts[0].dt||g.length>4&&dt<=55)&&
+       parts[1].g.at(-1).t<=g[0].t+g[0].read&&
+       g.at(-1).n.isEx!==parts[0].g[0].n.isEx&&parts[0].g.at(-1).t<=g[0].t+g[0].read&&
+       g.every((j,k)=>Math.abs(j.t-g[0].t-k*dt)<=3)){
+       parts.unshift({g,i:i-g.length+1,index:i,d,dt,dur});
+     }
+   }
+   while(true){
+     const prev=parts.at(-1),q=extend(prev.index,d);
+     if(!q||Math.abs(prev.dur-q.dur)>prev.dur*.18||(q.g[0].n.isEx===prev.g[0].n.isEx&&(q.g.length<6||q.dt>44))||
+       Math.abs(q.g[0].x-prev.g[0].x)>3.2)break;
+     parts.push(q);
+   }
+   // A visible preceding red group establishes the entry phase; later
+   // groups may only alternate. A long strip at the exit belongs to the
+   // returning wrist, even if the sweep just passed its starting side.
+   let h=d===1?'L':'R';
+   if(parts[0].g[0].n.isEx)h=other(h);
+   for(const v of parts){
+     v.h=h;v.u=v.g[0].n.id+1;
+     for(const [n,j]of v.g.entries())lay19(a,j,h,'wave',v.u,n);
+     h=other(h);
+   }
+   const tail=parts.at(-1),bar=tail.next;
+   if(life(bar)){
+     // Existing long-body planning must survive a tied sweep ending.
+     // The rendering below only seats the first few frames.
+     if(bar.h!==h)bar.h=bar.entry.hand=bar.owner=bar.fixed=h;
+     tail.root={bar,h};
+   }
+   waves.push(parts);i=tail.index;
+ }
+ // Alternating heads with a pair of short, overlapping HOLDs. A single
+ // hand covers the entire common support. The other performs the FLICK
+ // chain without lifting or changing its two fingers until the last key.
+ function run(k){
+    const a=rows[k];
+    if(!one(a)||!tap(a.g[0])||!a.g[0].n.isEx||Math.abs(a.g[0].x-8)<2.1)return;
+    const g=[a.g[0]],d=Math.sign(8-g[0].x);
+    let i=k+1;
+    for(;i<=k+8;i++){
+      const b=rows[i];
+      if(!one(b)||b.g[0].n.kind!=='flick'||b.t-a.t>a.read)break;
+      const j=b.g[0],last=g.at(-1),dx=d*(j.x-last.x);
+      if(dx<1.1||dx>4.35||j.t-last.t>64||j.t-last.t<26)break;
+      g.push(j);
+    }
+    if(g.length<4||d*(g.at(-1).x-8)<2.15)return;
+    const last=g.at(-1),dt=(last.t-g[0].t)/(g.length-1);
+    if(g.some((j,u)=>Math.abs(j.t-g[0].t-u*dt)>4.1))return;
+    return {k,g,d,end:i,dt};
+ }
+ for(let k=0;k<rows.length-4;k++){
+   const p=run(k);if(!p)continue;
+   const v=rows[p.end],s=p.g[0];
+   // If the only next job is a HOLD back at the entry edge, give the
+   // entire FLICK to the opposite arm. The near arm can now arrive from
+   // a preceding ribbon in the full sweep duration rather than one gap.
+   if(one(v)&&v.t<=s.t+s.read&&v.g[0].n.kind==='hold'&&Math.abs(v.t-p.g.at(-1).t-p.dt)<4.4&&
+       p.d*(v.g[0].x-8)<-2.55&&Math.abs(v.g[0].x-s.x)<=2.65&&
+       p.g.length>=5&&Math.abs(p.g.at(-1).x-s.x)>9.5){
+      const held=v.g[0],h=p.d>0?'R':'L',support=other(h);
+      const prior=rows[k-1],first=p.g[0];
+      if(!prior||prior.t>first.t-142||a.airs.some(e=>e.t>first.t-132&&e.t<=v.t+.01||
+         e.t<=first.t-132&&e.sustain&&e.n.endMs>first.t-125))continue;
+      const blocked=rows.slice(0,k).some(r=>r.g.some(j=>j.h===h&&life(j)&&j.n.endMs>s.t-142));
+      if(blocked)continue;
+      p.h=h;p.support=support;p.center=held.x;p.single=held;p.prev=null;
+      for(const [n,j]of p.g.entries())lay19(a,j,h,'fullBlade',s.n.id+1,n);
+      held.h=held.fixed=held.owner=held.entry.hand=support;
+      for(let y=p.end+1;y<=p.end+4;y++){
+        const t=rows[y];
+        if(!t||t.air||t.g.length!==1||t.t>Math.min(v.t+held.read,v.t+250)||t.t>=held.n.endMs-8||
+           t.rails.some(z=>z.h===h)||t.g[0].duet||!tap(t.g[0])||
+           p.d*(t.g[0].x-held.x)<3.65||t.g[0].flow||t.g[0].stroke)break;
+        const j=t.g[0];j.owner=j.h=j.fixed=j.entry.hand=h;j.beat='join';
+      }
+      stacks.push(p);k=p.end;continue;
+   }
+   if(!rowOk(v)||v.g.length!==2||v.t>s.t+s.read||
+      !v.g.every(j=>j.n.kind==='hold'&&j.n.endMs-j.t>=46&&j.n.endMs-j.t<=156&&j.n.endMs<=s.t+s.read)||
+      Math.abs(v.g[0].n.endMs-v.g[1].n.endMs)>.4||
+      Math.abs(v.t-p.g.at(-1).t-p.dt)>4.4)continue;
+   const a1=v.g[0],b1=v.g[1],l=Math.max(a1.n.l,b1.n.l),r=Math.min(a1.n.r,b1.n.r)+1;
+   if(r-l<1.76||Math.abs(a1.x-b1.x)<.65||p.d*((l+r)/2-8)>-2.4||Math.abs((l+r)/2-s.x)>2.1)continue;
+   const t0=s.t,after=rows[p.end+1];
+   if(!after||!rowOk(after)||Math.abs(after.t-a1.n.endMs)>4.1||
+      after.t>t0+s.read||after.g.length!==1||!tap(after.g[0])||!after.g[0].n.isEx||
+      p.d*(after.g[0].x-8)<1.45)continue;
+   const prev=stacks.at(-1);
+   const linked=prev&&!prev.single&&prev.end+1===k&&prev.d===-p.d;
+   const h=linked?prev.h:p.d===1?'L':'R', support=other(h);
+   p.h=h;p.lock=v.g;p.center=(l+r)/2;p.support=support;
+   for(const [n,j]of p.g.entries())lay19(a,j,h,'fullBlade',s.n.id+1,n);
+   for(const [n,j]of p.lock.entries())lay19(a,j,support,'catchStack',p.lock[0].n.id+1,n);
+   p.prev=linked?prev:null;stacks.push(p);k=p.end;
+ }
+ // The last sweep may end with a single clap rather than a HOLD pair.
+ for(const prev of [...stacks]){
+   if(prev.single)continue;
+   const cur=run(prev.end+1);if(!cur||cur.d!==-prev.d)continue;
+   const post=rows[cur.end];
+   if(!post||post.g.length>2||post.g.length===2&&post.g[1].n.l-post.g[0].n.r>2.81||
+      post.air&&!a.airs.some(e=>Math.abs(e.t-post.t)<.01&&post.g.some(j=>j.n.id===e.n.parentId)&&e.n.kind==='air')||
+      post.t>cur.g[0].t+cur.g[0].read||!post.g.every(j=>tap(j)&&!j.duet)||post.rails.length||
+      post.g.some(j=>cur.d*(j.x-8)>-1.1)||post.t-cur.g.at(-1).t>128)continue;
+   cur.prev=prev;cur.h=prev.h;
+   for(const [n,j]of cur.g.entries())lay19(a,j,cur.h,'fullBlade',cur.g[0].n.id+1,n);
+   for(const [n,j]of post.g.entries())lay19(a,j,prev.support,'catchBeat',post.g[0].n.id+1,n);
+   cur.support=prev.support;cur.hit=post;cur.center=beat(post);stacks.push(cur);
+ }
+ stats.overlapSweeps=waves.reduce((s,x)=>s+x.length,0);
+ stats.stackedArrivals=stacks.filter(p=>p.lock).length;
+ stats.cornerCatch=stacks.filter(p=>p.single).length;
+ return {waves,stacks:stacks.sort((a,b)=>a.k-b.k)};
+}
+
+// Bridge above the deck, leaving the contact positions intact. A complete
+// sweep has one downstroke. New targets are still projected by capMotion.
+function drawPairs20({waves,stacks},tr,lead){
+ const join=(arm,previous,k,x,low,owned,held=false)=>{
+   const b=previous!=null?Math.max(previous,k-lead-1):null;
+   if(b==null){approach19(arm,k,x,lead,low?.132:-.081);return}
+   if(k<=b+1)return;
+   const z=arm.x[b],dep=arm.rock[b],end=low?.132:-.081;
+   for(let i=b+1;i<k;i++){
+     if(arm.pads.some(p=>p[i]&&!owned.has(p[i].j)))continue;
+     const u=(i-b)/(k-b);
+     // Almost constant velocity in the free part, small braking arcs at
+     // each seam. Keep the spatial projection continuous before contact.
+     const v=.80*u+.20*smooth(u);
+     clear(arm,i);arm.forms[i]=undefined;
+     arm.x[i]=mix(z,x,v);arm.z[i]=(held?.63:1.28)*Math.sin(u*Math.PI);
+     arm.rock[i]=mix(dep,end,v);
+   }
+ };
+ const freeTail=(arm,k,d,owned)=>{
+   const anchor=arm.x[k];
+   for(let u=1;u<=Math.min(5,lead)&&k+u<arm.n;u++){
+     const t=k+u;
+     if(arm.reserved?.[t]||arm.pads.some(p=>p[t]&&!owned.has(p[t].j)))break;
+     if(arm.pads.some(p=>p[t])){clear(arm,t);arm.forms[t]=undefined}
+     if(arm.ground[t])break;
+     arm.x[t]=mix(anchor+d*.18,arm.x[t],smooth(u/6));
+   }
+ };
+ for(const group of waves){
+   const owned=new Set(group.flatMap(x=>x.g)),prev={};
+   for(const [vi,v] of group.entries()){
+     const {h,g,d}=v,first=g[0],last=g.at(-1);
+     const low=h==='L',arm=tr[h];
+     const k0=frame(first.t),k1=frame(last.t);
+     const reach=Math.abs(last.x-first.x),span=k1-k0;
+     const extra=clamp((reach-.57*span)/2,.17,.78);
+     const x0=first.x+d*(first.n.isEx||v.dt<26?Math.min(.35,width(first)*.23):-Math.min(.54,width(first)*.235));
+     const x1=last.x-d*Math.min(.27,width(last)*.24);
+     // A chained wave is carried by alternate wrists. End the red stroke
+     // on its last band when the other hand starts its traversal. Keep
+     // the peel and return inside this hand's visible recovery interval.
+     const follow=group[vi+1],receive=follow?.next;
+     const rapid=reach/span>.56&&g.length>=6&&first.read>=last.t-first.t;
+     const returning=rapid&&receive&&receive.t<=first.t+first.read&&
+       follow.d===d&&follow.h!==h&&receive.t-last.t<=208&&
+       d*(last.x-receive.x)>7&&follow.g[0].t===last.t;
+     const extension=returning?0:clamp(Math.ceil((reach-.602*span-.35)/.625),0,5);
+     const start=x0+d*extra;
+     if(rapid){
+       arm.waveFlight??=new Uint8Array(arm.n);
+       arm.waveFlight.fill(1,k0,Math.min(arm.n,k1+1));
+     }
+     join(arm,prev[h],k0,start,low,owned);
+     let j=0;
+     for(const q of g)label(q,h,'red',[2,3],+low,v.u);
+     for(let k=k0;k<=k1;k++){
+       while(j+1<g.length&&frame(g[j+1].t)<=k)j++;
+       const u=returning?Math.min(1,(k-k0)/(span-1)):(k-k0)/span;
+       const x=mix(x0,x1,u);
+       aim19(arm,k,g[j],'red',x,low,d*extra*(1-2*u),.30);
+     }
+     let done=k1;
+     for(let k=k1+1;k<=k1+extension&&k<arm.n;k++){
+       if(arm.reserved?.[k]||arm.pads.some(p=>p[k]&&!owned.has(p[k].j)))break;
+       aim19(arm,k,last,'red',last.x+d*Math.min(.15,width(last)*.12),low,-d*.81,.295);
+       done=k;
+     }
+     prev[h]=done;
+     if(returning){
+       // Expire the old contact extension, not any later independent input.
+       for(let k=k1+1;k<=Math.min(k1+7,arm.n-1);k++){
+         if(arm.pads.some(p=>p[k]&&!g.includes(p[k].j)))break;
+         if(arm.ground[k]){clear(arm,k);arm.forms[k]=undefined}
+       }
+     }else freeTail(arm,done,d,owned);
+     if(v.root){
+       const {bar,h:next}=v.root,otherArm=tr[next],low=next==='L';
+       // Do not put down either joined fingertip in the approach
+       // lane. Both must have passed the near edge before landing.
+       const gap=k1-prev[next],longReturn=gap>5&&gap<26&&
+        Math.abs(otherArm.x[prev[next]]-bar.x)>.45*gap;
+       const land=k1+(longReturn&&bar.stop>=k1+4?2:0);
+       join(otherArm,prev[next],land,bar.x,low,new Set([...owned,bar]));
+       if(bar.h===next){
+         for(let k=land;k<=Math.min(land+3,bar.stop);k++){
+           const w=spanAt(bar.n,time(k),time(k)+bar.read);
+           aim19(otherArm,k,bar,'glide',(w[0]+w[1])/2,low);
+         }
+       }
+     }
+   }
+ }
+ for(const p of stacks){
+   const {g,h,support,d}=p,arm=tr[h],slow=tr[support],low=h==='L';
+   const k0=frame(g[0].t),k1=frame(g.at(-1).t);
+   const owned=new Set([...g,...p.lock||[],...p.prev?.lock||[],...p.prev?.g||[]]);
+   const x0=g[0].x+d*Math.min(width(g[0])*.21,.81);
+   const x1=g.at(-1).x-d*Math.min(width(g.at(-1))*.11,.38);
+   join(arm,p.prev?frame(p.prev.g.at(-1).t)+2:null,k0,x0+d*.25,low,owned,true);
+   for(const q of g)label(q,h,q.n.kind==='flick'?'flick':'join',[2,3],+low,g[0].n.id+1);
+   let j=0;
+   for(let k=k0;k<=Math.min(arm.n-1,k1+2);k++){
+     while(j+1<g.length&&frame(g[j+1].t)<=k)j++;
+     const u=(k-k0)/(k1-k0);
+     const x=mix(x0,x1,u);
+     aim19(arm,k,g[j],g[j].n.kind==='flick'?'flick':'join',x,low,d*.31*(1-2*u),.292);
+   }
+   freeTail(arm,k1+2,d,owned);
+   if(p.single){
+     // The ongoing HOLD keeps its own contact window, tied AIR and release.
+     const b=frame(p.single.t),approach=slow.x[b];
+     let i=b;
+     while(i>k0&&b-i<lead&&!slow.pads.some(v=>v[i-1])&&!slow.reserved?.[i-1])i--;
+     if(b-i>5)join(slow,i,b,approach,!low,owned);
+     continue;
+   }
+   const b=frame(p.lock?p.lock[0].t:p.hit.t);
+   const prev=p.prev?frame(p.prev.lock[0].n.endMs)-1:null;
+   join(slow,prev,b,p.center,!low,owned);
+   if(p.lock){
+     const ds=[1,2,3,4],z=slow.s;
+     const [q,r]=p.lock.slice().sort((u,v)=>z*(u.x-v.x));
+     const end=frame(q.n.endMs)-1;
+     for(const n of p.lock)label(n,support,'palm',ds,+!low,p.lock[0].n.id+1);
+     for(let k=b;k<=end;k++){
+       const xs=[-1.32,-.45,.45,1.32].map(e=>p.center+e*z);
+       motor(slow,k,p.lock[0],'palm',p.center,+!low,
+        {ds,xs,jobs:[q,q,r,r],wrist:p.center,vs:ds.map(()=>low?.352:.663),rock:low?-.081:.132});
+     }
+   }else{
+     drawBeats([{r:p.hit,h:support,kind:'catchBeat',k:b,x:p.center,palm:p.hit.g.length>1,row:+!low,rank:0}],tr,lead);
+   }
+ }
+}
+
+// Supported rotary FLICK. One low wrist maintains the central channels.
+// The free wrist descends already moving, sweeps, and rises in one oval.
+// No note IDs, optical readings, or timing windows enter the trajectory.
+function makeCircles20(a){
+ const out=[];
+ for(let i=0;i<a.jobs.length;i++){
+    const j=a.jobs[i];
+    if(j.flow!=='circle'||j.duet||!tap(j)||!j.n.isEx||j.read<140)continue;
+    const d=j.x<8?1:-1,seq=[j],h=j.h;
+    for(let z=i+1;z<a.jobs.length&&z<i+12;z++){
+      const k=a.jobs[z],b=seq.at(-1),dx=(k.x-b.x)*d;
+      if(k.flow!=='circle'||k.duet||k.h!==h||k.t<=b.t||k.t-b.t>31||dx<.51||dx>4.3||
+         k.t-j.t>Math.min(136,j.read)||!['tap','flick'].includes(k.n.kind))break;
+      seq.push(k);
+    }
+    const tail=seq.at(-1);
+    if(seq.length<4||!seq.some(v=>v.n.kind==='flick')||d*(tail.x-j.x)<7||width(tail)<1.5)continue;
+    const start=j.x+d*(width(j)*.5-.092);
+    const end=tail.x-d*(width(tail)*.5+.185);
+    const gap=d*(end-start);if(gap<4.4||gap>10.6)continue;
+    const k0=frame(j.t)-1,k1=frame(tail.t),m=Math.max(k1-k0+1,Math.ceil((gap-2.88)/.583));
+    if(k0<3||k0+m-k1>8)continue;
+    const unit=j.n.id+1;
+    const prev=out.at(-1);
+    const link=prev&&h===prev.h&&d===prev.d&&j.t-prev.j.t<=prev.j.read&&
+      j.t-prev.tail.t>=142&&j.t-prev.tail.t<=315&&i===prev.last+1;
+    if(a.jobs[i+seq.length]?.t<time(k0+m+1))continue;
+    out.push({j,h,d,seq,start,end,k0,k1:k0+m,tail,unit,last:i+seq.length-1,prev:link?prev:null});
+    i+=seq.length-1;
+ }
+ return out;
+}
+
+function circlePad20(group,tr,lead){
+ const {j,h,d,seq,start,end,k0,k1,tail,unit,prev}=group;
+ const arm=tr[h];
+ if(k1+2>=arm.n)return;
+ const at=start+1.441*d,finish=end-1.441*d;
+ const owned=new Set(seq);
+ // No new grip is allowed to erase a sustained note or an independent head.
+ for(let k=k0;k<=k1;k++){
+   if(arm.pads.some(p=>p[k]&&!owned.has(p[k].j)))return;
+ }
+ const low=false;
+ const next=group.next;
+ // The connected flight here is the existing return of this arm.
+ // Test the moving boundary of the preceding stroke. The initial entry
+ // remains subject to the final whole-chart, three-axis motion budget.
+ let arc=null;
+ if(next&&k1<next.k0&&next.k0<arm.n&&next.tail.t<=j.t+j.read){
+   const paid=new Set([...owned,...next.seq]), k2=next.k0;
+   let free=true;
+   for(let u=k1+1;u<k2&&free;u++)if(arm.pads.some(p=>p[u]&&!paid.has(p[u].j)))free=false;
+   if(free)arc=linkedArc(group,next,lead,prev?.arc?.vs.slice(-15)??[{x:50*d,y:0,z:0}],{palm:true});
+ }
+ if(prev?.arc){
+   for(let k=prev.k1+1;k<k0;k++){
+     const point=prev.arc.points[k-prev.k0];
+     if(arm.pads.some(v=>v[k]&&!owned.has(v[k].j)&&!prev.seq.includes(v[k].j)))continue;
+     clear(arm,k);arm.forms[k]=undefined;
+     arm.x[k]=point.x;arm.rock[k]=point.rock;arm.z[k]=point.z;
+   }
+ }else if(!prev||!prev.done){
+   approach19(arm,k0,at-.78*d,lead,-.081);
+   for(let k=Math.max(0,k0-3);k<k0;k++){
+     if(arm.ground[k])continue;
+     arm.x[k]=at-(k0-k)*.42*d;
+     arm.z[k]=Math.min(arm.z[k],(k0-k)*.59);
+   }
+ }else{
+   const a=prev.k1,b=k0,N=b-a;
+   const x0=prev.finish,x1=at;
+   const from=Math.max(a,k0-lead);
+   if(N>10&&from===a){
+     // The initial and terminal velocity have the ground sweep's sign.
+     // Bound the cross-board return independently of vertical lift.
+     const ease=Math.min(3,Math.floor(N/5));
+     let ramp=0,free=0;
+     const blend=[];
+     for(let u=1;u<=N;u++){
+        const q=Math.max(0,1-Math.min(u-1,N-u)/ease);
+        blend.push(q);ramp+=q;free+=1-q;
+     }
+     const entry=d*.068,back=clamp((x1-x0-ramp*entry)/free,-.68,.68);
+     let z=x0;
+     for(let k=a+1;k<b;k++){
+       const q=k-a;
+       z+=entry*blend[q-1]+back*(1-blend[q-1]);
+       if(arm.pads.some(v=>v[k]&&!owned.has(v[k].j)&&!prev.seq.includes(v[k].j)))continue;
+       clear(arm,k);arm.forms[k]=undefined;
+       arm.x[k]=clamp(z,.38,15.62);arm.rock[k]=-.081;
+       arm.z[k]=Math.min(4.55,q*.612,(N-q)*.598);
+     }
+   }
+ }
+ for(const cmd of seq){
+   cmd.duet={kind:'orbit',unit,rank:seq.indexOf(cmd),row:0};
+   label(cmd,h,cmd.n.kind==='flick'?'flick':'brush',[1,2,3,4],0,unit);
+ }
+ let phase=0;
+ for(let k=k0;k<=k1;k++){
+   while(phase<seq.length-1&&k>=frame(seq[phase+1].t))phase++;
+   const f=(k-k0)/(k1-k0);
+   const p=arc?.points?.[k-k0];
+   const wx=p?.x??mix(at,finish,f),u=seq[phase];
+   const xs=p?p.pads.map(v=>v.x):[-1.02,-.34,.34,1.02].map(z=>wx+z*arm.s+d*(2*f-1)*.74);
+   const x=(xs[0]+xs[3])*.5;
+   motor(arm,k,u,u.n.kind==='flick'?'flick':'brush',x,0,
+      {ds:[1,2,3,4],xs,wrist:wx,vs:[.344,.344,.344,.344],rock:-.081});
+ }
+ group.finish=finish;group.done=true;group.arc=arc;
+}
+
+// Erase only superseded pre-solver FLICK tails. This runs before hazard
+// avoidance and physical projection. The judge still sees the actual pose.
+function finishFlicks20(tr,jobs,stats){
+ for(const j of jobs){
+   const run=j.finalStroke20;
+   if(!run||!j.duet||!tr[run.h])continue;
+   const arm=tr[run.h],base=frame(j.t);
+   if(run.first>base+2||run.last<base-1||run.last>=j.stop)continue;
+   const touched=arm.pads.some(p=>p[run.last]?.j===j);
+   if(!touched)continue;
+   // When the old continuation is still needed, drive it with exactly
+   // the same digits and wrist as the preceding swipe. A different
+   // note or an intervening release ends this possibility permanently.
+   const ds0=arm.pads.flatMap((a,i)=>a[run.last]?.j===j?[i]:[]);
+   let carried=ds0.length>=2&&ds0.every((id,n)=>n===0||id===ds0[n-1]+1);
+   for(let k=run.last+1;k<=Math.min(j.stop,arm.n-1);k++){
+     const old=arm.pads.map(p=>p[k]).filter(Boolean);
+     carried=carried&&old.length>0&&old.every(p=>p.j===j)&&!arm.holdArm?.[k]&&!arm.reserved?.[k];
+     if(carried){
+       const prev=ds0.map(i=>arm.pads[i][k-1]);
+       const dx=arm.x[k-1]-arm.x[k-2];
+       const step=clamp(dx*.89,-.51,.51);
+       const desired=clamp(arm.x[k-1]+step,.44,15.56),move=desired-arm.x[k-1];
+       const xs=prev.map(p=>clamp(p.x+move,.08,15.92));
+       if(xs.every((x,i)=>!i||arm.s*(x-xs[i-1])>.25)){
+         for(const a of arm.pads)a[k]=undefined;
+         for(const [id,d]of ds0.entries())arm.pads[d][k]={...prev[id],x:xs[id]};
+         arm.x[k]=desired;arm.rock[k]=arm.rock[k-1];arm.z[k]=0;arm.ground[k]=1;
+         arm.forms[k]={...arm.forms[k-1],ds:ds0,dots:xs};
+         stats.continuedFlicks=(stats.continuedFlicks||0)+1;
+         continue;
+       }
+       carried=false;
+     }
+     let drop=0;
+     for(const a of arm.pads)if(a[k]?.j===j){a[k]=undefined;drop++}
+     if(!drop)continue;
+     const ds=[];
+     for(let i=0;i<arm.pads.length;i++)if(arm.pads[i][k])ds.push(i);
+     arm.ground[k]=Number(ds.length>0);
+     const form=arm.forms[k];
+     if(form?.ds?.some(i=>!ds.includes(i)))arm.forms[k]=undefined;
+     if(!ds.length&&!arm.reserved?.[k]&&!arm.holdArm?.[k]){
+       const t=k-run.last;
+       arm.x[k]=mix(arm.x[run.last],arm.x[k],smooth(t/5));
+       arm.z[k]=Math.max(arm.z[k],Math.min(.26,.08*t));
+     }
+     stats.endedFlickPads=(stats.endedFlickPads??0)+drop;
+   }
+ }
+}
+
+// Count independent onsets, never fresh sensor edges inside a coupled grip.
+// The fourth rapid stroke cannot be paid by the same isolated finger.
+// Try the free hand with a planted pair. If neither arm can be prepared,
+// leave that attack unplayed and let the unmodified judge score it.
+function reassignSingles20(a,tr,lead,stats){
+ stats.distributedSingles=stats.declinedSingles=0;
+ for(const h of hands){
+   const hand=tr[h],y=other(h),arm=tr[y];
+   let last=-Infinity,previous=-1,streak=0;
+   for(const j of a.jobs){
+     if(j.h!==h||j.n.kind!=='tap'||j.n.isEx)continue;
+     const k=frame(j.t);
+     if(k<1||k+3>=hand.n)continue;
+     const owned=[];
+     for(let i=0;i<5;i++)if(hand.pads[i][k]?.j===j)owned.push(i);
+     if(owned.length!==1||j.sweep||j.stroke||j.follow||j.run||j.rail||j.coast||
+        j.duet&&j.duet.kind!=='turnExit'||j.beat||j.entry?.coordinated||
+        hand.pads.some(p=>p[k]&&p[k].j!==j)||hand.pads[owned[0]][k-1]){streak=0;continue}
+     const id=owned[0];
+     if(j.t-last<=.01)continue;
+     streak=id===previous&&j.t-last<=94.01?streak+1:1;
+     last=j.t;previous=id;
+     if(streak<=3)continue;
+     const stop=Math.min(hand.n-1,Math.max(k,j.stop));
+     const limit=Math.min(18,lead,k);
+     let b=k;
+     while(k-b<limit&&!arm.ground[b-1]&&!arm.reserved?.[b-1]&&!arm.holdArm?.[b-1])b--;
+     let free=lead>=6&&j.read>=90&&k-b>=5&&width(j)>=1.9;
+     const wx=clamp(j.x+sign(y)*.63,.65,15.35);
+     if(Math.abs(arm.x[b]-wx)>(k-b-2)*.43)free=false;
+     for(let d=b;d<Math.min(arm.n,k+8)&&free;d++)
+       if(arm.ground[d]||arm.reserved?.[d]||arm.soft?.[d]||arm.holdArm?.[d]||arm.slots[d].length||
+          arm.pads.some(p=>p[d]))free=false;
+     for(let d=k;d<=stop;d++){
+       for(const p of hand.pads)if(p[d]?.j===j)p[d]=undefined;
+       hand.ground[d]=Number(hand.pads.some(p=>p[d]));
+       if(!hand.ground[d])hand.forms[d]=undefined;
+     }
+     if(free){
+       assigned(j,y,'sharePulse',0,+(y==='L'));
+       drawBeats([{r:{g:[j]},h:y,kind:'sharePulse',rank:0,row:+(y==='L'),k,x:j.x,palm:false}],tr,lead);
+       streak=0;stats.distributedSingles++;
+     }else{
+       stats.declinedSingles++;
+       j.entry.fingers=j.entry.strikes=[];j.entry.primaryFinger=null;
+       j.entry.shortBadge=j.entry.badgeText='恢复';
+     }
+   }
+ }
+}
+
+// Repeated broad overlapping flanks. Assign by lane family (including
+// when the bands approach the middle), not by whichever hand is nearest.
+function pairedRub20(rows,stats){
+ const out=[];
+ const pick=r=>r&&r.g.length===1&&!r.air&&!r.rails.length&&tap(r.g[0])&&
+   width(r.g[0])>=5.95&&width(r.g[0])<=10.05&&!r.g[0].duet?r.g[0]:null;
+ for(let i=0;i+7<rows.length;i++){
+   const a=pick(rows[i]),b=pick(rows[i+1]);if(!a||!b||b.n.isEx===a.n.isEx)continue;
+   const dt=b.t-a.t,d=Math.sign(b.x-a.x);
+   if(dt<21||dt>38.6||a.read<dt*7||Math.abs(b.x-a.x)<3||!d)continue;
+   const pairs=[[a],[b]];
+   let k=i+2;
+   for(;k<rows.length;k++){
+     const n=pick(rows[k]),ix=(k-i)%2,seq=pairs[ix],p=seq.at(-1),side=pairs[1-ix].at(-1);
+     if(!n||n.n.isEx!==p.n.isEx||Math.abs(rows[k].before-dt)>2.1||
+       Math.abs(n.x-p.x)>2.13||Math.min(n.n.r,p.n.r)+1-Math.max(n.n.l,p.n.l)<4||
+       (n.x-side.x)*(ix?d:-d)<-.13)break;
+     seq.push(n);
+   }
+   if(pairs[1].length<4)continue;
+   const start=a.t,stop=rows[k-1].t;
+   for(const [q,seq]of pairs.entries()){
+     const h=(q?d:-d)<0?'L':'R',u=seq[0].n.id+1;
+     for(const [z,j]of seq.entries()){
+       lockShot(j,h,'pairedRub',z,+(h==='L'),u);j.beat=false;
+       j.entry.role=j.role='TAP_SLIDE';
+     }
+     out.push({h,seq,start,stop});
+   }
+   i=k-1;
+ }
+ stats.pairedScrubs=out.length/2;
+ return out;
+}
+function pressRub20({h,seq,start,stop},tr,lead){
+ const arm=tr[h],d=arm.s,low=h==='L',a=frame(seq[0].t),b=frame(seq.at(-1).t);
+ const ds=[1,2],depth=low?.663:.32;
+ const centerAt=q=>clamp(q.x+d*.57,q.n.l+1.47,q.n.r+1-1.47);
+ for(const q of seq)label(q,h,'rub',ds,+low);
+ approach19(arm,a,centerAt(seq[0])+d*1.53,lead,low?.11:-.08);
+ let ix=0;
+ for(let k=a;k<=Math.min(b+1,arm.n-1);k++){
+   while(ix+1<seq.length&&frame(seq[ix+1].t)<=k)ix++;
+   const q=seq[ix],r=seq[ix+1],p=r?(k-frame(q.t))/(frame(r.t)-frame(q.t)):0;
+   if(k>b&&arm.pads.some(v=>v[k]&&v[k].j.t>stop+.1))break;
+   const u=(k-frame(start))*Math.PI/9.25;
+   const home=mix(centerAt(q),centerAt(r??q),smooth(p));
+   const x=clamp(home+d*.97*Math.cos(u),q.n.l+.46,q.n.r+.54);
+   const v=depth+.121*d*Math.sin(u);
+   motor(arm,k,q,'rub',x,+low,{ds,xs:[x-d*.26,x+d*.26],vs:[v,v],
+    rock:(low?.11:-.08)+.069*d*Math.sin(u),wrist:x+d*.68});
+ }
+}
+// Two same-way traversals. A return from the far edge is slower than
+// lowering the free arm across it. Start the second stroke on its own
+// leading edge, even when the associated AIR points down and across.
+function doubleFlick20(a,rows,stats){
+ const out=[];
+ const flick=r=>r&&!r.rails.length&&r.g.length===1&&!r.g[0].duet&&
+    r.g[0].n.kind==='flick'?r.g[0]:null;
+ function run(i){
+    const j=flick(rows[i]);if(!j||Math.abs(j.x-8)<5.18||width(j)>4.1)return;
+    const d=j.x<8?1:-1,g=[j],dt=rows[i].after;
+    if(dt<16||dt>60||j.read<4*dt)return;
+    for(let b=i+1;b<i+12;b++){
+      const n=flick(rows[b]),p=g.at(-1);
+      if(!n||n.t-j.t>j.read||Math.abs(n.t-p.t-dt)>2.5||
+         width(n)>4.51||(n.x-p.x)*d<.8||(n.x-p.x)*d>4.52)break;
+      g.push(n);
+    }
+    if(g.length<4||(g.at(-1).x-j.x)*d<11||g.at(-1).t-j.t<84)return;
+    return {g,d,dt};
+ }
+ for(let i=0;i<rows.length;i++){
+   const p=run(i);if(!p)continue;
+   const q=run(i+p.g.length);
+   if(!q||q.d!==p.d||Math.abs(p.g[0].x-q.g[0].x)>1.85||q.g[0].t-p.g.at(-1).t>85||
+     q.g[2].t>p.g[0].t+p.g[0].read||q.dt>p.dt*1.45)continue;
+   const t=p.g[0].t;
+   const lifts=a.airs.filter(f=>f.sustain&&f.t<t-1&&f.n.endMs>t+69);
+   if(lifts.length&&(!a.airs.some(f=>f.n.parentId===q.g[0].n.id&&f.n.airDir===(p.d>0?'downright':'downleft'))||
+      lifts.some(f=>Math.abs(f.n.endMs-q.g[0].t)>.35||f.n.kind!=='airhold')))continue;
+   p.h=p.d>0?'L':'R';q.h=other(p.h);
+   for(const f of lifts)skyLock19(f,q.h);
+   for(const v of [p,q]){
+     const unit=v.g[0].n.id+1;
+     for(const [z,j]of v.g.entries())lay19(a,j,v.h,'fullBlade',unit,z);
+   }
+   out.push([p,q]);i+=p.g.length+q.g.length-1;
+ }
+ stats.flickRelays=out.length;
+ return out;
+}
+function drawDouble20(pair,tr,lead){
+ const owned=new Set(pair.flatMap(v=>v.g));
+ for(const [id,v] of pair.entries()){
+   const {g,d,h}=v,arm=tr[h],first=g[0],last=g.at(-1),a=frame(first.t),b=frame(last.t);
+   const low=h==='L',x0=first.x+d*(v.cross||v.early?.91:-.07),x1=last.x+d*(v.cross||v.early?-.56:.33);
+   const length=Math.max(b-a,Math.ceil(Math.abs(x1-x0)/.805));
+   const start=a-(length>b-a+2?1:0),end=Math.min(arm.n-1,start+length);
+   const coast=length>b-a+2&&width(last)<2.6?2:0;
+   const step=Math.abs(x1-x0)/length,extra=clamp((step-.56)*3.6,0,.76);
+   if(id||v.cross){
+     let begin=Math.max(0,start-Math.min(lead,25));
+     for(let k=start-1;k>begin;k--)if(arm.pads.some(p=>p[k]&&!owned.has(p[k].j))){begin=k;break}
+     const src=arm.x[begin],dep=arm.rock[begin];
+     for(let k=begin+1;k<start;k++){
+       const u=(k-begin)/(start-begin);
+       clear(arm,k);arm.forms[k]=undefined;
+       arm.x[k]=mix(src,x0+d*extra,.72*u+.28*smooth(u));
+       arm.rock[k]=mix(dep,low?.132:-.081,smooth(u));
+       arm.z[k]=mix(arm.z[begin],0,Math.min(1,u*1.2))+4.28*Math.sin(Math.PI*u);
+       arm.dir[k]=d>0?'downright':'downleft';
+     }
+   }else approach19(arm,start,x0+d*extra,lead,low?.132:-.081);
+   let idx=0;
+   for(const j of g)label(j,h,tap(j)?'red':'flick',[2,3],+low);
+   arm.waveFlight??=new Uint8Array(arm.n);
+   arm.waveFlight.fill(1,start,end+1);
+   for(let k=start;k<=end;k++){
+     if(k>b&&arm.pads.some(p=>p[k]&&!owned.has(p[k].j)))break;
+     while(idx+1<g.length&&frame(g[idx+1].t)<=k)idx++;
+     const u=(k-start)/length;
+     aim19(arm,k,g[idx],tap(g[idx])?'red':'flick',mix(x0,x1,u),low,d*extra*(1-2*u),.273);
+   }
+   for(let k=end+1;k<Math.min(end+8,arm.n);k++){
+     if(arm.pads.some(p=>p[k]&&!owned.has(p[k].j)))break;
+     if(k<=end+coast){aim19(arm,k,last,'flick',x1+d*.34*(k-end),low,-d*.73,.26);continue}
+     if(arm.ground[k]){clear(arm,k);arm.forms[k]=undefined}
+   }
+ }
+}
+
+// The rising hand lands on the far side on a directed EX cue.
+// Keep the held-side wrist for the incoming red rhythm.
+function airReturns20(a,rows,stats){
+ const out=[];
+ for(let i=0;i+5<rows.length;i++){
+   const r=rows[i],q=r.g[0];if(!r.air||r.g.length!==1||r.rails.length||!tap(q)||!q.n.isEx||q.duet||
+     Math.abs(q.x-8)<4.5||q.read<155||width(q)<2)continue;
+   const d=q.x<8?1:-1,h=d>0?'R':'L';
+   const down=a.airs.find(x=>x.n.parentId===q.n.id&&x.n.airDir===(d>0?'downright':'downleft'));
+   if(!down)continue;
+   const g=[q],dt=r.after;
+   if(dt<17||dt>41)continue;
+   let b=i+1;
+   for(;b<Math.min(rows.length,i+9);b++){
+     const z=rows[b],u=z.g[0],p=g.at(-1);
+     if(u.duet||z.g.length!==1||z.rails.length||u.n.kind!=='flick'||u.t-q.t>q.read||
+        Math.abs(u.t-p.t-dt)>3||(u.x-p.x)*d<.65||(u.x-p.x)*d>4.36)break;
+     g.push(u);
+   }
+   const end=g.at(-1),n=rows[b]?.g[0];
+   if(!n||g.length<4||!tap(n)||n.n.isEx||n.t-q.t>q.read||n.t-end.t<42||n.t-end.t>110||
+      (end.x-q.x)*d<10.4||Math.abs(n.x-q.x)>2.6)continue;
+   let prev=rows[i-1],prior=null;
+   // A previous same-direction EX + FLICK can lead the air transfer.
+   if(prev&&prev.g.length===1&&prev.g[0].n.kind==='flick'&&i>=4){
+     const heads=rows[i-4],initial=heads.g.find(w=>tap(w)&&w.n.isEx&&Math.abs(w.x-q.x)<1.6);
+     const blades=rows.slice(i-3,i);
+     if(!initial||initial.duet||heads.g.length>3||heads.g.some(w=>w.duet||!tap(w)||!w.n.isEx)||
+      !blades.every((rr,b)=>rr.g.length===1&&!rr.g[0].duet&&rr.g[0].n.kind==='flick'&&
+        Math.abs(rr.before-dt)<2&&Math.abs(rr.g[0].x-g[b+1].x)<1.1)||
+       q.t-heads.t>heads.read||q.t-prev.t<135)continue;
+     prior=[initial,...blades.map(rr=>rr.g[0])];prev=heads;
+   }
+   if(!prev||q.t-prev.t<166||q.t-prev.t>440||prev.rails.length)continue;
+   const up=a.airs.filter(x=>Math.abs(x.t-prev.t)<.1&&x.n.airDir===(d>0?'upleft':'upright'));
+   if(!up.length||!up.some(x=>(x.x-q.x)*d>5))continue;
+   const bases=prev.g.filter(n=>life(n)&&Math.abs(n.n.endMs-q.t)<2.2&&Math.abs(n.x-q.x)<3.1);
+   // If the flight originates in a prior sweep the earlier stroke
+   // must have released, otherwise it remains a genuine occupation.
+   if(bases.length>1||a.airs.some(x=>x.sustain&&x.n.endMs>q.t+2&&x.t<q.t-1))continue;
+   for(const u of up)skyLock19(u,h);
+   if(prior){
+     const side=other(h);
+     for(const [z,j]of prior.entries())lay19(a,j,side,'fullBlade',prior[0].n.id+1,z);
+     for(const n of prev.g)if(n!==prior[0])lay19(a,n,h,'loft',prev.g[0].n.id+1);
+     out.push([{g:prior,h:side,d,dt,early:true}]);
+   }
+   for(const bar of bases)if(!bar.duet)bar.h=bar.fixed=bar.entry.hand=bar.owner=other(h);
+   for(const [z,j]of g.entries())lay19(a,j,h,'fullBlade',q.n.id+1,z);
+   skyLock19(down,h);
+   out.push([{g,d,h,dt,cross:true}]);i=b-1;
+ }
+ stats.bladeReturns=out.length;
+ return out;
+}
+
+// A side support hands off to its own diagonal air while the other
+// hand makes an uninterrupted out-and-back sweep. Land each on its
+// original flank, including the tied EX and sustain head.
+function railArc20(a,rows,stats){
+ const all=[];
+ for(let i=0;i+7<rows.length;i++){
+   const r=rows[i],j=r.g[0];if(!r.air||r.g.length!==1||!tap(j)||j.duet||
+      Math.abs(j.x-8)<4.7||r.after<24||r.after>49||r.read<180)continue;
+   const d=j.x<8?1:-1,h=d>0?'L':'R',y=other(h),dt=r.after;
+   const held=a.airs.find(p=>Math.abs(p.t-j.t)<.1&&p.n.airDir===(d<0?'upleft':'upright')&&
+     d*(p.x-j.x)>7.2);
+   if(!held)continue;
+   const group=[j];let u=i+1,bends=0,dir=d,peak=null;
+   for(;u<Math.min(rows.length,i+14);u++){
+     const v=rows[u],b=v.g[0],z=group.at(-1);
+     if(v.rails.length||v.g.length!==1||b.duet||b.n.kind!=='flick'||
+        b.t-j.t>r.read||Math.abs(b.t-z.t-dt)>2.35)break;
+     const dx=b.x-z.x;if(Math.abs(dx)<.7||Math.abs(dx)>3.8)break;
+     if(dx*dir<0){peak=z;bends++;dir=-dir}
+     group.push(b);
+   }
+   const tail=rows[u];if(group.length<7||!tail||bends!==1||!peak||d*(peak.x-j.x)<9||
+    tail.t-j.t>r.read||tail.t-group.at(-1).t>dt*1.38||tail.rails.length||
+    tail.g.some(x=>x.duet)||tail.g.length>4)continue;
+   const bar=tail.g.find(p=>life(p)&&Math.abs(p.x-held.x)<2.1&&p.n.endMs-p.t>=90);
+   const home=tail.g.find(p=>tap(p)&&p.n.isEx&&Math.abs(p.x-j.x)<2.1);
+   if(!bar||!home||Math.abs(home.x-group.at(-1).x)>3.7||
+      tail.g.some(p=>p!==home&&p!==bar&&(!tap(p)||!p.n.isEx||Math.abs(p.x-bar.x)>1.2)))continue;
+   const down=a.airs.find(x=>Math.abs(x.t-tail.t)<.1&&x.n.airDir===(d>0?'downleft':'downright')&&Math.abs(x.x-bar.x)<2.2);
+   if(!down)continue;
+   skyLock19(held,y);skyLock19(down,y);
+   for(const [z,p]of [...group,home].entries())lay19(a,p,h,'fullBlade',j.n.id+1,z);
+   for(const p of tail.g)if(p!==home)lay19(a,p,y,'station',bar.n.id+1);
+   const nr=rows[u+1],n=nr?.g[0];
+   let spare;
+   if(nr&&nr.g.length===1&&tap(n)&&!n.duet&&!nr.air&&nr.before>=117&&nr.before<185&&
+      n.t<bar.n.endMs-112&&Math.abs(n.x-bar.x)<1.3&&n.t<=home.t+home.read&&nr.rails.length===1){
+     const [L,R]=spanAt(bar.n,n.t,n.t+n.read);
+     if((L>=n.n.r+3||R<=n.n.l-2)&&width(n)>=2.8){lay19(a,n,h,'reach');spare=n}
+   }
+   all.push({g:[...group,home],d,h,y,bar,peak,dt,spare});i=u-1;
+ }
+ stats.edgeRetakes=all.length;return all;
+}
+function drawArc20(e,tr,lead){
+ const {g,d,h,y,bar,peak}=e,arm=tr[h],support=tr[y],low=h==='L';
+ const first=g[0],last=g.at(-1),a=frame(first.t),b=frame(last.t),knee=frame(peak.t);
+ const x0=first.x+d*.52,x1=peak.x-d*.32,x2=last.x+d*.54;
+ approach19(arm,a,x0+d*.65,lead,low?.132:-.081);
+ arm.waveFlight??=new Uint8Array(arm.n);arm.waveFlight.fill(1,a,b+1);
+ for(const j of g)label(j,h,tap(j)?'red':'flick',[2,3],+low);
+ let ix=0;
+ for(let k=a;k<=b+1;k++){
+   while(ix+1<g.length&&frame(g[ix+1].t)<=k)ix++;
+   const p=g[ix],back=k>knee;
+   const u=back?Math.min(1,(k-knee)/(b-knee)):(k-a)/(knee-a);
+   const t=back?u*.78+.22*u*u:u*1.22-.22*u*u;
+   const x=back?mix(x1,x2,t):mix(x0,x1,t);
+   aim19(arm,k,p,tap(p)?'red':'flick',x,low,d*.78*(back?2*u-1:1-2*u),.27);
+ }
+ label(bar,y,'glide',[1,2],+!low);
+ for(let k=b;k<=Math.min(b+3,bar.stop);k++)motor(support,k,bar,'glide',bar.x,+!low);
+ if(e.spare){
+   const n=e.spare,end=frame(n.t),sx=n.x-d*Math.min(1.32,width(n)*.34);
+   label(n,h,'join',[2,3],+low);
+   const from=b+1,until=frame(bar.n.endMs),at=arm.x[from],back=arm.x[until];
+   for(let k=b+2;k<until;k++){
+     const [l,r]=spanAt(bar.n,time(k),time(k)+bar.read);
+     motor(support,k,bar,'glide',(l+r)/2,+!low);
+     if(k===end||k===end+1){aim19(arm,k,n,'join',sx,low);continue}
+     const arriving=k<=end,u=arriving?(k-from)/(end-from):(k-end-1)/(until-end-1);
+     clear(arm,k);arm.forms[k]=undefined;
+     arm.z[k]=.87*Math.sin(Math.PI*u);arm.rock[k]=low?.132:-.081;
+     arm.x[k]=mix(arriving?at:sx,arriving?sx:back,u*.9+smooth(u)*.1);
+   }
+ }
+}
+
+// A pair of tied flanks surrounding a continuous red turn. Separate
+// the returning EX accents from the hand following the red bands.
+function returnStroke20(a,rows,stats){
+ const plans=[];
+ for(let i=0;i+9<rows.length;i++){
+   const r=rows[i],dt=r.after;
+   if(r.g.length!==2||r.rails.length||r.air||!r.g.every(v=>tap(v)&&v.n.isEx&&!v.duet)||
+      dt<18||dt>33||r.read<dt*10||Math.abs(r.g[1].x-r.g[0].x)<10)continue;
+   const mids=[];let z=i+1;
+   for(;z<i+18&&rows[z];z++){
+     const v=rows[z],j=v.g[0];if(v.rails.length||v.air||v.g.length!==1||j.duet||!tap(j)||Math.abs(v.before-dt)>2.2||v.t>r.t+r.read)break;
+     mids.push(j);
+   }
+   const last=rows[z];if(mids.length<9||!last||last.t>r.t+r.read||last.rails.length||last.air||
+      Math.abs(last.before-dt)>2.2||last.g.some(v=>v.duet||(!life(v)&&(!tap(v)||!v.n.isEx))))continue;
+   const ys=mids.filter(p=>p.n.isEx),half=mids.indexOf(ys[0]);
+   if(ys.length!==1||half<4||mids.length-1<half+4||Math.abs(2*half+1-mids.length)>1)continue;
+   const mid=ys[0],d=mid.x>8?-1:1,h=d<0?'R':'L',owner=other(h);
+   const sides=r.g.slice().sort((l,u)=>d*(l.x-u.x));
+   if(Math.abs(mid.x-sides[0].x)>2.7)continue;
+   const tails=sides.map(v=>last.g.find(q=>tap(q)&&Math.abs(q.x-v.x)<1));
+   if(!tails.every(Boolean)||last.g.some(v=>!tails.some(p=>Math.abs(p.x-v.x)<1)))continue;
+   const first=[sides[0],...mids.slice(0,half)],second=[...mids.slice(half+1),tails[0]];
+   const ok=(g,w)=>g.every((j,q)=>width(j)<=4.1&&(!q||((j.x-g[q-1].x)*w>=.9&&(j.x-g[q-1].x)*w<3.75)));
+   if(!ok(first,d)||!ok(second,-d)||Math.abs(first.at(-1).x-sides[1].x)>1.6||Math.abs(second[0].x-sides[1].x)>1.6)continue;
+   const end=[sides[1],mid,tails[1]];
+   for(const [o,v]of [...first,...second].entries())lay19(a,v,h,'turn',first[0].n.id+1,o);
+   for(const q of end)lay19(a,q,owner,'station');
+   for(const q of last.g)if(life(q))lay19(a,q,Math.abs(tails[0].x-q.x)<1?h:owner,'station');
+   plans.push({first,second,h,owner,d,end});i=z;
+ }
+ stats.reverseRails=plans.length;return plans;
+}
+function drawReturn20(p,tr,lead){
+ const {first,second,h,owner,d,end}=p;
+ const arm=tr[h],base=tr[owner],low=h==='L',jobs=[...first,...second];
+ const a=frame(first[0].t),b=frame(first.at(-1).t),c=frame(second[0].t),e=frame(second.at(-1).t);
+ const start=Math.max(0,a-1),finish=Math.min(arm.n-1,e+1);
+ const from=first[0].x+d*.72,turn=first.at(-1).x-d*.47,to=second.at(-1).x+d*.66;
+ approach19(arm,start,from+d*.62,lead,low?.132:-.081);
+ arm.waveFlight??=new Uint8Array(arm.n);arm.waveFlight.fill(1,start,finish+1);
+ for(const j of jobs)label(j,h,'red',[2,3],+low);
+ let index=0;
+ for(let k=start;k<=finish;k++){
+   while(index+1<jobs.length&&k>=frame(jobs[index+1].t))index++;
+   const retreat=k>c,between=k>b&&k<=c;
+   const u=retreat?(k-c)/(finish-c):Math.min(1,(k-start)/(b-start));
+   const x=between?turn+d*.85*Math.sin(Math.PI*(k-b)/(c-b)):retreat?mix(turn,to,u):mix(from,turn,u);
+   aim19(arm,k,jobs[index],'red',x,low,d*.74*(retreat?2*u-1:1-2*u),.243);
+   for(const i of [2,3])arm.pads[i][k].v=(retreat||between&&k>=(b+c)/2)!==low?.67:.33;
+ }
+ const periods=end.map(q=>frame(q.t)),xs=end.map((q,i)=>q.x+d*(i?.99:-.83)*(i===2?-1:1));
+ let previous;
+ for(let m=0;m<end.length;m++){
+   const j=end[m],k=periods[m],x=xs[m];
+   if(!m)approach19(base,k,x,lead,low?-.081:.132);
+   else{
+     const before=periods[m-1]+1;
+     for(let r=before+1;r<k;r++){
+       const u=(r-before)/(k-before);
+       clear(base,r);base.forms[r]=undefined;base.z[r]=.93*Math.sin(u*Math.PI);
+       base.x[r]=mix(previous,x,.88*u+.12*smooth(u));base.rock[r]=low?-.081:.132;
+     }
+   }
+   label(j,owner,'join',[2,3],+!low);
+   for(let y=k;y<=k+1;y++)aim19(base,y,j,'join',x,!low);
+   previous=x;
+ }
 }

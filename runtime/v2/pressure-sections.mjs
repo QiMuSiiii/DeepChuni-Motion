@@ -26,12 +26,13 @@ export function makeRows(a){
 }
 // Equal clock alone does not license a swipe. Require a full home for
 // each wrist, with a usable separation for the two fingers on either hand.
-export function fourColumns(rows,i){
- const a=rows[i];if(!red(a,1))return;
+export function fourColumns(rows,i,entrance=false){
+ const a=rows[i];
+ if(entrance?!(hit(a,2.74)&&a.g.length===1&&a.g[0].n.isEx):!red(a,1))return;
  const b=rows[i+1],c=rows[i+2],d=rows[i+3];
  if(!b||!c||!d||d.t>a.t+a.read||!red(b,1)||!red(c,1)||!red(d,1))return;
  const dt=(d.t-a.t)/3;
- if(dt<31.5||dt>130||!near(b.t-a.t,dt,Math.max(3,dt*.10))||!near(d.t-c.t,dt,Math.max(3,dt*.10)))return;
+ if(dt<31.5||dt>130||!near(c.t-b.t,dt,Math.max(3,dt*.13))||!near(b.t-a.t,dt,Math.max(3,dt*.10))||!near(d.t-c.t,dt,Math.max(3,dt*.10)))return;
  const all=[a,b,c,d].map(r=>r.g[0]),dir=Math.sign(all[1].x-all[0].x);
  if(!dir)return;
  const g=dir>0?all:all.slice().reverse();
@@ -50,6 +51,13 @@ export function fourColumns(rows,i){
   return move>0&&move<4.25 || (q.n.isEx||q.n.kind==='flick'||width(q)<=2.2)&&Math.abs(move)<4.4&&dt<48;
  };
  if(continues(rows[i-1],all[0],-dir,a.t)||continues(rows[i+4],all[3],dir,d.t))return;
+ // A genuine return continues toward both preceding columns. A single
+ // extra tap at a new rhythm is not enough to revoke an easy staircase.
+ const sameFig=(u,v,p,q)=>red(u,1)&&red(v,1)&&u.t<=a.t+a.read&&v.t<=a.t+a.read&&
+   near(u.g[0].x,p.x,.85)&&near(v.g[0].x,q.x,.85)&&near(Math.abs(u.t-v.t),dt,Math.max(4,dt*.15));
+ if(dt<60&&g.every(x=>width(x)<2.6)&&(
+   (sameFig(rows[i+4],rows[i+5],all[2],all[1])&&near(rows[i+4].t-d.t,dt,4))||
+   (sameFig(rows[i-1],rows[i-2],all[1],all[2])&&near(a.t-rows[i-1].t,dt,4))))return;
  const regular=span>=13.5&&g.every(j=>width(j)>=2.75)&&g[1].x<=7.5&&g[2].x>=8.5;
  if(!regular&&(dt<39||Math.max(...g.map(width))-Math.min(...g.map(width))>1.2))return;
  return {start:i,end:i+3,all,g,dir,dt,regular};
@@ -81,13 +89,32 @@ export function twinColumns(rows,i){
  }
  const symmetric=(b.g[0].x-a.g[0].x)*(b.g[1].x-a.g[1].x)<0;
  if(!symmetric&&end-i<3)return;
+ if(end===i+2&&symmetric){
+   // Exclude the middle three rows of a simultaneous convergence.
+   const l=rows[i-1],r=rows[i+3];
+   if(red(l,2)&&red(r,2)&&r.t<=a.t+a.read&&near(a.t-l.t,dt,4)&&near(r.t-c.t,dt,4)&&
+      l.g.every((j,m)=>Math.abs(j.x-r.g[m].x)<1.1&&
+      (a.g[m].x-j.x)*(b.g[m].x-a.g[m].x)>1.4))return;
+ }
  return {start:i,end,dt,symmetric};
 }
 export function pressureSections(rows){
  const out=[];
  for(let i=0;i<rows.length;i++){
   if(!rows[i].g.length)continue;
-  const f=rows[i].g.length===1?fourColumns(rows,i):twinColumns(rows,i);
+  let f=rows[i].g.length===1?fourColumns(rows,i):twinColumns(rows,i);
+  // A yellow pickup and three reds can form the first of two separate
+  // four-column gestures. Do not generalize this to yellow-capped runs.
+  if(!f&&rows[i].g.length===1&&rows[i].g[0].n.isEx&&rows[i+7]&&rows[i+7].t<=rows[i].t+rows[i].read){
+    const u=fourColumns(rows,i,true),v=u?.regular&&fourColumns(rows,i+4);
+    if(v?.regular&&u.dir===v.dir&&Math.abs(u.dt-v.dt)<Math.max(2,.07*u.dt)&&
+       near(rows[i+4].t-rows[i+3].t,u.dt,Math.max(3,u.dt*.1))&&
+       Math.abs(v.all[0].x-u.all[3].x)>10&&u.all.every(j=>
+         !j.redPartner&&!['red','bend','circle'].includes(j.flow)&&!['rub','return'].includes(j.stroke?.mode))&&
+       u.all.every((j,k)=>Math.abs(j.x-v.all[k].x)<=1.65)){
+      f={...u,mixed:true};
+    }
+  }
   if(f){f.kind=f.all?'four':'counter';out.push(f);i=f.end}
  }
  return out;

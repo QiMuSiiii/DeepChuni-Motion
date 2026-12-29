@@ -18,7 +18,9 @@ test('package version, model pair and catalogue agree',()=>{
   assert.ok(file('motion.js').includes('"'+meta.version+'"'));
   assert.notEqual(meta.full,meta.lookahead);
   for(const k of ['full','lookahead'])assert.match(meta[k],/^[0-9a-f]{64}$/);
-  assert.ok([16,3641].includes(meta.tracks.length));
+  assert.ok([17,3641].includes(meta.tracks.length));
+  assert.ok(meta.tracks.some(t=>t.id===2241&&t.d===3));
+  assert.ok(meta.tracks.some(t=>t.id===2999&&t.d===4));
   assert.equal(new Set(meta.tracks.map(t=>t.id+':'+t.d)).size,meta.tracks.length);
   assert.equal(readdirSync(new URL('data/',root)).length,meta.tracks.length+1);
 });

@@ -1,3 +1,4 @@
+import {entryHint} from './entry-hint.mjs';
 // Observe the visible score once. All decisions are geometric. In particular a
 // player's identity, chart ID, rated level, score or judge objects are unavailable.
 import {detectAnchor} from './anchored-scrub.mjs';
@@ -76,7 +77,13 @@ function detectSweep(rows,i,info,prev,onlyRed=false){
       // The first visible bill of six notes suffices. Preserve roles across
       // alternating travel directions using only previous commitments.
       const cont=prev&&prev.dir===-dir&&tail===prev.tail&&a.t-prev.stamp>=dt*2.5&&a.t-prev.stamp<=dt*9.2;
-      const h=cont?prev.h:(tail?dir>0:dir<0)?'R':'L';
+      const pick=tail&&info.followFlow?entryHint(rows,i,run,next,cont,dir>0?'L':'R'):null;
+      // Repeated phrases with the same spacing and shape keep a dedicated
+      // tapping arm even when the whole run starts on the other side.
+      const familiar=pick&&prev?.tail&&prev.size===run.length&&Math.abs(prev.dt-dt)<=1.8&&
+         a.t-prev.stamp>=dt*9.2&&a.t-prev.stamp<=dt*60&&a.t-rows[i-1].t>=210;
+      const h=cont||familiar?prev.h:pick??((tail?dir>0:dir<0)?'R':'L');
+      if(pick)info.sweepEntry=(info.sweepEntry||0)+1;
       const m=sequence(run,h,'red',info);
       m.group=cont?prev.group:m.id;m.tail=tail;
       if(info.followFlow){
@@ -86,7 +93,7 @@ function detectSweep(rows,i,info,prev,onlyRed=false){
       for(const b of last.as)lift(b,h);
       tagBeat(next,other(h),tail?'beat':'palm');
       for(const j of next.js)j.redPartner=m;
-      return {tail,dir,h,group:m.group,stamp:next.t};
+      return {tail,dir,h,group:m.group,stamp:next.t,size:run.length,dt};
     }
   }
   if(onlyRed)return;

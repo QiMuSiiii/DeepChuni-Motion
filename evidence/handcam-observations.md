@@ -40,3 +40,27 @@ Wiki 中的常规谱还包括 NYAN-NYA, More! ラブシャイン、Chu♥、A-Ya
 ## 如何复查
 
 对照原谱先找到相邻的上下挥和红黄头，按连击数对齐，暂停或慢放。先标注左右手、腕位、有效指群、抬落与条身，最后检查原始判定。某手处在谱面另一侧并不能证明该手在出张。需要检查另一手是否占用、腕序是否翻转、前后是否连续。对照报告保留未触发、接触不明和丢键，禁止只统计成功样本。
+
+## H20 新增实拍核对
+
+[KoARa 的 DA'AT MASTER AJ 手元](https://www.youtube.com/watch?v=OyMNtURrkqo)按播放器约 30 帧每秒逐步检查。0 至 188.599 秒共 5,659 个帧位置。播放器在片尾静止画面停止步进，距标称结束约 0.14 秒。开场第 3 号位置有一处重复警告，演奏期间没有缺号。表中的时间属于视频，定位模拟器时建议按 Combo 和谱面图形对齐。
+
+逐帧统计的是触板亮度和手部遮挡范围。另选关键帧人工分辨交叉、抬落和守条。手掌重叠时，左右半区的轮廓不直接代表左右手。单视角无法还原每根手指的三维骨架，也无法证明机台的隐藏判定边界。评级体现可见动作的可信程度。未将视频、音乐或玩家的指号当作训练真值。
+
+|来源与视频秒数|配置|可见动作|把握|
+|---|---|---|---|
+|[EVERYTHING I CAN LAYER · けー 42.066–42.266](https://www.youtube.com/watch?v=BEaHxVFV16M&t=42s)|三擦接双黄|42.166 左端触亮，42.199 右掌入画，42.216 双掌分别到达两端，42.266 左手抬起，右手内收。|中|
+|[EVERYTHING I CAN LAYER · Nira 83.109–83.809](https://www.youtube.com/watch?v=jd9Zg18TeiQ&t=83s)|短条叠按，约 1265–1285 Combo|83.243 右侧触亮，83.409 左侧多格同时亮起，双掌张开。83.609 两掌偏右，83.809 左回中，右掌张开守侧。|中|
+|[PANDORA PARADOXXX · KoARa Scramble!【ch.1】 65.1269–65.6769](https://www.youtube.com/watch?v=FoJi6-xxt2g&t=65s)|密集黄键和斜向 AIR，约 1030–1052 Combo|65.377 右手斜向左越过，另一只手在右侧。65.443 亮带到右，65.593 左侧亮起，65.677 右掌抬回中。|较高|
+|[PANDORA PARADOXXX · Nira 69.456–69.956](https://www.youtube.com/watch?v=r_-uKai8N6k&t=69s)|交叉回正，约 1151–1176 Combo|69.456 双臂交叉，掌分两侧。69.656 左侧手抬起，69.856 两掌擦过中间，69.956 各向一侧展开。|较高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 16.73–34.17](https://www.youtube.com/watch?v=OyMNtURrkqo&t=16s)|双掌覆盖与移位|双掌展开分别覆盖两侧。随后右掌收至中部，左手在外侧支撑。|中|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 43.17–74.33](https://www.youtube.com/watch?v=OyMNtURrkqo&t=43s)|同侧协作|可以看到两手共同靠左，随后一侧抬起，另一手继续接地面键。两手一起平移时保持手序。|中|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 86.15–86.69](https://www.youtube.com/watch?v=OyMNtURrkqo&t=86s)|同向连续擦动|一只手在外侧完成第一条，另一掌移向起点。两臂先交叉，再各归一侧。|中高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 109.03–109.28](https://www.youtube.com/watch?v=OyMNtURrkqo&t=109s)|双押与单点换侧|两掌同时靠右时出现交叠，随后迅速分开。触区从右半边转向左，适合检查双押声部与单点声部的连续性。|中|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 123.4–123.77](https://www.youtube.com/watch?v=OyMNtURrkqo&t=123s)|折返与条头交接|左侧手抬起后回落，右侧手先进入中间再向右侧展开。落向条头与折返擦动分开完成。|中高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 130.24–130.69](https://www.youtube.com/watch?v=OyMNtURrkqo&t=130s)|同向双擦|首条接近右端时，另一只手在上方越到左边，然后擦向右侧，随后两手复位。|高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 146.31–146.98](https://www.youtube.com/watch?v=OyMNtURrkqo&t=146s)|重叠的红黄交互|双掌在各自半侧贴板搓动。两手收拢又分开，亮区随之变化，末端向外展开接 AIR。|高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 148.2–148.44](https://www.youtube.com/watch?v=OyMNtURrkqo&t=148s)|方向 AIR 落地接四键|一手先伸至远端，从右向左擦回，另一手准备右侧红键。回位后左右分区。|中高|
+|[DA'AT -The First Seeker of Souls- · KoARa Scramble!【ch.1】 160.59–160.99](https://www.youtube.com/watch?v=OyMNtURrkqo&t=160s)|折返与侧边拍点|两端先亮，中间两次有短促的亮带通过，最后双掌回到两端。运动模糊使逐键分工存在歧义。|中|
+
+[あーる 的 DA'AT 备忘](https://note.com/gentle_quince970/n/n55491b0a16a2)提供整幅 FLICK 和大折返的接续思路。[日文 Wiki 的演奏指南](https://wikiwiki.jp/chunithmwiki/初心者＆中級者指南)说明了重叠纵连中的擦动和精度取舍。这里将它们用于筛选候选手法，验证使用原仿真判定。存在保护的局部并不证明所有相邻红键都可擦。
