@@ -9,9 +9,10 @@ async function loadRuntime(){
   const manifest=await (await fetch('/api/studio/lxns/manifest')).json();
   if(!manifest.available)return {ok:false,reason:manifest.reason};
   const {modules}=manifest,base=new URL(manifest.assetsBase,location.href).href;
-  const [core,preview,stage,hands]=await Promise.all([
+  const [core,preview,stage,hands,audioSync]=await Promise.all([
     import(modules.lxnsEngine.url),import(modules.lxnsPreview.url),
-    import(modules.lxnsStage.url),import(modules.handRenderer.url)
+    import(modules.lxnsStage.url),import(modules.handRenderer.url),
+    modules.audioSync?.url?import(modules.audioSync.url).catch(()=>null):null
   ]);
   const fetchImpl=window.fetch.bind(window);
   const engine=core.createEngine({fetch:fetchImpl,createWorker(){
@@ -20,7 +21,7 @@ async function loadRuntime(){
   const [pack,stagesIndex]=await Promise.all([engine.readNotePack(base),
     manifest.stagesAvailable?fetch(base+'stages/stages.json').then(r=>r.ok?r.json():null).catch(()=>null):null]);
   const evaluateCamera=engine.createFieldCamera(engine.readFieldPack(pack));
-  return {ok:true,preview,engine,api:{...stage,...hands},fetchImpl,base,stagesIndex,evaluateCamera,manifest};
+  return {ok:true,preview,engine,api:{...stage,...hands},fetchImpl,base,stagesIndex,evaluateCamera,manifest,audioSync};
 }
 export function ensureLxnsRuntime(){
   return loading??=loadRuntime().catch(error=>({ok:false,reason:error.message})).then(runtime=>{
@@ -45,9 +46,53 @@ async function jacket(id,signal){
   }catch{return null}
 }
 
+const SOUND_MODES=new Set(['all','judgments','guides','']);
 export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   let key,seq=0,life,cabinet,runtime,lastSynth,lastMs,frame,lost=false,failed=false;
+  let audioCtx,sfxGain,sfxPlayer,sfxLibrary,sfxBytes;
   const sim={};
+  const soundMode=()=>{
+    if(s.view.muted)return '';
+    const mode=s.view.sound??'all';
+    return SOUND_MODES.has(mode)?mode:'all';
+  };
+  function context(){
+    const shared=s.audio?.context?.()??s.audioContext;
+    if(shared)return audioCtx=shared;
+    const Ctor=globalThis.AudioContext||globalThis.webkitAudioContext;
+    if(!Ctor)return null;
+    return audioCtx??=s.audioContext=new Ctor({latencyHint:'interactive'});
+  }
+  async function ensureSound(){
+    const ctx=context();
+    if(!ctx||!cabinet)return;
+    if(ctx.state==='suspended')await ctx.resume().catch(()=>{});
+    sfxGain??=s.sfxGain=ctx.createGain();
+    sfxGain.gain.value=s.view.muted?0:s.view.volume;
+    try{sfxGain.connect(ctx.destination)}catch{/* Already connected. */}
+    await cabinet.host?.ensureSound?.();
+    const engine=runtime?.engine;
+    if(!engine?.createSfxPlayer||!engine?.loadSfxLibrary)return;
+    try{
+      sfxBytes??=await (await fetch(new URL('chunithm-sfx.bin',runtime.base))).arrayBuffer();
+      sfxLibrary??=await engine.loadSfxLibrary(ctx,sfxBytes);
+      const timeline=cabinet.host?.timeline??cabinet.timeline;
+      if(timeline&&!sfxPlayer)sfxPlayer=engine.createSfxPlayer({context:ctx,destination:sfxGain,library:sfxLibrary,timeline});
+    }catch{/* Preview host playback still runs when the local SFX graph is unavailable. */}
+  }
+  function syncSfx(anchor){
+    if(sfxGain)sfxGain.gain.value=s.view.muted?0:s.view.volume;
+    if(!sfxPlayer||!anchor)return;
+    const mode=soundMode();
+    const group=mode==='guides'?'guides':mode==='judgments'?'judgments':undefined;
+    try{
+      sfxPlayer.update({
+        phase:s.playing&&!s.view.muted?'playing':'paused',
+        bufferSeconds:anchor.seconds,outputTime:(audioCtx?.currentTime??0)+(anchor.outputLatency??0),
+        playbackRate:anchor.rate??rate()
+      },mode==='all'?undefined:group);
+    }catch{/* Host scheduling remains authoritative when the local player rejects a jump. */}
+  }
   const visible=()=>s.view.viewMode==='stage3d';
   function show(text){
     status.hidden=!text;status.textContent=text;
@@ -55,6 +100,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   function dispose(){
     seq++;life?.abort();life=null;
     cabinet?.dispose();cabinet=null;key=null;lastSynth=null;lastMs=undefined;
+    sfxPlayer?.dispose?.();sfxPlayer=null;
     cancelAnimationFrame(frame);frame=null;
   }
   function failure(reason){
@@ -88,6 +134,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
         enableStages:!!manifest.stagesAvailable,forceSoftwareStage:true,maxUnits:120,stageTimeoutMs:12000});
       if(id!==seq){next.dispose();return}
       cabinet=next;
+      void ensureSound();
       show('');
       if(visible())draw();
     }catch(error){if(id===seq)failure(error.message)}
@@ -100,8 +147,12 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
       const row=hiSpeedToSpeedRow(s.view.hiSpeed);
       const force=lastSynth!==s.synth||!!s.anchor||row!==cabinet.host.speedRow;
       if(row!==cabinet.host.speedRow)cabinet.host.setSpeed(row);
+      const anchor=s.audio?.sfxAnchor?.()??null;
+      if(!sfxPlayer)void ensureSound();
+      syncSfx(anchor);
       cabinet.render(sim,s.now,{playing:s.playing,dragging,rate:rate(),force,
-        scrubbed:!s.playing&&lastMs!==undefined&&lastMs!==s.now,sound:'',opacity:.92,showFingerLabels:true});
+        scrubbed:!s.playing&&lastMs!==undefined&&lastMs!==s.now,sound:soundMode(),
+        anchor,sfxAnchor:anchor,opacity:.92,showFingerLabels:true});
       lastSynth=s.synth;lastMs=s.now;
       return runtime.evaluateCamera(canvas.width,canvas.height).viewProjection;
     }catch(error){failure(error.message);return null}

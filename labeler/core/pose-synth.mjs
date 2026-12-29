@@ -20,13 +20,19 @@ function targets(h,count,notes,active,mask){
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
   const air=[],dips=[],groups=new Map(),lastPress=Array(5).fill(-100);
   const direction=sign(h);
-  // One palm covers the complete width of a grouped simultaneous chord.
-  const chords=new Map();
-  const chordKey=n=>n.gestureGroupId+'@'+frame(n.ms);
+  // Simultaneous same-hand palms and AIR notes share one span, grouped or not.
+  const chords=new Map(),airs=new Map();
+  const chordKey=n=>frame(n.ms);
   for(const n of notes){
-    if(n.subPrimitive!=='palm'||!n.gestureGroupId||!sides(n.hand).includes(h))continue;
-    const key=chordKey(n),span=chords.get(key)??[16,0];
-    span[0]=Math.min(span[0],n.l);span[1]=Math.max(span[1],n.r+1);chords.set(key,span);
+    if(!sides(n.hand).includes(h))continue;
+    if(n.subPrimitive==='palm'){
+      const key=chordKey(n),span=chords.get(key)??[16,0];
+      span[0]=Math.min(span[0],n.l);span[1]=Math.max(span[1],n.r+1);chords.set(key,span);
+    }
+    if(airborne(n)||n.primitive==='CLOTH_AIR'){
+      const key=chordKey(n),span=airs.get(key)??[16,0];
+      span[0]=Math.min(span[0],n.l);span[1]=Math.max(span[1],n.r+1);airs.set(key,span);
+    }
   }
   function stroke(n,s,start,end){
     if(!sides(s.hand).includes(h))return;
@@ -46,14 +52,15 @@ function targets(h,count,notes,active,mask){
       for(let k=Math.max(0,begin);k<=Math.min(count-1,tail+down);k++){
         const u=ease(Math.min((k-begin)/up,1-(k-tail)/down));
         const height=mix(floor,peak,u);
-        if(z[k]>height)continue;
-        z[k]=height;
+        if(z[k]>height+1e-6)continue;
+        z[k]=Math.max(z[k],height);
         // Preserve an existing flight's lateral path. The dip blends from
         // that path to the actual strike below, even at equal peak heights.
         if(dip&&air[k])continue;
         air[k]=n;
-        const [l,r]=spanAt(p,k*dt);
-        const dx=(action?.targetX??center)-mid(p);
+        const span=chords.get(start)??airs.get(start);
+        const [l,r]=span??spanAt(p,k*dt);
+        const dx=span?0:(action?.targetX??center)-mid(p);
         const dir=action?.dir??'';
         x[k]=(l+r)/2+dx+(motion==='wave'?Math.sin(Math.PI*u)*2:u)*(dir.includes('left')?-1:dir.includes('right')?1:0);
       }
@@ -62,7 +69,7 @@ function targets(h,count,notes,active,mask){
     }
     const rub=s.primitive==='LOCKED_RUB',sweep=s.primitive==='SWEEP_BLADE',flick=s.subPrimitive==='flick';
     const palm=s.subPrimitive==='palm',press=s.primitive==='INDEP_PRESS';
-    const chord=palm&&n.ms===n.endMs&&n.gestureGroupId?chords.get(chordKey(n)):null;
+    const chord=palm&&n.ms===n.endMs?chords.get(chordKey(n)):null;
     const group=n.gestureGroupId&&(rub||sweep)?n.gestureGroupId:null;
     const prev=group&&groups.get(group);
     if(group)groups.set(group,{end,x:center,n});
@@ -83,7 +90,11 @@ function targets(h,count,notes,active,mask){
           tx=mix(prev.x,center,u)+(rub&&Math.abs(prev.x-center)<1?.26*Math.sin(2*Math.PI*u):0);
           if(n.verified||prev.n.verified||n.source==='human_edited')mask[k]=1;
         }
-        if(palm&&ids.length>1)tx+=(r-l)*direction*((j+.5)/ids.length-.5);
+        if(palm&&ids.length>1){
+          // Keep a wide chord inside a reachable palm so IK abduction cannot yank the wrist.
+          const width=Math.min(r-l,3.4);
+          tx+=width*direction*((j+.5)/ids.length-.5);
+        }
         else if(!press)tx+=direction*(j-(ids.length-1)/2)*.52;
         if(flick)tx+=direction*2*clamp((k-start)/5,0,1);
         tip.x[k]=clamp(tx,.04,15.96);tip.v[k]=depth;tip.note[k]=n;
@@ -129,6 +140,14 @@ function targets(h,count,notes,active,mask){
     last=k;
   }
   x.fill(last<0?(h==='L'?4:12):x[last],last+1);
+  // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
+  // would snap sideways on the first airborne frame.
+  for(let k=1;k<count;k++){
+    if(!(z[k-1]<=floor+.01&&z[k]>floor+.01)||!Number.isFinite(x[k-1])||!Number.isFinite(x[k]))continue;
+    const shift=x[k-1]-x[k];
+    if(Math.abs(shift)<1e-4)continue;
+    for(let j=k;j<count&&z[j]>floor+.01;j++)if(Number.isFinite(x[j]))x[j]+=shift;
+  }
   return {x,z,v,tips,air};
 }
 
@@ -183,7 +202,15 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     const air=airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
     const dip=isDip(n),{up,down}=dip?flightFrames(n.airAction?.peakCm??IR.peak):{};
     const start=frame(n.ms)-(dip?up+down:n.airAction?.motion==='lower'?24:0);
-    const end=frame(n.endMs)+(dip?up+2+down:air?24:5);
+    let end=frame(n.endMs)+(dip?up+2+down:air?24:5);
+    // A verified palm with simultaneous AIR must keep the edited center through
+    // takeoff; otherwise hybrid blend snaps back to the unedited solver x.
+    if(!air)for(const o of doc.notes){
+      if(frame(o.ms)!==frame(n.ms)||!sides(o.hand).some(side=>sides(n.hand).includes(side)))continue;
+      if(!(airborne(o)||o.airAction||o.primitive==='CLOTH_AIR'))continue;
+      const odip=isDip(o),flight=odip?flightFrames(o.airAction?.peakCm??IR.peak):null;
+      end=Math.max(end,frame(o.endMs)+(odip?flight.up+2+flight.down:24));
+    }
     for(let k=Math.max(0,start-16);k<=Math.min(count-1,end+16);k++)
       mask[k]=Math.max(mask[k],cosine(1-Math.max(start-k,k-end,0)/16));
   }

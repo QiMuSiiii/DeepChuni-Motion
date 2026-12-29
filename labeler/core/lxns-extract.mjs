@@ -1,6 +1,7 @@
 import {gunzipSync} from 'node:zlib';
 
-export const studioModules=['lxnsEngine','lxnsPreview','lxnsStage','handRenderer'];
+export const studioModules=['lxnsEngine','lxnsPreview','lxnsStage','handRenderer','audioSync'];
+export const requiredStudioModules=studioModules.filter(name=>name!=='audioSync');
 
 // Read just the named map. BOOT also contains tens of MB of unrelated chart data.
 function* entries(html,name){
@@ -56,7 +57,7 @@ export function extractStudioModulesFromHtml(html){
       if(typeof value!=='string'||!value.trim())return null;
       result[key]=value;
     }
-    return studioModules.every(k=>result[k])?result:null;
+    return requiredStudioModules.every(k=>result[k])?result:null;
   }catch{return null}
 }
 

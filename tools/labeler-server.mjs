@@ -1,5 +1,5 @@
 import {runInNewContext} from 'node:vm';
-import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules} from '../labeler/core/lxns-extract.mjs';
+import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules,requiredStudioModules} from '../labeler/core/lxns-extract.mjs';
 import {Readable} from 'node:stream';
 import {extractStudioCatalogFromHtml,mergeCatalog} from '../labeler/core/catalog-filter.mjs';
 import http from 'node:http';
@@ -98,11 +98,12 @@ async function training(doc,key,verifiedOnly){
 }
 function options(){
   const args=process.argv.slice(2),opt={port:process.env.LABELER_PORT??4401,
-    'studio-origin':'http://127.0.0.1:4399'};
+    'studio-origin':'http://127.0.0.1:4399',
+    'lxns-cdn-origin':process.env.LXNS_CDN_ORIGIN??'https://assets2.lxns.net'};
   let enabled=true;
   for(let i=0;i<args.length;i++){
     if(args[i]==='--no-studio-proxy'){enabled=false;continue}
-    const m=/^--(port|out-dir|studio-origin|lxns-cache-dir)(?:=(.*))?$/.exec(args[i]);
+    const m=/^--(port|out-dir|studio-origin|lxns-cache-dir|lxns-cdn-origin)(?:=(.*))?$/.exec(args[i]);
     if(!m)fail('未知参数 '+args[i]);
     const value=m[2]??args[++i];
     if(!value)fail('缺少参数值');
@@ -113,6 +114,8 @@ function options(){
   if(!/^\d+$/.test(opt.port)||port>65535)fail('端口无效');
   const origin=new URL(opt['studio-origin']);
   if(!['127.0.0.1','localhost','[::1]'].includes(origin.hostname)||origin.protocol!=='http:')fail('只允许本地 Studio');
+  const cdn=new URL(opt['lxns-cdn-origin']);
+  if(!['http:','https:'].includes(cdn.protocol)||cdn.username||cdn.password||cdn.search||cdn.hash)fail('LXNS CDN 地址无效');
   const outDir=path.resolve(opt['out-dir']??path.join(root,'output/labels'));
   const cacheDir=path.resolve(opt['lxns-cache-dir']??(opt['out-dir']?path.join(outDir,'.lxns-cache'):path.join(root,'output/lxns-cache')));
   const guard=p=>{
@@ -126,7 +129,7 @@ function options(){
   }
   fs.mkdirSync(outDir,{recursive:true});guard(fs.realpathSync(outDir));
   fs.mkdirSync(cacheDir,{recursive:true});guard(fs.realpathSync(cacheDir));
-  return {port,outDir,cacheDir,origin:origin.origin,enabled};
+  return {port,outDir,cacheDir,origin:origin.origin,cdnOrigin:cdn.origin,enabled};
 }
 async function body(req,max=64*1024*1024,allowText=false){
   const parts=[];let bytes=0;
@@ -138,7 +141,7 @@ async function body(req,max=64*1024*1024,allowText=false){
   if(allowText&&!text.trimStart().startsWith('{'))return {chartText:text};
   return text?JSON.parse(text):null;
 }
-function start({port,outDir,cacheDir,origin,enabled}){
+function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
   let index,expires=0,loading;
   const probes=new Map();
   const studio=(url,timeout,method='GET',headers={})=>fetch(origin+url,{
@@ -169,7 +172,7 @@ function start({port,outDir,cacheDir,origin,enabled}){
   }
   const put=(rel,data)=>atomic(cacheFile(rel,true),data);
   function prepareModules(raw,source){
-    if(!studioModules.every(k=>raw[k]?.length))return null;
+    if(!requiredStudioModules.every(k=>raw[k]?.length))return null;
     const bytes={},modules={};
     for(const k of moduleNames){
       if(!raw[k])continue;
@@ -267,21 +270,75 @@ function start({port,outDir,cacheDir,origin,enabled}){
     res.writeHead(200,{'Content-Type':type,'Cache-Control':'public, max-age=86400','X-LXNS-Source':source});
     res.end(method==='HEAD'?undefined:data);
   }
+  const cdnPath=(kind,id)=>'/chunithm/'+(kind==='music'?'music/'+id+'.mp3':'jacket/'+id+'.png');
+  const cdnRel=(kind,id)=>'cdn/'+kind+'/'+id+(kind==='music'?'.mp3':'.png');
+  async function cdnHead(kind,id){
+    try{
+      const r=await fetch(cdnOrigin+cdnPath(kind,id),{method:'HEAD',signal:AbortSignal.timeout(4000),redirect:'error'});
+      return r.status===200?r:null;
+    }catch{return null}
+  }
+  async function cdnBytes(kind,id){
+    const rel=cdnRel(kind,id),hit=cached(rel);
+    if(hit)return hit;
+    const r=await fetch(cdnOrigin+cdnPath(kind,id),{signal:AbortSignal.timeout(20000),redirect:'error',headers:{'Accept-Encoding':'identity'}});
+    if(r.status!==200){await r.body?.cancel();return null}
+    const data=Buffer.from(await r.arrayBuffer());
+    try{put(rel,data)}catch{/* A read-only cache must not block playback. */}
+    return data;
+  }
+  function sendMedia(req,res,data,type,source){
+    const range=req.headers.range,total=data.length;
+    res.setHeader('Accept-Ranges','bytes');
+    res.setHeader('Content-Type',type);
+    res.setHeader('X-LXNS-Source',source);
+    res.setHeader('Cache-Control','public, max-age=86400');
+    if(range){
+      const m=/^bytes=(\d*)-(\d*)$/.exec(range);
+      if(!m)fail('无效 Range',416);
+      let start=m[1]?+m[1]:0,end=m[2]?+m[2]:total-1;
+      if(!m[1]&&m[2]){start=Math.max(0,total-+m[2]);end=total-1}
+      if(!(start>=0&&end>=start&&start<total)){
+        res.writeHead(416,{'Content-Range':'bytes */'+total});
+        return res.end();
+      }
+      end=Math.min(end,total-1);
+      const slice=data.subarray(start,end+1);
+      res.setHeader('Content-Range','bytes '+start+'-'+end+'/'+total);
+      res.setHeader('Content-Length',slice.length);
+      res.writeHead(206);
+      return res.end(req.method==='HEAD'?undefined:slice);
+    }
+    res.setHeader('Content-Length',total);
+    res.writeHead(200);
+    res.end(req.method==='HEAD'?undefined:data);
+  }
   async function musicInfo(id){
     const missing=reason=>({available:false,id,reason,jacketAvailable:false,jacketUrl:null});
     if(!enabled)return missing('disabled');
-    const cached=probes.get(id);
-    if(cached?.until>Date.now())return cached.value;
-    const jacket=studio('/api/jacket/'+id,1000,'HEAD').then(r=>r.status===200,()=>false);
-    let value;
+    const cachedProbe=probes.get(id);
+    if(cachedProbe?.until>Date.now())return cachedProbe.value;
+    let value,studioJacket=false,studioState='offline';
     try{
-      const r=await studio('/api/music/'+id,1000,'HEAD');
-      value=r.status===200?{available:true,id,url:'/api/studio/music/'+id,
-        contentType:r.headers.get('content-type')||'audio/mpeg',contentLength:+r.headers.get('content-length')||null}:
-        missing(r.status===404?'not_found':'offline');
-    }catch{value=missing('offline')}
-    value.jacketAvailable=await jacket;
-    value.jacketUrl=value.jacketAvailable?'/api/studio/jacket/'+id:null;
+      const [music,jacket]=await Promise.all([
+        studio('/api/music/'+id,1000,'HEAD'),
+        studio('/api/jacket/'+id,1000,'HEAD').then(r=>r.status===200,()=>false)
+      ]);
+      studioJacket=jacket;
+      if(music.status===200){
+        value={available:true,id,url:'/api/studio/music/'+id,source:'studio',
+          contentType:music.headers.get('content-type')||'audio/mpeg',contentLength:+music.headers.get('content-length')||null};
+      }else studioState=music.status===404?'not_found':'offline';
+    }catch{studioState='offline'}
+    if(!value){
+      const remote=cached(cdnRel('music',id))||await cdnHead('music',id);
+      value=remote?{available:true,id,url:'/api/studio/music/'+id,source:'lxns',
+        contentType:'audio/mpeg',contentLength:remote.length??(+remote.headers?.get('content-length')||null)}:
+        missing(studioState);
+    }
+    const jacket=studioJacket||!!cached(cdnRel('jacket',id))||!!await cdnHead('jacket',id);
+    value.jacketAvailable=jacket;
+    value.jacketUrl=jacket?'/api/studio/jacket/'+id:null;
     probes.set(id,{value,until:Date.now()+60000});
     return value;
   }
@@ -419,9 +476,30 @@ function start({port,outDir,cacheDir,origin,enabled}){
       m=/^\/api\/studio\/(raw|music|jacket)\/(\d{1,6})$/.exec(p);
       if(m&&(get||method==='HEAD')){
         if(!enabled)fail('Studio 代理已关闭',503);
+        const kind=m[1],id=+m[2];
+        if(kind!=='raw'){
+          try{
+            const headers=kind==='music'&&req.headers.range?{Range:req.headers.range}:{};
+            const r=await studio('/api/'+kind+'/'+id,5000,method,{'Accept-Encoding':'identity',...headers});
+            if(r.status===200||r.status===206||r.status===416){
+              for(const h of ['content-type','content-range','accept-ranges','content-length']){
+                if(r.headers.has(h))res.setHeader(h,r.headers.get(h));
+              }
+              res.writeHead(r.status);
+              if(method==='HEAD'||!r.body)return res.end();
+              const stream=Readable.fromWeb(r.body);
+              res.once('close',()=>stream.destroy());
+              stream.once('error',()=>res.destroy());
+              return stream.pipe(res);
+            }
+            await r.body?.cancel();
+          }catch{/* Fall through to the LXNS CDN cache. */}
+          const data=await cdnBytes(kind,id).catch(()=>null);
+          if(!data)fail(kind==='music'?'音频不可用':'曲绘不可用',404);
+          return sendMedia(req,res,data,kind==='music'?'audio/mpeg':'image/png','lxns');
+        }
         try{
-          const headers=m[1]==='music'&&req.headers.range?{Range:req.headers.range}:{};
-          const r=await studio('/api/'+m[1]+'/'+m[2],5000,method,{'Accept-Encoding':'identity',...headers});
+          const r=await studio('/api/raw/'+id,5000,method,{'Accept-Encoding':'identity'});
           for(const h of ['content-type','content-range','accept-ranges','content-length']){
             if(r.headers.has(h))res.setHeader(h,r.headers.get(h));
           }

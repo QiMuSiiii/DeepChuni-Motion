@@ -19,6 +19,7 @@ const view=loadViewState();
 const $=id=>document.getElementById(id);
 const s={view,selected:new Set(),now:0,issues:[],anchor:null,playing:false};
 const audio=audioController(s,request),catalog=catalogModal(request,openChart),undo=[],redo=[];
+s.audio??=audio;
 let clipboard,strokeFrame;
 let serial=0,revision=0,saved=0,onDisk=false,timer,notice,tick,busy=false;
 function toast(message){

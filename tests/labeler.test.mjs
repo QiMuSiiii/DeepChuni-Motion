@@ -670,7 +670,7 @@ import {createHash} from 'node:crypto';
 import {hiSpeedToLookaheadMs} from '../lookahead/hispeed-physics.mjs';
 import {extractStudioCatalogFromHtml,mergeCatalog,LEVEL_CHIPS,filterAndSortCatalog,
   matchesLevel,levelRank} from '../labeler/core/catalog-filter.mjs';
-import {stepAudioClock} from '../labeler/ui/audio-controller.mjs';
+import {stepAudioClock,fallbackSfxAnchor,anchorFromClock} from '../labeler/ui/audio-controller.mjs';
 import {copyPreset,presetStroke} from '../labeler/ui/chart-canvas.mjs';
 
 test('stage: official camera, inverse on all planes and calibrated HiSpeed',()=>{
@@ -883,10 +883,14 @@ test('Studio integration: single flight, raw prefill round trip, probes, HEAD, p
   });
   upstream.listen(0,'127.0.0.1');await once(upstream,'listening');
   const dir=mkdtempSync(join(tmpdir(),'label-studio-'));
-  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,'--studio-origin','http://127.0.0.1:'+upstream.address().port],
+  const cdn=createServer((req,res)=>{res.writeHead(404);res.end()});
+  cdn.listen(0,'127.0.0.1');await once(cdn,'listening');
+  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,'--studio-origin','http://127.0.0.1:'+upstream.address().port,
+    '--lxns-cdn-origin','http://127.0.0.1:'+cdn.address().port],
     {silent:true,windowsHide:true});
   t.after(async()=>{
     if(upstream.listening)upstream.close();
+    if(cdn.listening)cdn.close();
     if(child.connected){const exit=once(child,'exit');child.send('close');await exit}
     rmSync(dir,{recursive:true,force:true});
   });
@@ -963,7 +967,8 @@ test('native copy and paste guard includes collapsed text selections, numbers an
   assert.equal(isEditingText(null),false);
 });
 
-const sources={lxnsEngine:'const x="a{b}\\\"";',lxnsStage:'stage\\path',lxnsPreview:'预览',handRenderer:'hands'};
+const sources={lxnsEngine:'const x="a{b}\\\"";',lxnsStage:'stage\\path',lxnsPreview:'预览',handRenderer:'hands',
+  audioSync:'export function createAudioMasterClock(){return {}}'};
 const handUi='export function studioHandSource(raw){return raw+"-joined"}';
 const packHtml=(modules=sources,base64=gzipSync('timing').toString('base64'))=>studioHtml().replace(
   '"discarded":invalid',JSON.stringify({moduleSources:modules,embeddedLxnsAssets:{
@@ -973,6 +978,8 @@ const packHtml=(modules=sources,base64=gzipSync('timing').toString('base64'))=>s
 test('LXNS slice extraction confines keys to BOOT maps and decodes only the requested entry',()=>{
   const html=packHtml();
   assert.deepEqual(extractStudioModulesFromHtml(html),sources);
+  const withoutSync={...sources};delete withoutSync.audioSync;
+  assert.deepEqual(extractStudioModulesFromHtml(packHtml(withoutSync)),withoutSync);
   assert.equal(extractEmbeddedAssetFromHtml(html,'judge-timing.bin').buffer.toString(),'timing');
   assert.equal(extractEmbeddedAssetFromHtml(html,'effects/resources.json').buffer.toString(),'{}');
   assert.equal(extractEmbeddedAssetFromHtml(packHtml(sources,'YWJj'),'judge-timing.bin'),null);
@@ -1032,4 +1039,94 @@ test('LXNS proxy: single boot, module identity, patch, asset fallback and disk-o
   assert.equal(await (await get('module/handRenderer.mjs')).text(),'hands-joined');
   assert.equal(await (await get('assets/chunithm.bin')).text(),'notes');
   assert.equal((await get('assets/absent.bin')).status,503);
+  assert.equal(await (await get('module/audioSync.mjs')).text(),sources.audioSync);
+});
+
+test('simultaneous same-hand palm chords and attached AIR keep a smooth wrist path',async()=>{
+  const chart='bpm 0 200\nbeat 0 4/4\ntap 96 9-12\n  air up\ntap 96 13-16\n  air up\ntap 288 4-6';
+  const labelPalm=n=>Object.assign(n,{verified:true,source:'human_edited',hand:'R',primitive:'PALM_JOIN',
+    subPrimitive:'palm',fingers:['R2','R3','R4','R5'],slideRelays:[],airAction:null,row:'upper'});
+  const labelAir=n=>Object.assign(n,{verified:true,source:'human_edited',hand:'R',primitive:'CLOTH_AIR',
+    subPrimitive:'air_wave',fingers:['R2','R3','R4','R5'],slideRelays:[],
+    airAction:{motion:'raise',dir:'up',peakCm:IR.peak,targetX:(n.l+n.r+1)/2},row:'upper'});
+  for(const grouped of [false,true])for(const mode of ['annotations_only','hybrid']){
+    const m=await prefill({chartText:chart}),ms=m.doc.notes[0].ms;
+    for(const n of m.doc.notes){
+      if(n.kind==='tap'&&n.ms===ms)labelPalm(n);
+      else if(n.kind==='air')labelAir(n);
+      else Object.assign(n,{verified:true,source:'human_edited',hand:'L',primitive:'INDEP_PRESS',
+        subPrimitive:'press',fingers:['L2'],slideRelays:[],airAction:null});
+      n.gestureGroupId=grouped&&Math.abs(n.ms-ms)<1?'chord':null;
+    }
+    const t=synth(m,mode),xs=[];
+    for(let at=ms-100;at<=ms+150;at+=dt)xs.push(t.evalPoseAt(at).R.wrist.x);
+    let maxDx=0;for(let i=1;i<xs.length;i++)maxDx=Math.max(maxDx,Math.abs(xs[i]-xs[i-1]));
+    assert.ok(maxDx<0.45,grouped+' '+mode+' max|dx|='+maxDx);
+    assert.ok(Math.abs(t.evalPoseAt(ms).R.wrist.x-t.evalPoseAt(ms+dt).R.wrist.x)<0.08);
+    assert.ok(Math.abs(t.evalPoseAt(ms).R.wrist.x-13)<1.2);
+    const start=Math.round(ms/dt);
+    if(mode==='hybrid')assert.ok(t.mask[start+20]>0.5);
+    const tips=t.tracks.R.tips.filter(tip=>tip.note[start]).map(tip=>tip.x[start]);
+    assert.ok(Math.max(...tips)-Math.min(...tips)<=3.5);
+  }
+});
+
+test('audioSync anchor follows the BGM clock and falls back without 4399',()=>{
+  const fallback=fallbackSfxAnchor({ms:1500,rate:1.25,offsetMs:40,playing:true,audio:{currentTime:1.54}});
+  assert.equal(fallback.seconds,1.5);assert.equal(fallback.rate,1.25);assert.equal(fallback.offsetMs,40);
+  const clock={sfxAnchor:()=>({seconds:1.5,rate:1.25,offsetMs:40,outputLatency:0.012})};
+  assert.deepEqual(anchorFromClock(clock,fallback),clock.sfxAnchor());
+  assert.equal(anchorFromClock(null,fallback),fallback);
+  assert.equal(anchorFromClock({sfxAnchor(){throw Error('missing')}},fallback),fallback);
+});
+
+test('LXNS CDN fallback serves music and jacket with Range and local cache',async t=>{
+  let cdnHits=0;
+  const studio=createServer((req,res)=>{res.writeHead(404);res.end()});
+  const cdn=createServer((req,res)=>{
+    cdnHits++;
+    if(req.url==='/chunithm/music/9.mp3'){
+      const body=Buffer.from('abcdefghij');
+      if(req.method==='HEAD'){res.writeHead(200,{'Content-Type':'audio/mpeg','Content-Length':body.length,'Accept-Ranges':'bytes'});return res.end()}
+      const range=req.headers.range;
+      if(range==='bytes=2-4'){
+        res.writeHead(206,{'Content-Type':'audio/mpeg','Content-Range':'bytes 2-4/10','Accept-Ranges':'bytes','Content-Length':3});
+        return res.end(body.subarray(2,5));
+      }
+      res.writeHead(200,{'Content-Type':'audio/mpeg','Content-Length':body.length,'Accept-Ranges':'bytes'});
+      return res.end(body);
+    }
+    if(req.url==='/chunithm/jacket/9.png'){
+      res.writeHead(200,{'Content-Type':'image/png','Content-Length':4});
+      return res.end(req.method==='HEAD'?undefined:Buffer.from('png!'));
+    }
+    res.writeHead(404);res.end();
+  });
+  studio.listen(0,'127.0.0.1');cdn.listen(0,'127.0.0.1');
+  await Promise.all([once(studio,'listening'),once(cdn,'listening')]);
+  const dir=mkdtempSync(join(tmpdir(),'label-cdn-'));
+  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,
+    '--studio-origin','http://127.0.0.1:'+studio.address().port,
+    '--lxns-cdn-origin','http://127.0.0.1:'+cdn.address().port],{silent:true,windowsHide:true});
+  t.after(async()=>{
+    if(studio.listening)studio.close();
+    if(cdn.listening)cdn.close();
+    if(child.connected){const exit=once(child,'exit');child.send('close');await exit}
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const [{port}]=await once(child,'message'),base='http://127.0.0.1:'+port+'/api/studio/';
+  const info=await (await fetch(base+'music-info/9')).json();
+  assert.equal(info.available,true);assert.equal(info.source,'lxns');
+  assert.equal(info.jacketAvailable,true);assert.equal(info.jacketUrl,'/api/studio/jacket/9');
+  const music=await fetch(base+'music/9');
+  assert.equal(music.status,200);assert.equal(await music.text(),'abcdefghij');
+  const range=await fetch(base+'music/9',{headers:{Range:'bytes=2-4'}});
+  assert.equal(range.status,206);assert.equal(range.headers.get('content-range'),'bytes 2-4/10');
+  assert.equal(await range.text(),'cde');
+  const jacket=await fetch(base+'jacket/9');
+  assert.equal(jacket.status,200);assert.equal(await jacket.text(),'png!');
+  const hits=cdnHits;
+  assert.equal(await (await fetch(base+'music/9')).text(),'abcdefghij');
+  assert.equal(cdnHits,hits);
+  assert.equal((await fetch(base+'music/8')).status,404);
 });

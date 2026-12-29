@@ -13,16 +13,81 @@ export function stepAudioClock({currentMs,durationMs},{elapsedMs,rate=1,offsetMs
   return clamp(next,0,durationMs);
 }
 
+export function fallbackSfxAnchor({ms=0,rate=1,offsetMs=0,playing=false,muted=false,audio=null,context=null}={}){
+  const outputLatency=(context?.outputLatency??0)+(context?.baseLatency??0);
+  const media=Number.isFinite(audio?.currentTime)?audio.currentTime:null;
+  const seconds=media!=null?(media-offsetMs/1000):ms/1000;
+  return {seconds,rate,offsetMs,playing:!!playing&&!muted,muted:!!muted,
+    audioTime:media,outputLatency,currentMs:seconds*1000};
+}
+
+export function anchorFromClock(clock,fallback){
+  try{
+    const anchor=clock?.sfxAnchor?.();
+    if(anchor&&Number.isFinite(anchor.seconds))return anchor;
+  }catch{/* A missing 4399 clock falls back to the local chart time. */}
+  return fallback;
+}
+
+export async function loadStudioAudioSync(fetchImpl=globalThis.fetch){
+  try{
+    const manifest=await (await fetchImpl('/api/studio/lxns/manifest')).json();
+    const url=manifest?.modules?.audioSync?.url;
+    if(!manifest?.available||!url)return null;
+    return await import(url);
+  }catch{return null}
+}
+
+function clockMs(clock){
+  const value=clock?.currentMs;
+  return Number.isFinite(value)?value:null;
+}
+
 export function audioController(s,request){
   const audio=new Audio(),$=id=>document.getElementById(id),view=s.view;
-  let generation=0,blob,hasSource=false,rate=1,blocked=false;
+  let generation=0,blob,hasSource=false,rate=1,blocked=false,sourceUrl=null;
+  let audioSync=null,clock=null,audioCtx=null,decoded=null;
+  const AudioCtx=globalThis.AudioContext||globalThis.webkitAudioContext;
   function status(key,text){
     $('audioStatus').dataset.state=key;
     $('audioStatus').textContent=$('audioStatus').title=text;
     $('loadAudio').title=text+' · 选择本地音频';
   }
+  function context(){
+    if(!AudioCtx)return null;
+    if(!audioCtx||audioCtx.state==='closed')audioCtx=new AudioCtx({latencyHint:'interactive'});
+    s.audioContext=audioCtx;
+    return audioCtx;
+  }
+  async function ensureClock(){
+    if(clock)return clock;
+    audioSync??=await loadStudioAudioSync();
+    if(!audioSync?.createAudioMasterClock)return null;
+    clock=audioSync.createAudioMasterClock({offsetMs:view.audioOffsetMs,sampleRate:48000});
+    clock.attachAudioElement?.(audio);
+    clock.setOffsetMs?.(view.audioOffsetMs);
+    clock.setPlaybackRate?.(rate);
+    clock.setVolume?.(view.muted?0:view.volume);
+    s.audioClock=clock;
+    return clock;
+  }
+  async function attachDecoded(url,token){
+    const ctx=context(),master=await ensureClock();
+    if(!ctx||!master?.attachAudioBuffer||!url)return;
+    try{
+      if(ctx.state==='suspended')await ctx.resume().catch(()=>{});
+      const bytes=await (await fetch(url)).arrayBuffer();
+      if(token!==generation)return;
+      decoded=await ctx.decodeAudioData(bytes.slice(0));
+      if(token!==generation)return;
+      master.attachAudioBuffer(ctx,decoded);
+      master.setOffsetMs?.(view.audioOffsetMs);
+      master.setPlaybackRate?.(rate);
+    }catch{decoded=null}
+  }
   function clear(){
-    generation++;hasSource=blocked=false;
+    generation++;hasSource=blocked=false;sourceUrl=null;decoded=null;
+    clock?.pause?.();clock?.detachAudioBuffer?.();
     audio.pause();audio.removeAttribute('src');audio.load();
     if(blob)URL.revokeObjectURL(blob);
     blob=null;status('none','无音频');
@@ -32,6 +97,7 @@ export function audioController(s,request){
     audio.preservesPitch=true;
     if('webkitPreservesPitch' in audio)audio.webkitPreservesPitch=true;
     audio.playbackRate=rate;
+    clock?.setPlaybackRate?.(rate);
   }
   function align(ms,force){
     if(!hasSource||audio.readyState===0||!Number.isFinite(audio.duration))return;
@@ -39,19 +105,26 @@ export function audioController(s,request){
     const play=s.playing&&!view.muted&&t>=0&&t<audio.duration-.05;
     if(!play&&!audio.paused)audio.pause();
     const resume=play&&audio.paused&&!audio.seeking&&!blocked;
-    if(force||resume)audio.currentTime=clamp(t,0,audio.duration);
+    if(force||resume){
+      audio.currentTime=clamp(t,0,audio.duration);
+      clock?.seek?.(ms);
+    }
     if(resume){
       const token=generation;
+      context()?.resume?.().catch(()=>{});
+      clock?.play?.();
       audio.play().catch(e=>{
         if(token===generation&&e.name!=='AbortError')blocked=true;
       });
-    }
+    }else if(!play)clock?.pause?.();
   }
   const seek=ms=>{blocked=false;align(ms,true)};
   audio.onloadedmetadata=()=>{setRate();seek(s.now)};
   audio.onerror=()=>{if(hasSource&&audio.error)clear()};
   function use(url,key,text){
-    hasSource=true;audio.preload='auto';audio.src=url;audio.load();setRate();status(key,text);
+    hasSource=true;sourceUrl=url;audio.preload='auto';audio.src=url;audio.load();setRate();status(key,text);
+    const token=generation;
+    void ensureClock().then(()=>attachDecoded(url,token));
   }
   async function load(origin,songId){
     clear();
@@ -61,7 +134,7 @@ export function audioController(s,request){
       status('loading','探测音频…');
       const info=await request('/api/studio/music-info/'+id).catch(()=>null);
       if(token!==generation)return;
-      if(info?.available)return use(info.url,'ready','4399 音频');
+      if(info?.available)return use(info.url,'ready',info.source==='lxns'?'落雪音频':'4399 音频');
     }
     status('none','无音频');
   }
@@ -74,18 +147,41 @@ export function audioController(s,request){
     $('volume').value=audio.volume=view.volume;
     $('audioOffset').value=view.audioOffsetMs;
     audio.muted=view.muted;
+    clock?.setVolume?.(view.muted?0:view.volume);
+    clock?.setOffsetMs?.(view.audioOffsetMs);
+    if(s.sfxGain)s.sfxGain.gain.value=view.muted?0:view.volume;
     $('mute').textContent=view.muted?'🔇':'🔊';
     $('mute').setAttribute('aria-pressed',view.muted);
   }
   controls();setRate();status('none','无音频');
+  void ensureClock();
   $('mute').onclick=()=>{view.muted=!view.muted;controls();seek(s.now);saveViewState(view)};
-  $('volume').oninput=e=>{audio.volume=view.volume=+e.target.value;saveViewState(view,true)};
+  $('volume').oninput=e=>{audio.volume=view.volume=+e.target.value;controls();saveViewState(view,true)};
   $('audioOffset').onchange=e=>{
     view.audioOffsetMs=clamp(Math.round(+e.target.value/5)*5,-500,500);
     controls();seek(s.now);saveViewState(view);e.target.blur();
   };
   $('rate').onchange=setRate;
-  return {load,seek,pause:()=>audio.pause(),step(elapsedMs){
+  function sfxAnchor(){
+    return anchorFromClock(clock,fallbackSfxAnchor({
+      ms:s.now,rate,offsetMs:view.audioOffsetMs,playing:s.playing,muted:view.muted,audio,context:audioCtx
+    }));
+  }
+  s.audio={sfxAnchor,clock:()=>clock,context,sourceUrl:()=>sourceUrl};
+  return {load,seek,sfxAnchor,pause(){audio.pause();clock?.pause?.()},step(elapsedMs){
+    if(clock){
+      const tick=clock.tick??clock.step;
+      let next=null;
+      try{
+        const stepped=typeof tick==='function'?tick.call(clock,elapsedMs,s.now):null;
+        next=Number.isFinite(stepped)?stepped:clockMs(clock);
+      }catch{next=clockMs(clock)}
+      if(Number.isFinite(next)){
+        next=clamp(next,0,s.doc.chart.durationMs);
+        align(next,false);
+        return next;
+      }
+    }
     const next=stepAudioClock({currentMs:s.now,durationMs:s.doc.chart.durationMs},
       {audio,hasSource,muted:view.muted,offsetMs:view.audioOffsetMs,rate,elapsedMs});
     align(next,false);
