@@ -1,3 +1,4 @@
+import {pressureSections,crossFeeds} from './pressure-sections.mjs';
 import {splitFlicks,sideOf} from './split-flicks.mjs';
 // Bimanual gestures. Recognition uses onset time, extents and visible
 // neighbours only. Playback replaces motor targets before physical limits.
@@ -7,7 +8,7 @@ const smooth=u=>{u=clamp(u,0,1);return u*u*(3-2*u)};
 const time=k=>k*1000/120,frame=t=>Math.floor(t*.12+.000001),other=h=>h==='L'?'R':'L';
 const hands=['L','R'],sign=h=>h==='L'?-1:1,center=n=>(n.l+n.r+1)/2,width=j=>j.n.r+1-j.n.l;
 const life=j=>j.n.kind==='slide'||j.n.kind==='hold';
-const style={join:'并',palm:'掌',spread:'掌',rub:'搓',glide:'随',brush:'折',red:'滑',flick:'滑'};
+const style={fixedBrace:'守',press:'指压',counter:'对切',join:'并',palm:'掌',spread:'掌',rub:'搓',glide:'随',brush:'折',red:'滑',flick:'滑'};
 const assigned=(j,h,kind,rank,row,unit=j.n.id+1)=>{
  if(!j.duet)j.duet={kind,rank,row,unit};
  j.h=j.entry.hand=j.owner=j.fixed=h;
@@ -136,15 +137,23 @@ export function describeDuet(a,info){
    while(ix<a.airs.length&&a.airs[ix].t<=r.t+.1){const u=a.airs[ix++];if(u.sustain)lock=Math.max(lock,u.n.endMs)}
    r.air=airAt.has(frame(r.t))||lock>r.t+.01;
  }
+ const palms19=prescore(rows,stats);
+
+ const feeds=bridge19(a,rows,stats);
+ const loops=turns19(a,rows,stats);
+ const gold=diagonals19(a,rows,stats);
+ const close19=posts19(a,rows,stats);
+ const cloth19=wrap19(a,rows,stats);
  const twins=twinFlicks(a,rows,stats);
  const sheets=broadSheets(rows,a.airs,stats);
  const sky=prepareAir(a,rows,stats);
  const sweeps=traversals(rows,a.airs,stats);
  const rub=scrubs(rows,stats);
  const rush=rushing(rows,stats);
+ const relay19=rallies19(a,rows,rush,stats);
  const strikes=pulses(rows,stats);
  strikes.push(...bothAvailable(rows,stats));strikes.sort((a,b)=>a.k-b.k);
- return {sky,rows,stats,sweeps,rub,strikes,rush,sheets,twins};
+ return {sky,rows,stats,sweeps,rub,strikes,rush,sheets,twins,palms19,feeds,loops,gold,close19,cloth19,relay19};
 }
 export function performDuet(d,tr,a,lead){
  if(!d)return;
@@ -156,6 +165,14 @@ export function performDuet(d,tr,a,lead){
  for(const v of d.sheets)driveSheets(v,tr,lead);
  for(const v of d.twins)driveTwin(v,tr,lead);
  for(const v of d.sky)enactAir(v,tr,d.stats,lead);
+ for(const p of d.palms19)fingerPulse(p,tr,lead);
+
+ for(const v of d.feeds)drawBridge19(v,tr,lead);
+ for(const p of d.loops)drawTurn19(p,tr,lead);
+ for(const p of d.gold)goldDraw19(p,tr,lead);
+ for(const v of d.close19)drawPosts19(v,tr,lead);
+ for(const v of d.relay19)drawRally19(v,tr,lead);
+ for(const v of d.cloth19)paintWrap19(v,tr,lead,d.stats);
 }
 
 // One hand owns the curving sustain. The free hand reaches around it,
@@ -496,7 +513,7 @@ function drawBeats(group,tracks,lead){
    {ds:[1,2],xs:[x-z*.256,x+z*.256],wrist:x+z*.6,rock:row?.16:-.138,vs:row?[.676,.676]:[.328,.328]};
   const p=last[h],wx=clamp(shape.wrist,.44,15.56);
   a.stop=Math.min(k+2,arm.n-1);a.wx=wx;a.rock=shape.rock;
-  const rooted=p&&p.kind===kind&&a.k-p.k<=Math.min(lead+4,31)&&!r.rails.length&&p.r.index>=r.index-3&&a.rank>p.rank;
+  const rooted=p&&p.kind===kind&&a.k-p.k<=Math.min(lead+4,31)&&!r.rails.length&&p.r.index>=r.index-3&&a.rank>p.rank&&freeGap19(arm,p.stop+1,k,new Set([...p.r.g,...r.g]));
   for(const item of r.g)label(item,h,mode,shape.ds,row);
   // Release the whole unit, move the forearm during the empty beat and
   // return with the same motor. The unused hand never snaps back to rest.
@@ -544,17 +561,22 @@ function rushing(rows,stats){
    chain.push(v);
   }
   if(chain.length<3||chain[2].t-j.t>a.read)continue;
+  // Preserve the ownership of a visible full red stream and its companion.
+  if(chain.some(v=>v.duet||v.redPartner||v.flow==='red'||v.flow==='redBeat'))continue;
+  if(chain.length<=4&&chain.every(v=>tap(v)&&!v.n.isEx)&&a.after>=33)continue;
   if(a.air&&a.g[0].n.kind!=='tap'||a.rails.length)continue;
   const end=chain.at(-1),reach=(end.x-j.x)*dir;
   const flick=chain.some(u=>u.n.kind==='flick');
   if(!flick&&chain.length>=3&&chain.length<=4&&j.stroke?.mode==='red'&&width(j)<2.5)continue;
   if(reach<5.6||!flick&&reach<7.7&&chain.length<5||
     chain.some(j=>j.stroke?.mode==='rub'||j.duet))continue;
-  const past=prev&&prev.end.t+219>=j.t?prev:null;
+  const priorGap=prev?(prev.end.t-prev.j.t)/Math.max(1,prev.chain.length-1):0;
+  const restart=chain.length>=6&&j.n.isEx&&end.n.isEx&&a.after<24&&reach>=7&&(priorGap>a.after*1.55||prev?.dir!==dir);
+  const past=!restart&&prev&&prev.end.t+219>=j.t?prev:null;
   let h=j.x<8?'L':'R';
   if(past&&Math.abs(past.end.x-j.x)>6.2&&j.t-past.end.t<205)h=other(past.h);
   else if(past&&Math.abs(past.end.x-j.x)<3.3&&past.release)h=past.h;
-  else if(j.stroke?.mode==='red'||j.flow==='outward')h=j.h;
+  else if(!restart&&(j.stroke?.mode==='red'||j.flow==='outward'))h=j.h;
   const next=rows[i+chain.length];
   // Do not cut a physically easy reversal or a simultaneous ribbon.
   if(next&&next.t<=j.t+a.read&&next.t-end.t<61&&next.g.length===1&&Math.abs(next.g[0].x-end.x)<=4.5&&
@@ -714,7 +736,7 @@ function broadSheets(rows,airs,stats){
    if(sides.length<3||sides[2].t-sides[0].t>261)continue;
    const startAt=Math.max(a.t,sides[2].t-Math.min(540,a.read)+8);
    const close=bands.at(-1).t;
-   if(end-close>180||width(sides[0])<12)continue;
+   if((end-close>180&&end<=a.t+a.read)||width(sides[0])<12)continue;
    const finish=Math.min(end,close+60);
    const at=airs.filter(q=>Math.abs(q.t-end)<1&&q.n.airDir?.startsWith('up'));
    const lead=spanAt(l.n,startAt+Math.min(181,a.read),startAt+a.read);
@@ -872,4 +894,697 @@ function bothAvailable(g,stats){
    stats.balanced=(stats.balanced??0)+1;
  }
  return out;
+}
+
+
+// A separate motor action for every struck column. The two active
+// digits alternate in time, never issue a simultaneous spread command.
+function prescore(rows,stats){
+ const plan=[];
+ for(const f of pressureSections(rows)){
+  const seq=rows.slice(f.start,f.end+1);
+  const L=f.kind==='four'?f.g.slice(0,2):seq.map(x=>x.g[0]);
+  const R=f.kind==='four'?f.g.slice(2):seq.map(x=>x.g[1]);
+  const pair={kind:f.kind};
+  let ok=true;
+  for(const [slot,js] of [L,R].entries()){
+   const h=hands[slot],z=sign(h),pts=[];
+   for(let i=0;i<js.length;i++){
+    const j=js[i],alt=i?js[i-1]:js[1],lo=j.x<alt.x?j:alt,hi=j.x<alt.x?alt:j;
+    const l=Math.min(lo.n.r+1,hi.n.l),r=Math.max(lo.n.r+1,hi.n.l);
+    const seam=(l+r)/2;
+    const out=(j.x-alt.x)*z>0,digit=out?3:1;
+    const aim=clamp((j===lo?Math.min(l-.47,seam-.98):Math.max(r+.47,seam+.98)),j.n.l+.32,j.n.r+.68);
+    const base=seam+.34*z,rad=digit===1?-1.02:.34;
+    const wx=clamp(base,aim-z*rad-.815,aim-z*rad+.815);
+    if(wx<.2||wx>15.8||i&&digit===pts.at(-1).digit){ok=false;break}
+    pts.push({j,k:frame(j.t),aim,wx,digit});
+   }
+   pair[h]=pts.sort((a,b)=>a.k-b.k);
+  }
+  if(!ok)continue;
+  for(const h of hands){
+   for(const [idx,p] of pair[h].entries()){
+    const j=p.j;
+    lockShot(j,h,f.kind,idx,0,j.n.id+1);
+    j.beat=null;j.redPartner=null;j.flow='keyPress';j.fixed=h;
+    j.role=j.entry.role='TAP';j.digit=p.digit;
+    j.gateEnd=false;j.swoop=null;
+   }
+  }
+  plan.push(pair);stats[f.kind]=(stats[f.kind]||0)+1;
+ }
+ return plan;
+}
+function fingerPulse(pair,tr,lead){
+ for(const h of hands){
+  const hand=tr[h],steps=pair[h],first=steps[0],last=steps.at(-1);
+  hand.rock??=new Float32Array(hand.n);
+  const labelMode=pair.kind==='counter'?'counter':'press';
+  const allowed=k=>hand.pads.every(p=>!p[k]||p[k].j.duet?.kind===pair.kind);
+  let b=first.k;
+  while(b>0&&first.k-b<Math.min(lead,19)&&!hand.ground[b-1]&&!hand.reserved?.[b-1]&&allowed(b-1))b--;
+  const start=hand.x[b],startY=hand.rock[b];
+  const depth=-.041;
+  for(let i=b;i<first.k;i++){
+    const u=smooth((i-b+1)/Math.max(1,first.k-b));
+    hand.x[i]=mix(start,first.wx,u);
+    hand.rock[i]=mix(startY,depth,u);
+    if(i>=first.k-3)hand.z[i]=Math.min(hand.z[i],(first.k-i)*.18);
+  }
+  for(const [i,p]of steps.entries()){
+    const {j,wx,k,aim,digit}=p,previous=steps[i-1];
+    if(previous){
+     for(let d=previous.end+1;d<k;d++){
+      const u=(d-previous.end)/(k-previous.end);
+      clear(hand,d);hand.x[d]=mix(previous.wx,wx,smooth(u));hand.rock[d]=depth;
+      hand.z[d]=.047*Math.sin(Math.PI*u);
+      hand.forms[d]=undefined;
+     }
+    }
+    const ds=[digit];label(j,h,labelMode,ds,0,j.n.id+1);
+    const e=j.entry;
+    e.isMultiFinger=false;e.coordinated=false;e.actionType=0;e.assistFinger=null;
+    e.badgeText=e.shortBadge=h+(digit+1);
+    p.end=Math.min(k+2,(steps[i+1]?.k??hand.n)-2);
+    for(let d=k;d<=p.end;d++){
+     motor(hand,d,j,labelMode,aim,0,{ds,xs:[aim],vs:[digit===1?.362:.396],wrist:wx,rock:depth});
+    }
+  }
+  // Release through the fingertips. Keep a small palm arc near a repeated figure.
+  for(let k=last.end+1;k<=Math.min(last.end+3,hand.n-1)&&!hand.ground[k];k++){
+   const u=(k-last.end)/4;
+   hand.x[k]=mix(last.wx,hand.x[k],smooth(u));
+   hand.rock[k]=mix(depth,hand.rock[k],u);
+  }
+ }
+}
+
+
+// The outgoing flick, its landing on a rail and the return run share
+// one moving hand. The opposite airborne hand traverses above it.
+const lay19=(a,j,h,kind,u,idx=0)=>{
+ lockShot(j,h,kind,idx,+(h==='L'),u??j.n.id+1);
+ j.beat=false;j.redPartner=null;j.gateEnd=false;j.duet.kind=kind;
+ j.role=j.entry.role=life(j)?j.n.kind.toUpperCase():j.n.kind==='flick'?'FLICK':'TAP';
+ for(const e of a.airs)if(e.n.parentId===j.n.id){
+   e.h=e.fixed=e.entry.hand=h;e.preferred=h;
+ }
+};
+function skyLock19(j,h){
+ j.h=j.fixed=j.entry.hand=h;j.preferred=h;
+}
+function bridge19(a,rows,stats){
+ const groups=[];
+ for(const v of crossFeeds(rows,a.airs)){
+   const {r,b,seq,rail:bar,owner:h,partner:y,s,hint,clap}=v;
+   const support=[],back=[],tail=[],stop=bar.n.endMs,sight=bar.read;
+   for(let i=b+1;i<rows.length;i++){
+    const p=rows[i];if(p.t>Math.min(stop+180,Math.max(bar.t+sight,stop+Math.min(sight,165)))||p.g.length!==1)break;
+    if(p.t<stop-.1&&p.t>r.t+r.read)break;
+    const j=p.g[0];if(!tap(j)||j.duet)break;
+    if(p.t<stop-4){
+     if((j.x-8)*s>=.1||p.rails.some(x=>x!==bar))break;
+     support.push(j);
+    }else if(!back.length?Math.abs(p.t-stop)<=18:
+       p.t-back.at(-1).t<75&&(back.at(-1).x-j.x)*s>.45){
+     if(!j.n.isEx)break;back.push(j);
+    }else break;
+   }
+   if(!support.length||support.length>2)continue;
+   if(bar.t+bar.read>=stop&&back.length<3)back.length=0;
+   const u=seq[0].n.id+1;
+   for(const [d,j]of seq.entries())lay19(a,j,h,'feed',u,d);
+   lay19(a,clap,y,'loft');skyLock19(hint,y);lay19(a,bar,h,'land',u);
+   for(const [d,j]of support.entries())lay19(a,j,y,'reach',null,d);
+   for(const [d,j]of back.entries())lay19(a,j,h,'unwind',u,d);
+   groups.push({...v,support,back,tail});
+ }
+ stats.crossFeeds=groups.length;return groups;
+}
+function aim19(hand,k,j,type,x,low=false,shift=0,width=.265){
+ const d=hand.s,y=low?.67:.344,ds=[2,3];
+ x=clamp(x,.34,15.66);
+ motor(hand,k,j,type,x,+low,{ds,xs:[x-d*width,x+d*width],wrist:clamp(x+shift,.28,15.72),vs:[y,y],rock:low?.132:-.081});
+}
+function approach19(arm,k,wx,lead,depth=0){
+ let b=k;
+ while(b>0&&k-b<Math.min(lead,21)&&!arm.ground[b-1])b--;
+ if(b===k)return;
+ const origin=arm.x[b];arm.rock??=new Float64Array(arm.n);
+ const v=arm.rock[b];
+ for(let j=b;j<k;j++){
+  const u=smooth((j-b+1)/(k-b+1));
+  arm.x[j]=mix(origin,wx,u);arm.rock[j]=mix(v,depth,u);
+ }
+}
+function stroke19(arm,chain,{low=false,mode='red',begin=frame(chain[0].t),end=frame(chain.at(-1).t),path=null,span=.258}={}){
+ const unit=chain[0].duet.unit;
+ for(const j of chain)label(j,arm.h,j.n.kind==='flick'?'flick':mode,[2,3],+low,unit);
+ let m=0;
+ for(let k=begin;k<=end&&k<arm.n;k++){
+  while(m+1<chain.length&&frame(chain[m+1].t)<=k)m++;
+  const j=chain[m],next=chain[m+1],p=frame(j.t),q=next?frame(next.t):0;
+  const x=path?path(k,j,m):next?mix(j.x,next.x,clamp((k-p)/Math.max(1,q-p),0,1)):j.x;
+  aim19(arm,k,j,j.n.kind==='flick'?'flick':mode,x,low,0,span);
+ }
+}
+function solid19(a,j,start,end,low=false){
+ const n=j.n;
+ label(j,a.h,'glide',[2,3],+low);
+ for(let k=start;k<end;k++){
+   const [l,r]=spanAt(n,time(k),time(k)+j.read);
+   aim19(a,k,j,'glide',(l+r)/2,low);
+ }
+}
+function fly19(arm,start,stop,x1,x2,dir,hold=4.82){
+ if(stop-start<3)return;
+ for(let k=start+1;k<stop;k++){
+   const u=(k-start)/(stop-start);
+   clear(arm,k);arm.dir[k]=dir;
+   arm.x[k]=mix(x1,x2,smooth(u));
+   arm.z[k]=Math.max(0,Math.min((k-start)*.70,(stop-k)*.607,hold));
+ }
+}
+function drawBridge19(v,tr,lead){
+ const {seq,rail:j,support,clap,s,back,owner:h,partner:y,hint}=v;
+ const first=seq[0],arm=tr[h],free=tr[y];
+ const start=frame(first.t),land=frame(j.t),stop=frame(j.n.endMs);
+ const a=first.x-s*.40,b=j.x;
+ approach19(arm,start,a,lead,-.08);approach19(free,start,clap.x,lead,.135);
+ stroke19(arm,seq,{mode:'flick',end:land-1,path:k=>mix(a,b,(k-start)/Math.max(1,land-start))});
+ solid19(arm,j,land,stop);
+ label(clap,y,'join',[2,3],1);
+ for(let k=start;k<start+2;k++)aim19(free,k,clap,'join',clap.x,true);
+ let prev=clap;
+ for(const q of support){
+   const k=frame(q.t);
+   fly19(free,frame(prev.t)+1,k,prev.x,q.x,hint.n.airDir);
+   label(q,y,'join',[2,3],1);
+   for(let d=k;d<k+2;d++)aim19(free,d,q,'join',q.x,true);
+   prev=q;
+ }
+ const rep=frame(prev.t),horizon=prev.t+prev.read;
+ let next=rep+29;
+ for(let k=rep+3;k<Math.min(free.n,rep+38)&&time(k)<=horizon;k++){
+   if(free.pads.some(p=>p[k]&&p[k].j!==prev&&p[k].j!==j&&!back.includes(p[k].j))){next=k;break}
+ }
+ next=Math.min(next,free.n-1);
+ const x=free.ground[next]?free.x[next]:8+5.3*s;
+ fly19(free,rep+1,next,prev.x,x,s>0?'upright':'upleft');
+ if(back.length>=2){
+  const last=back.at(-1),to=frame(last.t);
+  stroke19(arm,back,{mode:'red',begin:stop,end:to+1,path:k=>mix(back[0].x+s*.32,last.x-s*.54,(k-stop)/(to-stop+1))});
+ }
+}
+
+
+// Preserve the side which began a broad out-and-back stroke. A station
+// on the other side, or the lift ending in that station, is a separate job.
+function turns19(a,rows,stats){
+ const result=[];
+ for(let i=0;i+5<rows.length;i++){
+  const r=rows[i];
+  if(r.read<178||!r.g.length||r.rails.length>2||r.g.length>5)continue;
+  const first=r.g.find(q=>(!q.duet||q.duet?.kind==='turn')&&(q.n.kind==='flick'||q.n.kind==='tap'&&q.n.isEx)&&Math.abs(q.x-8)>=5.35&&width(q)<=3.6);
+  if(!first)continue;
+  const s=first.x<8?1:-1,h=s===1?'L':'R',y=other(h);
+  const chain=[first],speed=rows[i+1].t-r.t;let turns=0,count=0;
+  if(speed<14||speed>57)continue;
+  const held=r.rails.concat(r.g.filter(life));
+  const paired=r.g.filter(q=>q!==first&&tap(q));
+  if(paired.some(q=>q.duet||(q.x-first.x)*s<4)||held.some(q=>q.duet||(q.x-first.x)*s<4))continue;
+  for(let b=i+1;b<rows.length&&b<=i+28;b++){
+   const row=rows[b],prior=chain.at(-1);
+   if(row.t-prior.t>speed*1.29||row.t-prior.t<speed*.72||!turns&&row.t>r.t+r.read||turns&&row.t>chain[turns].t+chain[turns].read)break;
+   const options=row.g.filter(v=>!v.duet&&(v.n.kind==='flick'||tap(v))&&width(v)<=4.05);
+   const ds=(turns?-s:s);
+   const q=options.find(v=>(v.x-prior.x)*ds>.58&&(v.x-prior.x)*ds<4.3);
+   if(!q&&turns)break;
+   if(!q&&(chain.length<4||s*(prior.x-first.x)<7))break;
+   const next=q||options.find(v=>(prior.x-v.x)*s>.57&&(prior.x-v.x)*s<4.3);
+   if(!next||row.g.length>1&&(!turns&&!q||(next.x-first.x)*s>2.4))break;
+   if(!q){turns=chain.length-1;if(row.t>r.t+r.read)break}
+   if(next.n.kind==='flick')count++;
+   chain.push(next);
+   if(turns&&s*(next.x-first.x)<=.6)break;
+  }
+  if(!turns||turns<3||count<2||turns+3>chain.length||Math.abs(chain.at(-1).x-first.x)>2.65)continue;
+  const bearing=a.airs.filter(e=>Math.abs(e.t-r.t)<1&&e.n.kind!=='crush');
+  if(!bearing.length&&!held.length&&!paired.length&&!(first.n.isEx&&chain.filter(q=>q.n.kind==='flick').length>=3))continue;
+  if(chain.slice(1).some(q=>q.duet))continue;
+  const id=first.n.id+1;
+  for(const [n,j]of chain.entries())lay19(a,j,h,'turn',id,n);
+  for(const j of paired)lay19(a,j,y,'loft',paired[0].n.id+1);
+  for(const e of bearing)skyLock19(e,e.n.parentId===first.n.id?h:y);
+  for(const j of held){if(!j.duet)lay19(a,j,y,'station')}
+  const tail=rows[i+chain.length-1],arrive=tail.g.filter(q=>life(q)&&Math.abs(q.x-first.x)>6&&q.n.endMs-q.t>80);
+  const landing=tail.g.find(q=>q!==chain.at(-1)&&tap(q)&&Math.abs(q.x-first.x)>6);
+  if(landing&&arrive.length){lay19(a,landing,y,'station');for(const bar of arrive)lay19(a,bar,y,'station')}
+  result.push({chain,h,y,s,turns,paired,held,bearing,arrive,landing});
+  i+=chain.length-2;
+ }
+ stats.longTurns=result.length;
+ return result;
+}
+function drawTurn19(p,tr,lead){
+ const {chain,h,y,s,turns,paired,held,bearing,arrive,landing}=p,arm=tr[h],side=tr[y];
+ const start=frame(chain[0].t),end=frame(chain.at(-1).t),top=frame(chain[turns].t);
+ const x0=chain[0].x-s*.5,x1=chain[turns].x+s*.12,x2=chain.at(-1).x-s*.38;
+ approach19(arm,start,x0,lead,.13);
+ const mode=chain.some(j=>j.n.kind==='flick')?'flick':'red';
+ stroke19(arm,chain,{low:true,mode,end:end+1,path:k=>k<=top?mix(x0,x1,(k-start)/(top-start)):mix(x1,x2,clamp((k-top)/(end-top),0,1))});
+ if(paired.length){
+  const b=paired[0],x=paired.length===1?b.x:beat({g:paired}),st=paired.length===1?'join':'palm';
+  const v=palmShape({g:paired},y,x,0,true);
+  approach19(side,start,x,lead,-.08);
+  for(const j of paired)label(j,y,st,paired.length===1?[2,3]:v.ds,0);
+  for(let k=start;k<=start+2;k++)
+   if(paired.length===1)aim19(side,k,b,'join',x);
+   else motor(side,k,b,'palm',x,0,v);
+ }
+ if(held.length){
+  const bar=held[0];solid19(side,bar,start+(paired.length?3:0),Math.min(end,frame(bar.n.endMs)),false);
+ }else if(paired.length&&bearing.some(q=>q.h===y)){
+  const fly=bearing.find(q=>q.h===y),n=arrive[0]??landing;
+  const x=n?n.x:clamp(8+s*4.1,.4,15.6);
+  fly19(side,start+2,end,side.x[start+2],x,fly.n.airDir??'up',5.3);
+ }
+ if(arrive.length&&landing){
+   const first=arrive[0],finish=frame(first.n.endMs);
+   for(const j of [landing,...arrive])label(j,y,'glide',[1,2,3,4],0,first.n.id+1);
+   for(let k=end;k<finish;k++){
+    const spans=arrive.map(z=>({j:z,p:spanAt(z.n,time(k),time(k)+z.read)})).sort((a,b)=>a.p[0]-b.p[0]);
+    const lo=spans[0],hi=spans.at(-1),x=(lo.p[0]+lo.p[1]+hi.p[0]+hi.p[1])/4;
+    const d=clamp(.5*(hi.p[0]-lo.p[1])+.51,1.05,1.46);
+    const ds=[1,2,3,4],xs=ds.map((_,b)=>x+side.s*d*(2*b/3-1)),jobs=xs.map(z=>z<x?lo.j:hi.j);
+    motor(side,k,first,'glide',x,0,{ds,xs,jobs,wrist:x,rock:-.108,vs:[.34,.34,.364,.431]});
+   }
+ }
+}
+function diagonals19(a,rows,stats){
+ const out=[];
+ for(const [i,r]of rows.entries()){
+  const j=r.g.find(q=>!q.duet&&q.n.kind==='slide'&&q.n.endMs-q.t>=273&&Math.abs(q.x-8)>=3&&width(q)<=6.2);
+  if(!j||r.rails.length||r.g.filter(life).length!==1||r.read<220)continue;
+  const h=j.x<8?'L':'R',y=other(h),s=h==='L'?1:-1,x=j.x;
+  const init=r.g.filter(q=>q!==j);
+  if(init.length>2||init.some(q=>q.duet||!tap(q)||!q.n.isEx||(q.x-x)*s<5))continue;
+  if(!j.n.nodes?.some(q=>q.ms-j.t<=j.read&&s*(center(q)-j.x)>=7.5))continue;
+  const packages=[];
+  for(let l=i+1;l<rows.length&&rows[l].t<=j.n.endMs+.25;l++){
+   const q=rows[l];if(!q||q.g.length!==1||!tap(q.g[0])||!q.g[0].n.isEx||q.g[0].duet)continue;
+   const seq=[q.g[0]];let dir;
+   for(let b=l+1;b<rows.length;b++){
+    const z=rows[b],n=z.g[0],p=seq.at(-1);if(z.t>j.n.endMs+.8||z.t-p.t>68||z.t>q.t+q.read||z.g.length!==1||!tap(n)||!n.n.isEx||n.duet)break;
+    const dx=n.x-p.x;if(Math.abs(dx)<.86||Math.abs(dx)>4.5||dir&&dir*dx<0)break;
+    dir=Math.sign(dx);seq.push(n);
+   }
+   if(seq.length<3||Math.abs(seq.at(-1).x-seq[0].x)<6.3)continue;
+   const near=spanAt(j.n,q.t,q.t+q.read);
+   if(Math.abs((near[0]+near[1])*.5-seq[0].x)<3.45)continue;
+   packages.push(seq);l+=seq.length-1;
+  }
+  if(!packages.length||packages[0][0].t-j.t>r.read)continue;
+  const until=packages.at(-1).at(-1).t;
+  if(rows.some(q=>q.t>j.t&&q.t<=until&&q.g.some(z=>!packages.some(p=>p.includes(z)))))continue;
+  lay19(a,j,h,'anchorRail');
+  for(const q of init)lay19(a,q,y,'partnerPalm',init[0].n.id+1);
+  for(const seq of packages)for(const [k,q]of seq.entries())lay19(a,q,y,'goldSweep',seq[0].n.id+1,k);
+  out.push({j,h,y,packages,init});
+ }
+ stats.goldSweeps=out.reduce((a,p)=>a+p.packages.length,0);return out;
+}
+function goldDraw19(p,tr,lead){
+ const {j,h,y,packages,init}=p,arm=tr[h],side=tr[y];
+ const a=frame(j.t),b=frame(j.n.endMs);
+ approach19(arm,a,j.x,lead,.132);
+ solid19(arm,j,a,b+1,true);
+ if(init.length){
+   const x=beat({g:init}),v=palmShape({g:init},y,x,0,true);
+   approach19(side,a,x,lead,-.145);
+   for(const n of init)label(n,y,'palm',v.ds,0);
+   for(let k=a;k<=a+2;k++)motor(side,k,init[0],'palm',x,0,v);
+ }
+ let from=a+2;
+ for(const seq of packages){
+  const q=seq[0],on=frame(q.t),end=frame(seq.at(-1).t),last=seq.at(-1),dx=last.x-q.x;
+  for(let k=Math.max(from+1,on-lead);k<on;k++){
+   const u=(k-from)/(on-from);
+   clear(side,k);side.x[k]=mix(side.x[from],q.x,smooth(u));side.z[k]=.74*Math.sin(Math.PI*u);
+  }
+  stroke19(side,seq,{end:end+1,path:k=>q.x+dx*(k-on)/(end-on)});
+  from=end+1;
+ }
+}
+
+// A sudden subdivision change followed by same-way traversals is a
+// new phrase. Prepare for it on the preceding turnaround, not on beat one.
+function rallies19(a,rows,moves,stats){
+ const plans=[];
+ const straight=v=>v&&v.chain.length>=6&&v.chain.every(j=>tap(j))&&
+  v.j.n.isEx&&v.end.n.isEx&&Math.abs(v.end.x-v.j.x)>6.75&&
+  (v.end.t-v.j.t)/(v.chain.length-1)<24.5;
+ for(let i=0;i<moves.length;i++){
+  const start=moves[i];if(!straight(start))continue;
+  const list=[start];
+  for(let q=i+1;q<moves.length;q++){
+   const b=moves[q],p=list.at(-1);
+   if(!straight(b)||b.dir!==start.dir||b.j.t-p.end.t>68||Math.abs(b.j.x-p.j.x)>4.3||b.j.t-p.j.t>p.j.read)break;
+   list.push(b);
+  }
+  if(list.length<2||list[1].end.t>start.j.t+start.j.read)continue;
+  const A=start.dir<0?'R':'L',B=other(A);
+  for(const [idx,v]of list.entries()){
+   const h=idx%2?B:A;
+   v.h=h;v.release=null;
+   for(const j of v.chain)j.h=j.entry.hand=j.fixed=j.owner=h;
+  }
+  const before=moves[i-1],prior=moves[i-2];let wind=null;
+  if(before&&prior&&prior.j.read>=start.j.t-prior.j.t&&list[1].end.t-prior.j.t<=prior.j.read+Math.min(95,prior.j.read*.28)&&
+   start.j.t-before.end.t<45&&before.dir===start.dir&&prior.dir!==before.dir&&
+   before.j.t-prior.end.t<=46&&Math.abs(prior.end.x-before.j.x)<5.25&&
+   [...prior.chain,...before.chain].every(j=>tap(j))){
+    wind=[...prior.chain,...before.chain];
+    before.h=prior.h=B;before.release=prior.release=null;
+    for(const j of wind){j.h=j.entry.hand=j.fixed=j.owner=B;j.duet.unit=wind[0].n.id+1}
+  }
+  const tail=list.at(-1),next=rows.findIndex(r=>r.t>tail.end.t+.01);
+  const reply=[];
+  if(next>=0){
+   let expect=other(tail.h);
+   for(let b=next;b<rows.length-2;b+=3){
+    const r=rows[b],v=rows[b+1],w=rows[b+2];
+    if(r.t-(b===next?tail.end.t:rows[b-1].t)>53||w.t-r.t>93||w.t>r.t+r.read||r.g.length!==1||v.g.length!==1||w.g.length!==1)break;
+    const [key,fl,post]=[r.g[0],v.g[0],w.g[0]];
+    if(!tap(key)||!key.n.isEx||fl.n.kind!=='flick'||!life(post)||Math.abs(post.x-8)>2.4||
+      Math.abs(key.x-8)<3.6||Math.sign(key.x-8)!==sign(expect)||Math.abs(fl.x-8)>=Math.abs(key.x-8)||[key,fl,post].some(j=>j.duet))break;
+    const list=[key,fl,post];for(const [q,j]of list.entries())lay19(a,j,expect,'relayExit',key.n.id+1,q);
+    reply.push({list,h:expect});expect=other(expect);
+   }
+  }
+  plans.push({list,A,B,wind,reply});i+=list.length-1;
+ }
+ stats.relays=plans.length;return plans;
+}
+function drawRally19(p,tr,lead){
+ const {A,B,list,wind,reply}=p,prior={};
+ if(wind){
+  const hand=tr[B],a=frame(wind[0].t),b=frame(wind.at(-1).t);
+  approach19(hand,a,wind[0].x,lead,.12);
+  stroke19(hand,wind,{low:B==='L',begin:a,end:b,path:(k,j,m)=>{
+   const next=wind[m+1];
+   const f=x=>8+(x.x-8)*.84;
+   return next?mix(f(j),f(next),(k-frame(j.t))/Math.max(1,frame(next.t)-frame(j.t))):f(j);
+  }});
+  prior[B]=b;
+ }
+ function over(h,start,x,low){
+  const arm=tr[h],end=prior[h];
+  if(end==null){
+   approach19(arm,start,x,lead,low?.138:-.086);return;
+  }
+  const z=arm.x[end],r=arm.rock[end],u0=Math.max(end,start-lead);
+  for(let k=u0+1;k<start;k++){
+    const v=(k-u0)/(start-u0);
+    clear(arm,k);
+    arm.x[k]=mix(z,x,v);arm.z[k]=.94*Math.sin(Math.PI*v);
+    arm.rock[k]=mix(r,low?.138:-.086,v);
+  }
+ }
+ for(const v of list){
+  const {h,dir,chain}=v,hand=tr[h],low=h==='L';
+  const start=frame(v.j.t),stop=frame(v.end.t),x1=v.j.x+dir*.51,x2=v.end.x-dir*.27;
+  over(h,start,x1+dir*.84,low);
+  for(const j of chain)label(j,h,'red',[2,3],+low,v.unit);
+  let m=0;
+  for(let k=start;k<=stop;k++){
+   while(m+1<chain.length&&frame(chain[m+1].t)<=k)m++;
+   const u=(k-start)/(stop-start);
+   aim19(hand,k,chain[m],'red',mix(x1,x2,u),low,dir*.865*(1-2*u),.317);
+  }
+  if(stop+1<hand.n){aim19(hand,stop+1,chain.at(-1),'red',x2+dir*.42,low,-dir*.865,.31)}
+  prior[h]=stop+1;
+ }
+ for(const {h,list:[cap,f,hold]}of reply){
+  const arm=tr[h],z=sign(h),low=h==='L';
+  const start=frame(cap.t),mid=frame(f.t),stop=frame(hold.t);
+  const x1=cap.x-z*Math.min(width(cap)*.31,1.14),x2=f.x-z*.35;
+  const x3=h==='L'?hold.n.l+.95:hold.n.r+.05;
+  over(h,start,x1-z*.55,low);
+  for(const [j,type]of [[cap,'join'],[f,'flick'],[hold,'glide']])label(j,h,type,[2,3],+low,cap.n.id+1);
+  for(let k=start;k<=stop+2;k++){
+   const x=k<=mid?mix(x1,x2,(k-start)/(mid-start)):mix(x2,x3,Math.min(1,(k-mid)/(stop-mid)));
+   const n=k<mid?cap:k<stop?f:hold;
+   aim19(arm,k,n,k<mid?'join':k<stop?'flick':'glide',x,low,z*mix(-.62,.62,Math.min(1,(k-start)/(stop-start))));
+  }
+  prior[h]=stop+2;
+ }
+}
+
+// Three separated supports. The central HOLD and outer rails dictate
+// stationary wrist anchors. Inner taps are independent index strokes.
+function posts19(a,rows,stats){
+ const out=[];let prev=-1;
+ for(const [i,r]of rows.entries()){
+  if(r.t<prev||r.read<154||r.air||r.g.length>2||!r.g.length||
+    !r.g.every(j=>tap(j)&&!j.duet))continue;
+  const holds=r.rails.filter(j=>j.n.kind==='hold'&&!j.duet&&j.n.endMs>r.t+35);
+  if(holds.length<3)continue;
+  const l=holds.find(j=>j.n.l<1.5&&j.n.r+1<=5),u=holds.find(j=>j.n.r>=14&&j.n.l>=11);
+  const c=holds.find(j=>j.n.l>=4&&j.n.r<=11&&Math.abs(j.x-8)<=1);
+  if(!l||!c||!u||width(c)<2.75||l.n.r>=c.n.l||c.n.r>=u.n.l)continue;
+  const anchor=[l,u],extra=r.rails.filter(q=>q!==c&&q!==l&&q!==u);
+  if(extra.some(q=>q.n.kind!=='slide'||q.duet))continue;
+  const stop=Math.min(...[l,c,u].map(j=>j.n.endMs)),pts=[];
+  const handsAt=(j,slot)=>slot?j.x>c.x&&j.n.l<u.n.l-.3&&j.n.r>=c.n.r:j.x<c.x&&j.n.r>=l.n.r+.3&&j.n.l<=c.n.l;
+  let finish=stop;
+  for(let p=i;p<rows.length;p++){
+   const row=rows[p];
+   if(row.t>=stop-.1)break;
+   if(row.air||row.g.length>2||row.g.some(j=>j.duet||!tap(j)||!handsAt(j,+(j.x>c.x)))||
+     row.g.length===2&&(row.g[0].x-c.x)*(row.g[1].x-c.x)>=0){finish=row.t;break}
+   pts.push(...row.g);
+  }
+  if(!pts.length||pts[0].t-r.t>r.read||c.t+75>r.t||Math.max(l.t,u.t)+54>r.t)continue;
+  // Clearance of each finger from the opposite gap. A single wrist
+  // position must allow both fixed contacts and the active inner key.
+  const poses=anchor.map((j,index)=>{
+    const h=hands[index],z=sign(h);
+    const x=index?Math.min(c.n.r+.63,9.65):Math.max(c.n.l+.37,6.35);
+    const w=x+z*2.49;
+    const edge=clamp(w+z*1.71,j.n.l+.23,j.n.r+.77);
+    const indexX=w-z*1.04;
+    return {h,z,w,x,edge,indexX};
+  });
+  if(poses.some(({w,edge,z})=>Math.abs(edge-w-z*1.02)>.85))continue;
+  const taps=pts.filter(j=>j.t<finish);
+  if(!taps.length||taps.some(j=>{
+    const q=poses[+(j.x>c.x)];return q.indexX<j.n.l-.22||q.indexX>j.n.r+1.22;
+  }))continue;
+  for(const j of taps)lay19(a,j,j.x<c.x?'L':'R','pinTap');
+  prev=finish;
+  out.push({t:r.t,poses,anchor,c,taps,finish});
+ }
+ stats.fixedSupports=out.length;return out;
+}
+function drawPosts19(p,tr,lead){
+ const {poses,anchor,c,taps,finish}=p;
+ const first=frame(p.t),begin=Math.max(0,frame(Math.max(c.t+75,...anchor.map(j=>j.t+54))),first-Math.min(lead,16)),end=frame(finish);
+ for(const [i,{h,z,x,w,edge,indexX}]of poses.entries()){
+   const arm=tr[h],part=taps.filter(j=>j.h===h),bar=anchor[i];
+   if(!part.length&&end<begin)continue;
+   let b=0;
+   label(bar,h,'fixedBrace',[4],0);
+   for(const j of part)label(j,h,'press',[1],0);
+   for(let k=begin;k<end;k++){
+    if(k<first&&arm.pads.some(g=>g[k]&&tap(g[k].j)&&g[k].j.t<p.t))continue;
+    while(b<part.length&&frame(part[b].t)+2<k)b++;
+    const j=part[b],hit=j&&k>=frame(j.t);
+    const ds=[0,4],xs=[x,edge],jobs=[c,bar],vs=[.75,.564];
+    if(hit){ds.push(1);xs.push(clamp(indexX,j.n.l+.28,j.n.r+.72));jobs.push(j);vs.push(.365)}
+    motor(arm,k,bar,'fixedBrace',w,0,{ds,xs,wrist:w,jobs,vs,rock:-.022});
+    for(const d of ds){
+     const v=arm.pads[d][k];v.unit=v.j.n.id+1;
+     if(d===1)v.control='press';
+    }
+   }
+ }
+ const q=c.entry;
+ q.hand='L';q.primaryFinger='L1';q.assistFinger='R1';q.control='fixedBrace';
+ q.fingers=q.strikes=['L1','R1'];q.badgeText=q.shortBadge='双拇指守条';q.isMultiFinger=true;q.coordinated=true;
+}
+
+
+// AIR-hold relays. Resolve the parent of each direction explicitly.
+// A side-by-side downbeat and outward flick on one flank describe a
+// single hand: return already in motion, touch, wipe and leave again.
+// Distant down/up heads swap the two hands instead. The play engine
+// receives only the actual finger and wrist trajectory.
+const dir19=x=>x<8?-1:1;
+const up19=q=>q.n.kind==='air'&&q.n.airDir?.startsWith('up');
+const down19=q=>q.n.kind==='air'&&q.n.airDir?.startsWith('down');
+function wrap19(a,rows,stats){
+ const stamps=new Map(),lane=[],events=[],count={cloth:0,switchCloth:0,windmill:0};
+ const stamp=t=>Math.round(t*500);
+ for(const q of a.airs){
+   const k=stamp(q.t);if(!stamps.has(k))stamps.set(k,[]);stamps.get(k).push(q);
+ }
+ const at=r=>stamps.get(stamp(r.t))??[];
+ const linked=(j,q)=>q.n.parentId===j.n.id||q.n.parentId==null&&Math.abs(j.x-q.x)<.35;
+ for(const r of rows){
+   if(r.read<155)continue;
+   const onset=at(r);
+   const up=onset.filter(up19),down=onset.filter(down19);
+   const high=r.g.filter(j=>j.n.kind==='flick'&&up.some(q=>linked(j,q)));
+   if(high.length!==1||high[0].duet)continue;
+   const f=high[0],rise=up.find(q=>linked(f,q));
+   const d=r.g.find(j=>tap(j)&&!j.duet&&down.some(q=>linked(j,q)));
+   const sink=d&&down.find(q=>linked(d,q));
+   if((d&&down.length>2)||up.length>2||onset.some(q=>q.n.kind==='crush'))continue;
+   const next=onset.filter(q=>q.sustain&&q.n.kind!=='crush');
+   const v={r,f,d,sink,rise,next};
+   lane.push(v);
+ }
+ for(const [idx,v]of lane.entries()){
+  const {f,d,r,sink,rise,next}=v;
+  if(f.duet||d?.duet||width(f)<1.95)continue;
+  const s=d?Math.sign(f.x-d.x):dir19(f.x),h=s<0?'L':'R',y=other(h);
+  let type;
+  if(d){
+   const gap=Math.max(f.n.l-d.n.r-1,d.n.l-f.n.r-1);
+   if(gap<-.1||Math.abs(f.x-d.x)<1.8)continue;
+   if(gap<=1.05&&Math.abs(f.x-d.x)<=6&&
+      (s*(f.x-8)>=1.75||d.n.isEx&&s*(f.x-8)>-.1))type='cloth';
+   else if(Math.abs(d.x-f.x)>=6.35&&s*(f.x-8)>1&&s*(d.x-8)<-.7)type='switchCloth';
+   else continue;
+  }else{
+   // Staggered variation: the same side lifts repeatedly, the other
+   // side is keeping a separate rhythm; no synthetic down arrow.
+   const near=z=>z&&Math.abs(z.f.x-f.x)<=1.2&&Math.abs(z.r.t-r.t)>=180&&Math.abs(z.r.t-r.t)<=535;
+   if(Math.abs(f.x-8)<2.3||(!near(lane[idx-1])&&!(lane[idx+1]?.r.t<=r.t+r.read&&near(lane[idx+1])))&&(!next.length||r.g.length>2))continue;
+   if(next.length===0&&width(f)<3.5)continue;
+   type='windmill';
+  }
+  if(f.stroke&&f.stroke.mode==='rub'||r.rails.some(j=>s*(j.x-8)>2.1&&j.n.endMs>r.t+10))continue;
+  const companion=r.g.filter(j=>j!==f&&j!==d);
+  if(companion.some(j=>j.duet||!tap(j)&&!life(j)||s*(j.x-f.x)>-2.5))continue;
+  if(type!=='switchCloth'&&companion.some(j=>s*(j.x-8)>1.2))continue;
+  // Do not split an existing outward run, cut a long hold, or draw a
+  // windmill across a separate rapid sequence of adjacent flicks.
+  const nearRow=rows[r.index+1];
+  if(r.after<80&&nearRow?.g.some(j=>j.n.kind==='flick'&&s*(j.x-8)>-1))continue;
+  if(type==='windmill'&& !d && !next.length && companion.length>1)continue;
+  const lo=type==='cloth'?Math.min(f.n.l,d.n.l):f.n.l;
+  const hi=type==='cloth'?Math.max(f.n.r,d.n.r)+1:f.n.r+1;
+  const er=type==='cloth'?(s>0?f.n.l:f.n.r+1):f.x;
+  const x0=type==='cloth'?er-s*.53:clamp(er-s*Math.min(1.32,width(f)*.29),lo+.26,hi-.26);
+  const x1=clamp(type==='cloth'?er+s*2.37:er+s*Math.min(1.22,width(f)*.31),lo+.37,hi-.37);
+  const unit=f.n.id+1;
+  lay19(a,f,h,type,unit);skyLock19(rise,h);
+  if(d){
+    const keyHand=type==='cloth'?h:y;
+    lay19(a,d,keyHand,type,type==='cloth'?unit:undefined);
+    skyLock19(sink,keyHand);
+  }
+  // An AIR-HOLD at this same beat is the new high role. The old high
+  // hand may come down to take its own downbeat.
+  for(const q of next)if(q.n.kind==='airhold'||Math.abs(q.x-f.x)<4)skyLock19(q,h);
+  for(const q of companion){
+   if(life(q)){q.h=q.owner=q.fixed=q.entry.hand=y}
+   else if(!q.stroke&&!q.sweep){q.h=q.owner=q.fixed=q.entry.hand=y}
+  }
+  const offs=[];
+  let end=next.length?Math.min(...next.map(q=>q.n.endMs)):r.t+172;
+  // New ground decisions use their own current contacts. Do not carry
+  // the first stroke across an unrelated note.
+  const late=Math.min(r.t+Math.min(490,r.read),end-.1);
+  for(let b=r.index+1;b<rows.length&&rows[b].t<=late;b++){
+    const row=rows[b];
+    if(at(row).some(q=>q.n.kind!=='crush'||q.sustain))break;
+    if(row.g.some(j=>!tap(j)||j.duet||s*(j.x-8)>1.15||j.stroke||j.sweep)||row.g.length>2||row.rails.length)break;
+    if(row.g.length===2&&row.g[1].n.l-row.g[0].n.r-1>1.2)break;
+    if(row.t-r.t<83)break;
+    for(const j of row.g)lay19(a,j,y,'clothBeat',row.g[0].n.id+1);
+    offs.push(row);
+  }
+  count[type]++;
+  events.push({...v,s,h,y,type,x0,x1,companion,offs,end});
+ }
+ Object.assign(stats,count);return events;
+}
+function paintWrap19(group,tr,lead,stats){
+ const {f,r,d,s,h,y,type,x0,x1,next,end,offs,companion,rise}=group;
+ const arm=tr[h],free=tr[y],k=frame(r.t);
+ const start=k-(type==='cloth'?1:0),finish=k+5;
+ const occupied=(a,j)=>a.pads.some(p=>p[j]&&p[j].j!==f&&p[j].j!==d&&!companion.includes(p[j].j));
+ if(start<1||finish>=arm.n||[start,k,k+1,k+2,k+3,k+4].some(b=>occupied(arm,b))){
+   stats.wipeConflicts=(stats.wipeConflicts??0)+1;return;
+ }
+ label(f,h,'flick',[2,3],0,f.n.id+1);
+ if(d&&type==='cloth')label(d,h,'flick',[2,3],0,f.n.id+1);
+ for(let b=start-1;b>=Math.max(0,start-Math.min(lead,18));b--){
+   if(occupied(arm,b)||arm.ground[b]&&!arm.pads.some(p=>p[b]?.j===f||d&&p[b]?.j===d))break;
+   const age=start-b,w=1-smooth(age/18);
+   arm.x[b]=mix(arm.x[b],x0-s*Math.min(1,age*.16),w);
+   if(type==='cloth'){
+    clear(arm,b);arm.z[b]=Math.min(Math.max(arm.z[b],Math.min(age*.59,4.97)*Math.min(1,(18-age)/6)),age*.623);
+    arm.dir[b]=d?group.sink.n.airDir:'down';
+   }
+ }
+ // Ensure the motion across the shared edge begins near the TAP and
+ // continues far enough inside the FLICK before the hand lifts.
+ for(let b=start;b<=finish;b++){
+   const n=b-start,u=n/(finish-start);
+   const x=mix(x0,x1,.84*u+.16*smooth(u));
+   aim19(arm,b,n===0&&type==='cloth'?d:f,'flick',x,false,0,.281);
+ }
+ if(d&&type==='switchCloth'){
+   const overlap=companion.find(q=>life(q)&&q.n.l<=d.x&&q.n.r+1>=d.x);
+   approach19(free,k,d.x,lead,.133);
+   label(d,y,'join',[2,3],1);
+   for(let b=k;b<k+3;b++)aim19(free,b,b===k||!overlap?d:overlap,'join',d.x,true);
+ }
+ if(companion.length&&companion.length<=2&&companion.every(tap)&&type!=='switchCloth'&&
+     !r.rails.length&&companion.every(z=>!z.duet&&Math.abs(z.x-f.x)>4)){
+    const x=beat({g:companion});
+    const palm=companion.length>1,shape=palm?palmShape({g:companion},y,x,1,true):null;
+    for(const j of companion)label(j,y,palm?'palm':'join',shape?.ds??[2,3],1);
+    for(let b=k;b<k+3;b++){
+     if(palm)motor(free,b,companion[0],'palm',x,1,shape);
+     else aim19(free,b,companion[0],'join',x,true);
+    }
+ }
+ for(const row of offs)drawBeats([{r:row,h:y,kind:'clothBeat',row:1,rank:0,x:beat(row),palm:row.g.length>1,k:frame(row.t)}],tr,lead);
+ let room=Math.min(arm.n-1,frame(end),finish+Math.min(lead,27));
+ for(let b=finish+1;b<=room;b++)if(occupied(arm,b)){room=b;break}
+ for(let b=finish+1;b<room;b++){
+   const u=b-finish;
+   clear(arm,b);
+   const guided=next.length?Math.min(5.02,u*.705):Math.min(4.93,u*.705,(room-b)*.62);
+   arm.z[b]=Math.min(Math.max(guided,arm.z[b]),u*.708,(room-b)*.625+Math.max(0,arm.z[room]));
+   arm.x[b]=mix(x1,arm.x[b],smooth(u/Math.max(2,room-finish)));
+   arm.dir[b]=rise.n.airDir;
+ }
+ stats.clothDrawn=(stats.clothDrawn??0)+1;
+}
+
+function freeGap19(arm,begin,end,owned){
+  for(let k=begin;k<end;k++){
+    if(arm.reserved?.[k] ||
+       arm.holdArm?.[k] ||
+       arm.returnArc?.[k])return false;
+
+    if(arm.slots[k].some(c=>!owned.has(c.j)))
+      return false;
+
+    if(arm.pads.some(p=>
+      p[k]&&!owned.has(p[k].j)))
+      return false;
+
+    if(arm.ground[k]&&
+       !arm.pads.some(p=>p[k]))
+      return false;
+  }
+  return true;
 }

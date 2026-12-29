@@ -2185,10 +2185,10 @@
       while (left2 < i && ms2 - notes[left2].ms > 2) left2++;
       while (right2 < count && notes[right2].ms - ms2 <= 2) right2++;
       while (mine < mines.length && ms2 - mines[mine].ms > 80) mine++;
-      let near2 = 0, curve2 = 0;
+      let near3 = 0, curve2 = 0;
       for (let k = mine; k < mines.length && mines[k].ms - ms2 <= 80; k++) {
         if (mines[k].r + 1 >= l - 1 && mines[k].l <= r + 2) {
-          near2 = 1;
+          near3 = 1;
           break;
         }
       }
@@ -2217,7 +2217,7 @@
         prev ? clamp((x2 - mid(prev)) / 16, -1, 1) : 0,
         next ? clamp((mid(next) - x2) / 16, -1, 1) : 0,
         clamp(right2 - left2, 1, 4) / 4,
-        near2
+        near3
       ], i * 24);
     }
     if (!eventMs.every(Number.isFinite) || !feats.every(Number.isFinite)) throw Error("Invalid chart geometry");
@@ -2300,7 +2300,7 @@
     const dx = b.x * p.pitch - x2, dy = depthOf(b) * p.depth - y, dz = b.z * p.zScale - z, W = p.pitch * 16;
     if (!finite(x2 + y + z + dx + dy + dz) || Math.max(z, z + dz) + r < p.beams[0].z) return mask;
     for (let i = 0; i < 6; i++) {
-      let hit = function(u) {
+      let hit2 = function(u) {
         const v = clamp2(u, 0, 1), cx = x2 + dx * v;
         return (cx - clamp2(cx, 0, W)) ** 2 + (yy + dy * v) ** 2 + (zz + dz * v) ** 2 <= r * r;
       };
@@ -2308,7 +2308,7 @@
       if (mask & 1 << i || hz < Math.min(z, z + dz) - r || hz > Math.max(z, z + dz) + r) continue;
       const xx = x2, yy = y - hy, zz = z - hz;
       const d = dy * dy + dz * dz, dot = yy * dy + zz * dz, e = d + dx * dx;
-      if (hit(0) || hit(1) || d > 0 && hit(-dot / d) || e > 0 && (hit(-(dot + xx * dx) / e) || hit(-(dot + (xx - W) * dx) / e)) || dx && (hit(-x2 / dx) || hit((W - x2) / dx))) mask |= 1 << i;
+      if (hit2(0) || hit2(1) || d > 0 && hit2(-dot / d) || e > 0 && (hit2(-(dot + xx * dx) / e) || hit2(-(dot + (xx - W) * dx) / e)) || dx && (hit2(-x2 / dx) || hit2((W - x2) / dx))) mask |= 1 << i;
     }
     return mask;
   }
@@ -2475,17 +2475,17 @@
   var D2 = IR.depth;
   var F = 120;
   var limits = Object.freeze({
-    x: 218,
-    y: 95,
+    x: 290,
+    y: 109,
     up: IR.up,
     down: IR.down,
-    arm: 298,
-    armDxChange: 63,
-    tip: 352,
-    relative: 167,
-    relX: 127,
-    relY: 136,
-    relZ: 128,
+    arm: 343,
+    armDxChange: 87,
+    tip: 396,
+    relative: 209,
+    relX: 157,
+    relY: 164,
+    relZ: 156,
     body: 16.2
   });
   var clip = (x2, l, r) => Math.min(r, Math.max(l, x2));
@@ -2547,7 +2547,53 @@
     }
     return [l, r];
   }
-  function wristStep(t, k, raw, lead, v, last) {
+  var CRUISE19 = 238;
+  var NORMAL19 = CRUISE19 - 1e-5;
+  function effortBudget19() {
+    const fast = new Uint8Array(119);
+    const load2 = new Float64Array(239);
+    let index = 0, run = 0, hot = 0, used = 0;
+    function reserve2(speed) {
+      let q = Math.min(speed, CRUISE19);
+      let x2 = Math.min(speed, B.x);
+      while (x2 > B.armDxChange) {
+        x2 -= B.armDxChange;
+        q += Math.min(x2, CRUISE19);
+      }
+      return q;
+    }
+    function radius(brake) {
+      let l = Math.abs(brake);
+      let h = run >= 15 || hot >= 51 ? NORMAL19 : B.arm;
+      const available = 207 * CRUISE19 - used - 1e-4;
+      if (l > h + 1e-7 || reserve2(l) > available + 1e-6)
+        throw Error("H19 exhausted brake reserve");
+      if (reserve2(h) <= available) return h;
+      for (let i = 0; i < 28; i++) {
+        const m = (l + h) * 0.5;
+        if (reserve2(m) <= available) l = m;
+        else h = m;
+      }
+      return l;
+    }
+    function commit(V) {
+      const speed = Math.hypot(V.x, V.y, V.z);
+      const f = +(speed > CRUISE19);
+      const q = Math.min(speed, CRUISE19);
+      if (!Number.isFinite(speed) || speed > limits.arm + 1e-7 || run * f + f > 15 || hot + f > 51 || used + q > 207 * CRUISE19 + 1e-6)
+        throw Error("H19 effort invariant");
+      run = f ? run + 1 : 0;
+      const a = index % fast.length;
+      const b = index % load2.length;
+      hot += f - fast[a];
+      used += q - load2[b];
+      fast[a] = f;
+      load2[b] = q;
+      index++;
+    }
+    return { radius, commit };
+  }
+  function wristStep(t, k, raw, lead, v, last, budget) {
     const p = k - 1, x2 = t.x[p], z = t.z[p], r = t.rock[p];
     const ground2 = !!t.ground[k];
     let want = raw.x[k], height = raw.z[k];
@@ -2563,18 +2609,36 @@
         depth = mix2(depth, raw.r[j], 0.22);
     }
     const A = B.armDxChange;
-    let L = Math.max(-B.x, v - A);
-    let H = Math.min(B.x, v + A);
+    let fast = 0;
+    for (let b = p; b > 0 && b > p - 30; b--) fast += +(Math.abs(t.x[b] - t.x[b - 1]) * unit > 218.001);
+    let peak = fast >= 16 ? 218 : 247;
+    if (!ground2 && fast < 16 && Math.abs(want - x2) > 0.65) {
+      let impulses = 0, lastSign = 0;
+      for (let b = Math.max(1, k - 16); b < k; b++) {
+        const step2 = t.x[b] - t.x[b - 1], sign5 = Math.abs(step2) > 0.7 ? Math.sign(step2) : 0;
+        if (sign5 && lastSign !== sign5) impulses++;
+        lastSign = sign5;
+      }
+      if (impulses < 2 || lastSign === Math.sign(want - x2)) peak = B.x;
+    }
+    let L = Math.max(-peak, v - A);
+    let H = Math.min(peak, v + A);
     const end = A * (t.n - k);
     L = Math.max(L, -end);
     H = Math.min(H, end);
     if (last > 0.109 * unit) L = Math.max(L, -0.095 * unit);
     if (last < -0.109 * unit) H = Math.min(H, 0.095 * unit);
-    const vy = clip((depth - r) * D2 * F, -B.y, B.y);
     const brake = clip(0, L, H);
+    const R = budget.radius(brake);
+    const maxY = Math.sqrt(Math.max(
+      0,
+      R * R - brake * brake
+    ));
+    const yCap = Math.min(B.y, maxY);
+    const vy = clip((depth - r) * D2 * F, -yCap, yCap);
     const maxZ = Math.sqrt(Math.max(
       0,
-      B.arm ** 2 - vy * vy - brake * brake
+      R * R - vy * vy - brake * brake
     ));
     const vz = clip(
       (height - z) * Z * F,
@@ -2582,8 +2646,8 @@
       Math.min(B.up, maxZ)
     );
     const maxX = Math.sqrt(Math.max(
-      0,
-      B.arm ** 2 - vy * vy - vz * vz
+      brake * brake,
+      R * R - vy * vy - vz * vz
     ));
     L = Math.max(L, -maxX);
     H = Math.min(H, maxX);
@@ -2601,8 +2665,10 @@
     if (l <= h) {
       L = l;
       H = h;
+    } else if (active) {
+      L = H = clip((l + h) * 0.5, L, H);
     }
-    if (!ground2 && !active) {
+    if (H > L + 0.01) {
       for (let j = k + 1; j <= stop; j++) {
         if (!t.ground[j]) continue;
         const [a, b] = reachBand(
@@ -2612,12 +2678,15 @@
         if (a <= H && b >= L) {
           L = Math.max(L, a);
           H = Math.min(H, b);
+        } else if (!ground2 && !active) {
+          L = H = clip((a + b) * 0.5, L, H);
+          break;
         }
       }
     }
     const now = clip((want - x2) * unit, L, H);
     let vx = now;
-    if (k < stop && Math.abs(now) > A * 0.5) {
+    if (k < stop && Math.abs(now) > A * 0.5 && (!active || L < H)) {
       const target = (raw.x[k + 1] - x2) * unit;
       if (Math.sign(now) * (target - now) < Math.abs(now) - A)
         vx = clip((target + Math.sign(now) * A) * 0.5, L, H);
@@ -2658,7 +2727,7 @@
       const dx = (q.x - g.x) * P;
       const dy = (q.deckV - g.deckV) * D2;
       const dz = (q.z - g.z) * Z;
-      const c = dx * dx + dy * dy + (pad ? 10 : 5) * dz * dz + 0.08 * (a.d - want.d) ** 2 + 0.02 * (a.a - want.a) ** 2;
+      const c = dx * dx + dy * dy + (pad ? 15 : 6) * dz * dz + (pad && q.z + w3.z > ALT + 0.012 ? 80 : 0) + (!pad && q.z + w3.z < ALT + 0.033 ? 120 : 0) + 0.08 * (a.d - want.d) ** 2 + 0.02 * (a.a - want.a) ** 2;
       if (c < cost) {
         cost = c;
         best = { a, b };
@@ -2681,21 +2750,28 @@
       d: want.d
     };
     function ray(a, b) {
-      let hit = -1;
+      let hit2 = -1;
       for (let j = 4; j >= 0; j--) {
         const u = j / 4;
         if (offer(blendInput(a, b, u))) {
-          hit = j;
+          hit2 = j;
           break;
         }
       }
-      if (hit < 0 || hit === 4) return;
-      let l = hit / 4, r = (hit + 1) / 4;
+      if (hit2 < 0 || hit2 === 4) return;
+      let l = hit2 / 4, r = (hit2 + 1) / 4;
       for (let j = 0; j < 3; j++) {
         const m = (l + r) / 2;
         if (offer(blendInput(a, b, m))) l = m;
         else r = m;
       }
+    }
+    if (!pad && old.a > 0.36) {
+      offer({ ...old, a: 0.305, d: 0 });
+      offer({ ...old, a: 0.348, d: 0 });
+    } else if (pad && old.a < 0.5) {
+      offer({ ...old, a: 0.5, d: 0 });
+      offer(hold2);
     }
     ray(old, want);
     ray({ ...old, a: want.a, d: want.d }, want);
@@ -2729,9 +2805,10 @@
       t.bones = t.fingers.map(() => new Float32Array(9 * n));
       let previous = Array(5).fill(null);
       let v = 0, last = 0;
+      const budget = effortBudget19();
       for (let k = 0; k < n; k++) {
         const p = Math.max(0, k - 1);
-        const w3 = k ? wristStep(t, k, raw, lead, v, last) : {
+        const w3 = k ? wristStep(t, k, raw, lead, v, last, budget) : {
           x: raw.x[0],
           r: raw.r[0],
           z: Math.max(0, raw.z[0])
@@ -2761,6 +2838,7 @@
           out = attempt();
         }
         const V = velocity();
+        if (k) budget.commit(V);
         for (let i = 0; i < 5; i++) {
           let a = out[i];
           if (!a && previous[i] && validChain(
@@ -2801,6 +2879,118 @@
     const from = (j, p) => ({ x: x2 + get(j), deckV: rock + get(j + 1), z: z + get(j + 2), p });
     const tp = press > 0.47 ? 0 : -0.025 * (1 - 2 * press);
     return { pip: from(0, mix2(-0.075, tp, 0.48)), dip: from(3, mix2(-0.075, tp, 0.8)), tip: from(6, tp) };
+  }
+
+  // runtime/v2/pressure-sections.mjs
+  var width = (j) => j.n.r + 1 - j.n.l;
+  var hit = (r, minWidth = 1.94) => r && !r.air && !r.rails.length && r.g.length > 0 && r.g.every((j) => j.n.kind === "tap" && width(j) >= minWidth && !j.duet);
+  var red = (r, arity) => hit(r, 1.5) && r.g.length === arity && r.g.every((j) => !j.n.isEx);
+  var near = (a, b, d) => Math.abs(a - b) <= d;
+  var crosses = (a, b, c) => Math.sign(a - b) === -Math.sign(b - c);
+  function fourColumns(rows, i) {
+    const a = rows[i];
+    if (!red(a, 1)) return;
+    const b = rows[i + 1], c = rows[i + 2], d = rows[i + 3];
+    if (!b || !c || !d || d.t > a.t + a.read || !red(b, 1) || !red(c, 1) || !red(d, 1)) return;
+    const dt3 = (d.t - a.t) / 3;
+    if (dt3 < 31.5 || dt3 > 130 || !near(b.t - a.t, dt3, Math.max(3, dt3 * 0.1)) || !near(d.t - c.t, dt3, Math.max(3, dt3 * 0.1))) return;
+    const all = [a, b, c, d].map((r) => r.g[0]), dir3 = Math.sign(all[1].x - all[0].x);
+    if (!dir3) return;
+    const g = dir3 > 0 ? all : all.slice().reverse();
+    if (g.some((j) => width(j) > 5.1) || g[1].x > 8.85 || g[2].x < 7.15 || g[3].x - g[0].x < 5.9) return;
+    for (let m = 1; m < 4; m++) {
+      const step2 = g[m].x - g[m - 1].x;
+      if (step2 < 1.58 || step2 > 5.72 || m !== 2 && g[m].n.l - g[m - 1].n.r - 1 > 2) return;
+    }
+    const span = g[3].n.r + 1 - g[0].n.l;
+    const continues = (r, j, s, at2) => {
+      if (!r || r.t > a.t + a.read || r.g.length !== 1 || r.rails.length || !near(Math.abs(r.t - at2), dt3, Math.max(2.9, dt3 * 0.118))) return false;
+      const q = r.g[0];
+      if (!["tap", "flick"].includes(q.n.kind)) return false;
+      const move = s * (q.x - j.x);
+      return move > 0 && move < 4.25 || (q.n.isEx || q.n.kind === "flick" || width(q) <= 2.2) && Math.abs(move) < 4.4 && dt3 < 48;
+    };
+    if (continues(rows[i - 1], all[0], -dir3, a.t) || continues(rows[i + 4], all[3], dir3, d.t)) return;
+    const regular = span >= 13.5 && g.every((j) => width(j) >= 2.75) && g[1].x <= 7.5 && g[2].x >= 8.5;
+    if (!regular && (dt3 < 39 || Math.max(...g.map(width)) - Math.min(...g.map(width)) > 1.2)) return;
+    return { start: i, end: i + 3, all, g, dir: dir3, dt: dt3, regular };
+  }
+  function twinColumns(rows, i) {
+    const a = rows[i], b = rows[i + 1], c = rows[i + 2];
+    if (!c || !red(a, 2) || !red(b, 2) || !red(c, 2) || c.t > a.t + a.read) return;
+    const dt3 = b.t - a.t;
+    if (dt3 < 45 || dt3 > 136 || !near(c.t - b.t, dt3, 4)) return;
+    const safe = (r) => r.g[1].n.l >= r.g[0].n.r + 1 && r.g[0].x <= 8.65 && r.g[1].x >= 7.35 && r.g.every((j) => width(j) <= 5.1);
+    if (!safe(a) || !safe(b) || !safe(c)) return;
+    function trial(u, v, w3) {
+      for (let m = 0; m < 2; m++) {
+        const p = u.g[m], q = v.g[m], z = w3.g[m];
+        if (!crosses(p.x, q.x, z.x) || Math.abs(z.x - p.x) > 1.55) return false;
+        for (const f of [p, z]) {
+          const move = Math.abs(q.x - f.x);
+          if (move < 1.42 || move > 5.65 || move - (width(q) + width(f)) / 2 > 2.25) return false;
+        }
+      }
+      return true;
+    }
+    if (!trial(a, b, c)) return;
+    let end = i + 2;
+    for (let h = i + 3; h < rows.length; h++) {
+      const r = rows[h];
+      if (r.t > rows[h - 2].t + rows[h - 2].read || !red(r, 2) || !safe(r) || !near(r.t - rows[h - 1].t, dt3, 4) || !trial(rows[h - 2], rows[h - 1], r)) break;
+      end = h;
+    }
+    const symmetric = (b.g[0].x - a.g[0].x) * (b.g[1].x - a.g[1].x) < 0;
+    if (!symmetric && end - i < 3) return;
+    return { start: i, end, dt: dt3, symmetric };
+  }
+  function pressureSections(rows) {
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (!rows[i].g.length) continue;
+      const f = rows[i].g.length === 1 ? fourColumns(rows, i) : twinColumns(rows, i);
+      if (f) {
+        f.kind = f.all ? "four" : "counter";
+        out.push(f);
+        i = f.end;
+      }
+    }
+    return out;
+  }
+  function crossFeeds(rows, airs) {
+    const out = [];
+    for (let i = 0; i + 2 < rows.length; i++) {
+      const r = rows[i];
+      if (r.rails.length || !r.air || r.g.length !== 2 || r.read < 165) continue;
+      const y = r.g.find((j) => j.n.kind === "tap" && j.n.isEx && width(j) >= 3 && Math.abs(j.x - 8) > 2.45);
+      if (!y) continue;
+      const compass = airs.filter((j) => Math.abs(j.t - r.t) < 0.1 && j.n.kind === "air" && j.n.airDir?.startsWith("up"));
+      for (const hint of compass) {
+        const clap = r.g.find((j) => j.n.kind === "tap" && Math.abs(j.x - hint.x) < 1);
+        if (!clap) continue;
+        const shot = r.g.find((j) => j !== clap), s = clap.x > 8 ? 1 : -1;
+        if ((clap.x - shot.x) * s < 5 || !["tap", "flick"].includes(shot.n.kind)) continue;
+        if (hint.n.airDir !== (s > 0 ? "upleft" : "upright")) continue;
+        const seq = [shot];
+        let b = i + 1, rail3;
+        for (; b < rows.length; b++) {
+          const step2 = rows[b], q = step2.g[0], last = seq.at(-1);
+          if (step2.t > r.t + r.read || step2.g.length !== 1 || step2.t - last.t > 107 || step2.rails.length || q.duet) break;
+          if (q.n.kind === "slide" && q.n.endMs - q.t >= 135 && s * (q.x - 8) >= 1.9 && Math.abs(q.x - last.x) <= 5.3) {
+            rail3 = q;
+            break;
+          }
+          if (q.n.kind !== "flick" || s * (q.x - last.x) < 0.55 || s * (q.x - last.x) > 5.25) break;
+          seq.push(q);
+        }
+        if (!rail3 || seq.filter((j) => j.n.kind === "flick").length < 2 || seq.some((j) => j.duet) || clap.duet) continue;
+        const owner = s > 0 ? "L" : "R", partner = s > 0 ? "R" : "L";
+        out.push({ r, b, rail: rail3, clap, seq, owner, partner, s, hint });
+        i = b;
+        break;
+      }
+    }
+    return out;
   }
 
   // runtime/v2/split-flicks.mjs
@@ -3089,9 +3279,9 @@
   var hands = ["L", "R"];
   var sign = (h) => h === "L" ? -1 : 1;
   var center = (n) => (n.l + n.r + 1) / 2;
-  var width = (j) => j.n.r + 1 - j.n.l;
+  var width2 = (j) => j.n.r + 1 - j.n.l;
   var life = (j) => j.n.kind === "slide" || j.n.kind === "hold";
-  var style = { join: "并", palm: "掌", spread: "掌", rub: "搓", glide: "随", brush: "折", red: "滑", flick: "滑" };
+  var style = { fixedBrace: "守", press: "指压", counter: "对切", join: "并", palm: "掌", spread: "掌", rub: "搓", glide: "随", brush: "折", red: "滑", flick: "滑" };
   var assigned = (j, h, kind, rank, row, unit3 = j.n.id + 1) => {
     if (!j.duet) j.duet = { kind, rank, row, unit: unit3 };
     j.h = j.entry.hand = j.owner = j.fixed = h;
@@ -3150,7 +3340,7 @@
         if (row.g.length !== 1 || row.g[0].n.kind !== "tap" || row.g[0].n.isEx || row.g[0].duet) continue;
         if (row.before < 166 || row.after < 166 || row.rails.length < 1 || row.rails.length > 2) continue;
         const j = row.g[0], l = j.n.l, r = j.n.r + 1, t = row.t;
-        if (width(j) > 4 || row.rails.some((q) => q.n.endMs < t + 106)) continue;
+        if (width2(j) > 4 || row.rails.some((q) => q.n.endMs < t + 106)) continue;
         const strips = row.rails.map((q) => ({ j: q, span: spanAt(q.n, t, t + j.read) })).sort((u, v) => u.span[0] - v.span[0]);
         if (strips.length === 2) {
           if (Math.abs(strips[0].span[1] - l) > 0.4 || Math.abs(strips[1].span[0] - r) > 0.4 || r - l > 3.6) continue;
@@ -3236,16 +3426,23 @@
       }
       r.air = airAt.has(frame(r.t)) || lock > r.t + 0.01;
     }
+    const palms19 = prescore(rows, stats);
+    const feeds = bridge19(a, rows, stats);
+    const loops = turns19(a, rows, stats);
+    const gold = diagonals19(a, rows, stats);
+    const close19 = posts19(a, rows, stats);
+    const cloth19 = wrap19(a, rows, stats);
     const twins = twinFlicks(a, rows, stats);
     const sheets = broadSheets(rows, a.airs, stats);
     const sky = prepareAir(a, rows, stats);
     const sweeps2 = traversals(rows, a.airs, stats);
     const rub = scrubs(rows, stats);
     const rush = rushing(rows, stats);
+    const relay19 = rallies19(a, rows, rush, stats);
     const strikes = pulses(rows, stats);
     strikes.push(...bothAvailable(rows, stats));
     strikes.sort((a2, b) => a2.k - b.k);
-    return { sky, rows, stats, sweeps: sweeps2, rub, strikes, rush, sheets, twins };
+    return { sky, rows, stats, sweeps: sweeps2, rub, strikes, rush, sheets, twins, palms19, feeds, loops, gold, close19, cloth19, relay19 };
   }
   function performDuet(d, tr, a, lead) {
     if (!d) return;
@@ -3260,12 +3457,19 @@
     for (const v of d.sheets) driveSheets(v, tr, lead);
     for (const v of d.twins) driveTwin(v, tr, lead);
     for (const v of d.sky) enactAir(v, tr, d.stats, lead);
+    for (const p of d.palms19) fingerPulse(p, tr, lead);
+    for (const v of d.feeds) drawBridge19(v, tr, lead);
+    for (const p of d.loops) drawTurn19(p, tr, lead);
+    for (const p of d.gold) goldDraw19(p, tr, lead);
+    for (const v of d.close19) drawPosts19(v, tr, lead);
+    for (const v of d.relay19) drawRally19(v, tr, lead);
+    for (const v of d.cloth19) paintWrap19(v, tr, lead, d.stats);
   }
   function traversals(rows, airs, stats) {
     const moves = [];
     for (const [i, row] of rows.entries()) {
       if (row.rails.length || row.g.length > 2 || row.read < 175) continue;
-      const j = row.g.find((t) => !t.duet && t.n.kind === "slide" && width(t) <= 6.01);
+      const j = row.g.find((t) => !t.duet && t.n.kind === "slide" && width2(t) <= 6.01);
       if (!j || row.g.some((t) => t !== j && (!tap(t) || t.duet))) continue;
       const n = j.n, span = Math.min(n.endMs - row.t, row.read), dir3 = Math.sign(8 - j.x);
       if (span < 138 || span > 2500 || !dir3 || Math.abs(j.x - 8) < 1.85) continue;
@@ -3320,7 +3524,7 @@
     const { j, h, dir: dir3, side: side7, at: at2, exit, cut } = v, arm2 = tr[h], free3 = tr[other(h)], n = j.n, start = frame(j.t);
     const stop = Math.min(frame(n.endMs), arm2.n - 1);
     label(j, h, "glide", [1, 2], 0);
-    const wx = j.x + dir3 * Math.min(1.85, width(j) * 0.32) + arm2.s * 0.62;
+    const wx = j.x + dir3 * Math.min(1.85, width2(j) * 0.32) + arm2.s * 0.62;
     let first = start;
     while (first > 0 && first > start - Math.min(lead, 23) && !arm2.ground[first - 1]) first--;
     for (let p = first; p < start; p++) arm2.x[p] = mix3(arm2.x[p], wx, smooth2((p - first + 1) / (start - first + 1)));
@@ -3366,7 +3570,7 @@
     };
     for (const [i, a] of rows.entries()) {
       if (a.rails.length || a.read < 163 || a.g.length > 2) continue;
-      const head3 = a.g.find((j) => !j.duet && tap(j) && j.n.isEx && width(j) <= 6);
+      const head3 = a.g.find((j) => !j.duet && tap(j) && j.n.isEx && width2(j) <= 6);
       if (!head3) continue;
       const dir3 = head3.n.l === 0 ? 1 : head3.n.r === 15 ? -1 : 0;
       if (!dir3) continue;
@@ -3377,13 +3581,13 @@
         if (!dt3) dt3 = r.before;
         if (r.before < 25 || r.before > 65.9 || Math.abs(dt3 - r.before) > 2.5 || r.rails.length || r.g.length > 2) break;
         const j = r.g.find((u) => !u.duet && tap(u) && !u.n.isEx && (dir3 > 0 ? u.n.l === 0 : u.n.r === 15));
-        if (!j || width(j) < width(last) + 0.5 || width(j) > width(last) + 4.5) break;
+        if (!j || width2(j) < width2(last) + 0.5 || width2(j) > width2(last) + 4.5) break;
         if (r.g.length === 2 && r.g.some((q) => q !== j && (!q.n.isEx || dir3 * (q.x - j.x) <= 0))) break;
         part.push(j);
       }
       if (part.length >= 4 && part[3].t - a.t <= a.read) take(part, dir3 === 1 ? "L" : "R", "rake", dir3);
     }
-    const ex = (r) => fresh(r) && !r.air && r.g.length <= 2 && r.g.every((j) => j.n.isEx && width(j) >= 2.9);
+    const ex = (r) => fresh(r) && !r.air && r.g.length <= 2 && r.g.every((j) => j.n.isEx && width2(j) >= 2.9);
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!ex(r) || r.read < 143) continue;
@@ -3430,7 +3634,7 @@
         const distance = 2.797 + idx + phase + (b ? 0 : (k - frame(j.t)) * 0.167);
         x2 = dir3 > 0 ? distance : 16 - distance;
       } else {
-        const w3 = Math.min(1.14, (width(j) - 1.1) * 0.37);
+        const w3 = Math.min(1.14, (width2(j) - 1.1) * 0.37);
         const cx = mix3(init(j), b ? init(b) : init(j), smooth2(phase));
         x2 = cx - dir3 * w3 * Math.cos(Math.PI * (age + 1) / 8.75);
       }
@@ -3452,7 +3656,7 @@
   function simple(r) {
     if (!fresh(r) || r.g.length > 3) return false;
     const gap2 = r.g.at(-1).n.l - r.g[0].n.r - 1;
-    return gap2 <= 2.85 && r.g.every((j) => width(j) >= 1.75);
+    return gap2 <= 2.85 && r.g.every((j) => width2(j) >= 1.75);
   }
   function lockShot(j, h, kind, rank, row, unit3) {
     assigned(j, h, kind, rank, row, unit3);
@@ -3480,7 +3684,7 @@
       const a = g[i];
       if (!simple(a) || a.air || a.read < 163) continue;
       const m = mainTap(a);
-      if (m.n.isEx || width(m) > 8) continue;
+      if (m.n.isEx || width2(m) > 8) continue;
       const v = (r) => simple(r) && !r.air && r.g.length < 3 && r.g.some((j) => !j.n.isEx && Math.abs(j.x - m.x) < 0.42) && r.g.every((j) => !j.n.isEx ? Math.abs(j.x - m.x) < 0.42 : Math.min(m.n.l - j.n.r - 1, j.n.l - m.n.r - 1) < 1 && Math.abs(m.x - j.x) < 6);
       let b = i + 1;
       const gap2 = g[b]?.t - a.t;
@@ -3490,8 +3694,8 @@
       const start = m.x < 8 ? "L" : "R";
       for (let t = i; t < b; t++) {
         const r = g[t], h = (t - i) % 2 ? other(start) : start;
-        const y = r.g.find((j) => j.n.isEx), near2 = m.x >= 8 ? -1 : 1;
-        const x2 = m.x + (y ? Math.sign(y.x - m.x) : near2) * Math.min(width(m) * 0.5 - 0.41, 1.3);
+        const y = r.g.find((j) => j.n.isEx), near3 = m.x >= 8 ? -1 : 1;
+        const x2 = m.x + (y ? Math.sign(y.x - m.x) : near3) * Math.min(width2(m) * 0.5 - 0.41, 1.3);
         push(r, h, "jack", t - i, x2, true);
       }
       i = b - 1;
@@ -3518,8 +3722,8 @@
         if (!two && pair2(prev) !== pair2(q)) {
           if (q.g.some((j) => !j.n.isEx) || q.g.length > 2) return false;
         }
-        const crosses = t >= i + 3 && (beat(g[t - 2]) - beat(g[t - 3])) * (beat(g[t]) - beat(g[t - 1])) <= 0;
-        if (d > Math.max(4.18, gap2 * 0.052) || !crosses && !two && Math.abs(adj) > 1.25 && Math.abs(last) > 1.25 && adj * last > 0 && d > 3.48) return false;
+        const crosses2 = t >= i + 3 && (beat(g[t - 2]) - beat(g[t - 3])) * (beat(g[t]) - beat(g[t - 1])) <= 0;
+        if (d > Math.max(4.18, gap2 * 0.052) || !crosses2 && !two && Math.abs(adj) > 1.25 && Math.abs(last) > 1.25 && adj * last > 0 && d > 3.48) return false;
         return true;
       };
       if (!rowOK(i + 2) || !rowOK(i + 3)) continue;
@@ -3561,11 +3765,11 @@
     }
     for (let i = 0; i < g.length; i++) {
       const a = g[i];
-      if (!simple(a) || a.air || a.g.length > 1 || width(a.g[0]) < 7 || a.read < 190) continue;
+      if (!simple(a) || a.air || a.g.length > 1 || width2(a.g[0]) < 7 || a.read < 190) continue;
       const m = a.g[0], h = m.n.l >= 3 ? "R" : m.n.r < 13 ? "L" : null;
       if (!h) continue;
       const v = g[i + 1], b = g[i + 2];
-      if (!simple(v) || !simple(b) || v.air || b.air || b.t - a.t > 143 || b.t - a.t < 95 || b.t - a.t > a.read || v.g.length !== 1 || b.g.length !== 1 || !inside(m, b.g[0]) || inside(m, v.g[0]) || width(b.g[0]) > 6) continue;
+      if (!simple(v) || !simple(b) || v.air || b.air || b.t - a.t > 143 || b.t - a.t < 95 || b.t - a.t > a.read || v.g.length !== 1 || b.g.length !== 1 || !inside(m, b.g[0]) || inside(m, v.g[0]) || width2(b.g[0]) > 6) continue;
       if (v.g[0].n.l < m.n.r + 1 && v.g[0].n.r + 1 > m.n.l) continue;
       const x2 = b.g[0].x;
       push(a, h, "eighth", 0, x2, false);
@@ -3595,7 +3799,7 @@
       a.stop = Math.min(k + 2, arm2.n - 1);
       a.wx = wx;
       a.rock = shape2.rock;
-      const rooted = p && p.kind === kind && a.k - p.k <= Math.min(lead + 4, 31) && !r.rails.length && p.r.index >= r.index - 3 && a.rank > p.rank;
+      const rooted = p && p.kind === kind && a.k - p.k <= Math.min(lead + 4, 31) && !r.rails.length && p.r.index >= r.index - 3 && a.rank > p.rank && freeGap19(arm2, p.stop + 1, k, /* @__PURE__ */ new Set([...p.r.g, ...r.g]));
       for (const item of r.g) label(item, h, mode, shape2.ds, row);
       if (rooted) {
         for (let b = p.stop + 1; b < k; b++) {
@@ -3638,21 +3842,25 @@
         if (!candidate(r) || r.before < 7 || r.before > 67.2 || r.before > a.after * 1.57) break;
         const v2 = r.g[0], p = chain.at(-1), dx = (v2.x - p.x) * dir3;
         if (dx < 0.7 || dx > 4.72 || Math.max(v2.n.l - p.n.r, p.n.l - v2.n.r) > 2.02) break;
-        if (v2.n.isEx && width(v2) > width(p) + 3) break;
+        if (v2.n.isEx && width2(v2) > width2(p) + 3) break;
         if (r.t > j.t + a.read) break;
         chain.push(v2);
       }
       if (chain.length < 3 || chain[2].t - j.t > a.read) continue;
+      if (chain.some((v2) => v2.duet || v2.redPartner || v2.flow === "red" || v2.flow === "redBeat")) continue;
+      if (chain.length <= 4 && chain.every((v2) => tap(v2) && !v2.n.isEx) && a.after >= 33) continue;
       if (a.air && a.g[0].n.kind !== "tap" || a.rails.length) continue;
       const end = chain.at(-1), reach4 = (end.x - j.x) * dir3;
       const flick4 = chain.some((u) => u.n.kind === "flick");
-      if (!flick4 && chain.length >= 3 && chain.length <= 4 && j.stroke?.mode === "red" && width(j) < 2.5) continue;
+      if (!flick4 && chain.length >= 3 && chain.length <= 4 && j.stroke?.mode === "red" && width2(j) < 2.5) continue;
       if (reach4 < 5.6 || !flick4 && reach4 < 7.7 && chain.length < 5 || chain.some((j2) => j2.stroke?.mode === "rub" || j2.duet)) continue;
-      const past = prev && prev.end.t + 219 >= j.t ? prev : null;
+      const priorGap = prev ? (prev.end.t - prev.j.t) / Math.max(1, prev.chain.length - 1) : 0;
+      const restart = chain.length >= 6 && j.n.isEx && end.n.isEx && a.after < 24 && reach4 >= 7 && (priorGap > a.after * 1.55 || prev?.dir !== dir3);
+      const past = !restart && prev && prev.end.t + 219 >= j.t ? prev : null;
       let h = j.x < 8 ? "L" : "R";
       if (past && Math.abs(past.end.x - j.x) > 6.2 && j.t - past.end.t < 205) h = other(past.h);
       else if (past && Math.abs(past.end.x - j.x) < 3.3 && past.release) h = past.h;
-      else if (j.stroke?.mode === "red" || j.flow === "outward") h = j.h;
+      else if (!restart && (j.stroke?.mode === "red" || j.flow === "outward")) h = j.h;
       const next = rows[i + chain.length];
       if (next && next.t <= j.t + a.read && next.t - end.t < 61 && next.g.length === 1 && Math.abs(next.g[0].x - end.x) <= 4.5 && (next.g[0].x - end.x) * dir3 < 0 && next.g[0].stroke?.id && next.g[0].stroke?.id === end.stroke?.id) continue;
       const reset = next && next.t <= j.t + a.read && simple(next) && !next.air && next.t - end.t >= 43 && next.t - end.t < 111 && Math.abs(beat(next) - end.x) > 6;
@@ -3680,7 +3888,7 @@
     const deck2 = +(h === "L"), mode = flick4 ? "flick" : "red", y = deck2 ? 0.647 : 0.347;
     const sens = clamp5((end.x - j.x) * dir3 / (stop - start), 0.08, 0.583);
     const reach4 = (end.x - j.x) * dir3;
-    const d1 = Math.min(1.08, width(j) * 0.32, Math.max(0, (reach4 - sens * (stop - start)) * 0.34));
+    const d1 = Math.min(1.08, width2(j) * 0.32, Math.max(0, (reach4 - sens * (stop - start)) * 0.34));
     const first = j.x + dir3 * d1, ds = [2, 3];
     let firstMove = start;
     while (firstMove > 0 && start - firstMove < Math.min(lead, 22) && !arm2.ground[firstMove - 1]) firstMove--;
@@ -3697,7 +3905,7 @@
       while (idx + 1 < chain.length && k >= frame(chain[idx + 1].t)) idx++;
       const q = chain[idx];
       if (k > stop && arm2.pads.some((a) => a[k] && a[k].j.t > end.t + 0.1)) break;
-      const x2 = clamp5(first + dir3 * Math.min(reach4 - d1 + Math.min(width(end) * 0.36, 0.95), sens * (k - start)), 0.43, 15.57);
+      const x2 = clamp5(first + dir3 * Math.min(reach4 - d1 + Math.min(width2(end) * 0.36, 0.95), sens * (k - start)), 0.43, 15.57);
       motor(
         arm2,
         k,
@@ -3806,7 +4014,7 @@
   function broadSheets(rows, airs, stats) {
     const out = [];
     for (let i = 0; i < rows.length; i++) {
-      const a = rows[i], start = a.g.filter((j) => j.n.kind === "slide" && width(j) >= 6);
+      const a = rows[i], start = a.g.filter((j) => j.n.kind === "slide" && width2(j) >= 6);
       if (start.length !== 2 || a.rails.length || a.read < 170 || a.g.some((j) => j.duet || j.n.kind !== "slide" && !j.n.isEx)) continue;
       const [l, r] = start, end = Math.min(l.n.endMs, r.n.endMs);
       if (end - a.t < 180) continue;
@@ -3814,7 +4022,7 @@
       for (let m = i + 1; m < rows.length; m++) {
         const u = rows[m];
         if (u.t > end + 0.01) break;
-        if (u.g.some((j2) => j2.duet || width(j2) < 10 || !(j2.n.kind === "flick" || tap(j2) && j2.n.isEx))) break;
+        if (u.g.some((j2) => j2.duet || width2(j2) < 10 || !(j2.n.kind === "flick" || tap(j2) && j2.n.isEx))) break;
         if (u.g.length !== 1) break;
         const j = u.g[0];
         bands.push(j);
@@ -3823,7 +4031,7 @@
       if (sides3.length < 3 || sides3[2].t - sides3[0].t > 261) continue;
       const startAt = Math.max(a.t, sides3[2].t - Math.min(540, a.read) + 8);
       const close = bands.at(-1).t;
-      if (end - close > 180 || width(sides3[0]) < 12) continue;
+      if (end - close > 180 && end <= a.t + a.read || width2(sides3[0]) < 12) continue;
       const finish = Math.min(end, close + 60);
       const at2 = airs.filter((q) => Math.abs(q.t - end) < 1 && q.n.airDir?.startsWith("up"));
       const lead = spanAt(l.n, startAt + Math.min(181, a.read), startAt + a.read);
@@ -3856,8 +4064,8 @@
         const bands0 = spanAt(support2[0].n, t, cut), bands1 = spanAt(support2[1].n, t, cut);
         const low = bands0[0] + bands0[1] <= bands1[0] + bands1[1];
         const [left2, right2] = low !== !!d ? bands0 : bands1;
-        const width5 = right2 - left2;
-        const spread = clamp5((width5 - 0.95) / 2, 0.22, 1.14);
+        const width6 = right2 - left2;
+        const spread = clamp5((width6 - 0.95) / 2, 0.22, 1.14);
         const cx = clamp5(8 + s * 5.32, left2 + spread + 0.37, right2 - spread - 0.37);
         const age = k - start;
         const x2 = clamp5(cx + spread * Math.sin(age * Math.PI / 8.6 + d * Math.PI * 0.5), left2 + 0.3, right2 - 0.3);
@@ -3882,7 +4090,7 @@
   }
   function prepareRush(s, tr, lead, all, stats) {
     const { j, h } = s, arm2 = tr[h], base = tr[other(h)], k = frame(j.t);
-    if (k < 30 || lead < 22 || j.read < 165 || !s.flick || width(j) > 5) return;
+    if (k < 30 || lead < 22 || j.read < 165 || !s.flick || width2(j) > 5) return;
     const bars = all.filter((v) => v.n.kind === "slide" && v.t < j.t - 160 && Math.abs(v.n.endMs - j.t) < 2);
     if (!bars.length || bars.length > 2) return;
     if (!bars.some((b) => Math.abs(b.n.ms - j.t) > 500)) return;
@@ -3941,7 +4149,7 @@
         while (pos + 1 < jobs.length && frame(jobs[pos + 1].t) <= k) pos++;
         const q = jobs[pos], nx = jobs[pos + 1];
         const mid12 = nx ? mix3(q.x, nx.x, smooth2((k - frame(q.t)) / (frame(nx.t) - frame(q.t)))) : q.x;
-        const radius = Math.min(1.32, (width(q) - 1.07) * 0.4);
+        const radius = Math.min(1.32, (width2(q) - 1.07) * 0.4);
         const x2 = clamp5(mid12 + s * radius * Math.sin((k - start) * Math.PI / half3 - 0.72), q.n.l + 0.36, q.n.r + 0.64);
         motor(a, k, q, "rub", x2, row, { ds, xs: [x2 - s * 0.248, x2 + s * 0.248], wrist: x2 + s * 0.57, rock: row ? 0.073 : -0.052, vs: row ? [0.637, 0.637] : [0.37, 0.37] });
         if (k === start) {
@@ -3957,7 +4165,7 @@
       const a = g[i];
       if (!fresh(a) || a.air || a.g.length < 2 || a.g.length > 4 || a.read < 145) continue;
       const x2 = a.g[0].n.l, y = a.g.at(-1).n.r + 1;
-      if (y - x2 < 8.5 || a.g.some((q) => width(q) < 1.95)) continue;
+      if (y - x2 < 8.5 || a.g.some((q) => width2(q) < 1.95)) continue;
       if (a.g.length === 2 && a.g[1].n.l - a.g[0].n.r - 1 < 2.5) continue;
       const v = (r) => r && r.g.length >= 2 && r.g.length <= 4 && r.g.every((j) => tap(j)) && !r.air && !r.rails.length;
       if (!(a.before <= 183 && v(g[i - 1]) || a.after <= Math.min(183, a.read) && v(g[i + 1]))) continue;
@@ -3984,6 +4192,739 @@
     }
     return out;
   }
+  function prescore(rows, stats) {
+    const plan = [];
+    for (const f of pressureSections(rows)) {
+      const seq = rows.slice(f.start, f.end + 1);
+      const L = f.kind === "four" ? f.g.slice(0, 2) : seq.map((x2) => x2.g[0]);
+      const R = f.kind === "four" ? f.g.slice(2) : seq.map((x2) => x2.g[1]);
+      const pair2 = { kind: f.kind };
+      let ok = true;
+      for (const [slot, js] of [L, R].entries()) {
+        const h = hands[slot], z = sign(h), pts = [];
+        for (let i = 0; i < js.length; i++) {
+          const j = js[i], alt = i ? js[i - 1] : js[1], lo2 = j.x < alt.x ? j : alt, hi2 = j.x < alt.x ? alt : j;
+          const l = Math.min(lo2.n.r + 1, hi2.n.l), r = Math.max(lo2.n.r + 1, hi2.n.l);
+          const seam = (l + r) / 2;
+          const out = (j.x - alt.x) * z > 0, digit2 = out ? 3 : 1;
+          const aim = clamp5(j === lo2 ? Math.min(l - 0.47, seam - 0.98) : Math.max(r + 0.47, seam + 0.98), j.n.l + 0.32, j.n.r + 0.68);
+          const base = seam + 0.34 * z, rad = digit2 === 1 ? -1.02 : 0.34;
+          const wx = clamp5(base, aim - z * rad - 0.815, aim - z * rad + 0.815);
+          if (wx < 0.2 || wx > 15.8 || i && digit2 === pts.at(-1).digit) {
+            ok = false;
+            break;
+          }
+          pts.push({ j, k: frame(j.t), aim, wx, digit: digit2 });
+        }
+        pair2[h] = pts.sort((a, b) => a.k - b.k);
+      }
+      if (!ok) continue;
+      for (const h of hands) {
+        for (const [idx, p] of pair2[h].entries()) {
+          const j = p.j;
+          lockShot(j, h, f.kind, idx, 0, j.n.id + 1);
+          j.beat = null;
+          j.redPartner = null;
+          j.flow = "keyPress";
+          j.fixed = h;
+          j.role = j.entry.role = "TAP";
+          j.digit = p.digit;
+          j.gateEnd = false;
+          j.swoop = null;
+        }
+      }
+      plan.push(pair2);
+      stats[f.kind] = (stats[f.kind] || 0) + 1;
+    }
+    return plan;
+  }
+  function fingerPulse(pair2, tr, lead) {
+    for (const h of hands) {
+      const hand = tr[h], steps = pair2[h], first = steps[0], last = steps.at(-1);
+      hand.rock ??= new Float32Array(hand.n);
+      const labelMode = pair2.kind === "counter" ? "counter" : "press";
+      const allowed = (k) => hand.pads.every((p) => !p[k] || p[k].j.duet?.kind === pair2.kind);
+      let b = first.k;
+      while (b > 0 && first.k - b < Math.min(lead, 19) && !hand.ground[b - 1] && !hand.reserved?.[b - 1] && allowed(b - 1)) b--;
+      const start = hand.x[b], startY = hand.rock[b];
+      const depth = -0.041;
+      for (let i = b; i < first.k; i++) {
+        const u = smooth2((i - b + 1) / Math.max(1, first.k - b));
+        hand.x[i] = mix3(start, first.wx, u);
+        hand.rock[i] = mix3(startY, depth, u);
+        if (i >= first.k - 3) hand.z[i] = Math.min(hand.z[i], (first.k - i) * 0.18);
+      }
+      for (const [i, p] of steps.entries()) {
+        const { j, wx, k, aim, digit: digit2 } = p, previous = steps[i - 1];
+        if (previous) {
+          for (let d = previous.end + 1; d < k; d++) {
+            const u = (d - previous.end) / (k - previous.end);
+            clear(hand, d);
+            hand.x[d] = mix3(previous.wx, wx, smooth2(u));
+            hand.rock[d] = depth;
+            hand.z[d] = 0.047 * Math.sin(Math.PI * u);
+            hand.forms[d] = void 0;
+          }
+        }
+        const ds = [digit2];
+        label(j, h, labelMode, ds, 0, j.n.id + 1);
+        const e = j.entry;
+        e.isMultiFinger = false;
+        e.coordinated = false;
+        e.actionType = 0;
+        e.assistFinger = null;
+        e.badgeText = e.shortBadge = h + (digit2 + 1);
+        p.end = Math.min(k + 2, (steps[i + 1]?.k ?? hand.n) - 2);
+        for (let d = k; d <= p.end; d++) {
+          motor(hand, d, j, labelMode, aim, 0, { ds, xs: [aim], vs: [digit2 === 1 ? 0.362 : 0.396], wrist: wx, rock: depth });
+        }
+      }
+      for (let k = last.end + 1; k <= Math.min(last.end + 3, hand.n - 1) && !hand.ground[k]; k++) {
+        const u = (k - last.end) / 4;
+        hand.x[k] = mix3(last.wx, hand.x[k], smooth2(u));
+        hand.rock[k] = mix3(depth, hand.rock[k], u);
+      }
+    }
+  }
+  var lay19 = (a, j, h, kind, u, idx = 0) => {
+    lockShot(j, h, kind, idx, +(h === "L"), u ?? j.n.id + 1);
+    j.beat = false;
+    j.redPartner = null;
+    j.gateEnd = false;
+    j.duet.kind = kind;
+    j.role = j.entry.role = life(j) ? j.n.kind.toUpperCase() : j.n.kind === "flick" ? "FLICK" : "TAP";
+    for (const e of a.airs) if (e.n.parentId === j.n.id) {
+      e.h = e.fixed = e.entry.hand = h;
+      e.preferred = h;
+    }
+  };
+  function skyLock19(j, h) {
+    j.h = j.fixed = j.entry.hand = h;
+    j.preferred = h;
+  }
+  function bridge19(a, rows, stats) {
+    const groups2 = [];
+    for (const v of crossFeeds(rows, a.airs)) {
+      const { r, b, seq, rail: bar2, owner: h, partner: y, s, hint, clap } = v;
+      const support2 = [], back = [], tail = [], stop = bar2.n.endMs, sight = bar2.read;
+      for (let i = b + 1; i < rows.length; i++) {
+        const p = rows[i];
+        if (p.t > Math.min(stop + 180, Math.max(bar2.t + sight, stop + Math.min(sight, 165))) || p.g.length !== 1) break;
+        if (p.t < stop - 0.1 && p.t > r.t + r.read) break;
+        const j = p.g[0];
+        if (!tap(j) || j.duet) break;
+        if (p.t < stop - 4) {
+          if ((j.x - 8) * s >= 0.1 || p.rails.some((x2) => x2 !== bar2)) break;
+          support2.push(j);
+        } else if (!back.length ? Math.abs(p.t - stop) <= 18 : p.t - back.at(-1).t < 75 && (back.at(-1).x - j.x) * s > 0.45) {
+          if (!j.n.isEx) break;
+          back.push(j);
+        } else break;
+      }
+      if (!support2.length || support2.length > 2) continue;
+      if (bar2.t + bar2.read >= stop && back.length < 3) back.length = 0;
+      const u = seq[0].n.id + 1;
+      for (const [d, j] of seq.entries()) lay19(a, j, h, "feed", u, d);
+      lay19(a, clap, y, "loft");
+      skyLock19(hint, y);
+      lay19(a, bar2, h, "land", u);
+      for (const [d, j] of support2.entries()) lay19(a, j, y, "reach", null, d);
+      for (const [d, j] of back.entries()) lay19(a, j, h, "unwind", u, d);
+      groups2.push({ ...v, support: support2, back, tail });
+    }
+    stats.crossFeeds = groups2.length;
+    return groups2;
+  }
+  function aim19(hand, k, j, type, x2, low = false, shift = 0, width6 = 0.265) {
+    const d = hand.s, y = low ? 0.67 : 0.344, ds = [2, 3];
+    x2 = clamp5(x2, 0.34, 15.66);
+    motor(hand, k, j, type, x2, +low, { ds, xs: [x2 - d * width6, x2 + d * width6], wrist: clamp5(x2 + shift, 0.28, 15.72), vs: [y, y], rock: low ? 0.132 : -0.081 });
+  }
+  function approach19(arm2, k, wx, lead, depth = 0) {
+    let b = k;
+    while (b > 0 && k - b < Math.min(lead, 21) && !arm2.ground[b - 1]) b--;
+    if (b === k) return;
+    const origin2 = arm2.x[b];
+    arm2.rock ??= new Float64Array(arm2.n);
+    const v = arm2.rock[b];
+    for (let j = b; j < k; j++) {
+      const u = smooth2((j - b + 1) / (k - b + 1));
+      arm2.x[j] = mix3(origin2, wx, u);
+      arm2.rock[j] = mix3(v, depth, u);
+    }
+  }
+  function stroke19(arm2, chain, { low = false, mode = "red", begin = frame(chain[0].t), end = frame(chain.at(-1).t), path = null, span = 0.258 } = {}) {
+    const unit3 = chain[0].duet.unit;
+    for (const j of chain) label(j, arm2.h, j.n.kind === "flick" ? "flick" : mode, [2, 3], +low, unit3);
+    let m = 0;
+    for (let k = begin; k <= end && k < arm2.n; k++) {
+      while (m + 1 < chain.length && frame(chain[m + 1].t) <= k) m++;
+      const j = chain[m], next = chain[m + 1], p = frame(j.t), q = next ? frame(next.t) : 0;
+      const x2 = path ? path(k, j, m) : next ? mix3(j.x, next.x, clamp5((k - p) / Math.max(1, q - p), 0, 1)) : j.x;
+      aim19(arm2, k, j, j.n.kind === "flick" ? "flick" : mode, x2, low, 0, span);
+    }
+  }
+  function solid19(a, j, start, end, low = false) {
+    const n = j.n;
+    label(j, a.h, "glide", [2, 3], +low);
+    for (let k = start; k < end; k++) {
+      const [l, r] = spanAt(n, time(k), time(k) + j.read);
+      aim19(a, k, j, "glide", (l + r) / 2, low);
+    }
+  }
+  function fly19(arm2, start, stop, x1, x2, dir3, hold2 = 4.82) {
+    if (stop - start < 3) return;
+    for (let k = start + 1; k < stop; k++) {
+      const u = (k - start) / (stop - start);
+      clear(arm2, k);
+      arm2.dir[k] = dir3;
+      arm2.x[k] = mix3(x1, x2, smooth2(u));
+      arm2.z[k] = Math.max(0, Math.min((k - start) * 0.7, (stop - k) * 0.607, hold2));
+    }
+  }
+  function drawBridge19(v, tr, lead) {
+    const { seq, rail: j, support: support2, clap, s, back, owner: h, partner: y, hint } = v;
+    const first = seq[0], arm2 = tr[h], free3 = tr[y];
+    const start = frame(first.t), land = frame(j.t), stop = frame(j.n.endMs);
+    const a = first.x - s * 0.4, b = j.x;
+    approach19(arm2, start, a, lead, -0.08);
+    approach19(free3, start, clap.x, lead, 0.135);
+    stroke19(arm2, seq, { mode: "flick", end: land - 1, path: (k) => mix3(a, b, (k - start) / Math.max(1, land - start)) });
+    solid19(arm2, j, land, stop);
+    label(clap, y, "join", [2, 3], 1);
+    for (let k = start; k < start + 2; k++) aim19(free3, k, clap, "join", clap.x, true);
+    let prev = clap;
+    for (const q of support2) {
+      const k = frame(q.t);
+      fly19(free3, frame(prev.t) + 1, k, prev.x, q.x, hint.n.airDir);
+      label(q, y, "join", [2, 3], 1);
+      for (let d = k; d < k + 2; d++) aim19(free3, d, q, "join", q.x, true);
+      prev = q;
+    }
+    const rep = frame(prev.t), horizon = prev.t + prev.read;
+    let next = rep + 29;
+    for (let k = rep + 3; k < Math.min(free3.n, rep + 38) && time(k) <= horizon; k++) {
+      if (free3.pads.some((p) => p[k] && p[k].j !== prev && p[k].j !== j && !back.includes(p[k].j))) {
+        next = k;
+        break;
+      }
+    }
+    next = Math.min(next, free3.n - 1);
+    const x2 = free3.ground[next] ? free3.x[next] : 8 + 5.3 * s;
+    fly19(free3, rep + 1, next, prev.x, x2, s > 0 ? "upright" : "upleft");
+    if (back.length >= 2) {
+      const last = back.at(-1), to = frame(last.t);
+      stroke19(arm2, back, { mode: "red", begin: stop, end: to + 1, path: (k) => mix3(back[0].x + s * 0.32, last.x - s * 0.54, (k - stop) / (to - stop + 1)) });
+    }
+  }
+  function turns19(a, rows, stats) {
+    const result = [];
+    for (let i = 0; i + 5 < rows.length; i++) {
+      const r = rows[i];
+      if (r.read < 178 || !r.g.length || r.rails.length > 2 || r.g.length > 5) continue;
+      const first = r.g.find((q) => (!q.duet || q.duet?.kind === "turn") && (q.n.kind === "flick" || q.n.kind === "tap" && q.n.isEx) && Math.abs(q.x - 8) >= 5.35 && width2(q) <= 3.6);
+      if (!first) continue;
+      const s = first.x < 8 ? 1 : -1, h = s === 1 ? "L" : "R", y = other(h);
+      const chain = [first], speed = rows[i + 1].t - r.t;
+      let turns = 0, count = 0;
+      if (speed < 14 || speed > 57) continue;
+      const held = r.rails.concat(r.g.filter(life));
+      const paired2 = r.g.filter((q) => q !== first && tap(q));
+      if (paired2.some((q) => q.duet || (q.x - first.x) * s < 4) || held.some((q) => q.duet || (q.x - first.x) * s < 4)) continue;
+      for (let b = i + 1; b < rows.length && b <= i + 28; b++) {
+        const row = rows[b], prior = chain.at(-1);
+        if (row.t - prior.t > speed * 1.29 || row.t - prior.t < speed * 0.72 || !turns && row.t > r.t + r.read || turns && row.t > chain[turns].t + chain[turns].read) break;
+        const options = row.g.filter((v) => !v.duet && (v.n.kind === "flick" || tap(v)) && width2(v) <= 4.05);
+        const ds = turns ? -s : s;
+        const q = options.find((v) => (v.x - prior.x) * ds > 0.58 && (v.x - prior.x) * ds < 4.3);
+        if (!q && turns) break;
+        if (!q && (chain.length < 4 || s * (prior.x - first.x) < 7)) break;
+        const next = q || options.find((v) => (prior.x - v.x) * s > 0.57 && (prior.x - v.x) * s < 4.3);
+        if (!next || row.g.length > 1 && (!turns && !q || (next.x - first.x) * s > 2.4)) break;
+        if (!q) {
+          turns = chain.length - 1;
+          if (row.t > r.t + r.read) break;
+        }
+        if (next.n.kind === "flick") count++;
+        chain.push(next);
+        if (turns && s * (next.x - first.x) <= 0.6) break;
+      }
+      if (!turns || turns < 3 || count < 2 || turns + 3 > chain.length || Math.abs(chain.at(-1).x - first.x) > 2.65) continue;
+      const bearing2 = a.airs.filter((e) => Math.abs(e.t - r.t) < 1 && e.n.kind !== "crush");
+      if (!bearing2.length && !held.length && !paired2.length && !(first.n.isEx && chain.filter((q) => q.n.kind === "flick").length >= 3)) continue;
+      if (chain.slice(1).some((q) => q.duet)) continue;
+      const id = first.n.id + 1;
+      for (const [n, j] of chain.entries()) lay19(a, j, h, "turn", id, n);
+      for (const j of paired2) lay19(a, j, y, "loft", paired2[0].n.id + 1);
+      for (const e of bearing2) skyLock19(e, e.n.parentId === first.n.id ? h : y);
+      for (const j of held) {
+        if (!j.duet) lay19(a, j, y, "station");
+      }
+      const tail = rows[i + chain.length - 1], arrive = tail.g.filter((q) => life(q) && Math.abs(q.x - first.x) > 6 && q.n.endMs - q.t > 80);
+      const landing = tail.g.find((q) => q !== chain.at(-1) && tap(q) && Math.abs(q.x - first.x) > 6);
+      if (landing && arrive.length) {
+        lay19(a, landing, y, "station");
+        for (const bar2 of arrive) lay19(a, bar2, y, "station");
+      }
+      result.push({ chain, h, y, s, turns, paired: paired2, held, bearing: bearing2, arrive, landing });
+      i += chain.length - 2;
+    }
+    stats.longTurns = result.length;
+    return result;
+  }
+  function drawTurn19(p, tr, lead) {
+    const { chain, h, y, s, turns, paired: paired2, held, bearing: bearing2, arrive, landing } = p, arm2 = tr[h], side7 = tr[y];
+    const start = frame(chain[0].t), end = frame(chain.at(-1).t), top = frame(chain[turns].t);
+    const x0 = chain[0].x - s * 0.5, x1 = chain[turns].x + s * 0.12, x2 = chain.at(-1).x - s * 0.38;
+    approach19(arm2, start, x0, lead, 0.13);
+    const mode = chain.some((j) => j.n.kind === "flick") ? "flick" : "red";
+    stroke19(arm2, chain, { low: true, mode, end: end + 1, path: (k) => k <= top ? mix3(x0, x1, (k - start) / (top - start)) : mix3(x1, x2, clamp5((k - top) / (end - top), 0, 1)) });
+    if (paired2.length) {
+      const b = paired2[0], x3 = paired2.length === 1 ? b.x : beat({ g: paired2 }), st = paired2.length === 1 ? "join" : "palm";
+      const v = palmShape({ g: paired2 }, y, x3, 0, true);
+      approach19(side7, start, x3, lead, -0.08);
+      for (const j of paired2) label(j, y, st, paired2.length === 1 ? [2, 3] : v.ds, 0);
+      for (let k = start; k <= start + 2; k++)
+        if (paired2.length === 1) aim19(side7, k, b, "join", x3);
+        else motor(side7, k, b, "palm", x3, 0, v);
+    }
+    if (held.length) {
+      const bar2 = held[0];
+      solid19(side7, bar2, start + (paired2.length ? 3 : 0), Math.min(end, frame(bar2.n.endMs)), false);
+    } else if (paired2.length && bearing2.some((q) => q.h === y)) {
+      const fly = bearing2.find((q) => q.h === y), n = arrive[0] ?? landing;
+      const x3 = n ? n.x : clamp5(8 + s * 4.1, 0.4, 15.6);
+      fly19(side7, start + 2, end, side7.x[start + 2], x3, fly.n.airDir ?? "up", 5.3);
+    }
+    if (arrive.length && landing) {
+      const first = arrive[0], finish = frame(first.n.endMs);
+      for (const j of [landing, ...arrive]) label(j, y, "glide", [1, 2, 3, 4], 0, first.n.id + 1);
+      for (let k = end; k < finish; k++) {
+        const spans = arrive.map((z) => ({ j: z, p: spanAt(z.n, time(k), time(k) + z.read) })).sort((a, b) => a.p[0] - b.p[0]);
+        const lo2 = spans[0], hi2 = spans.at(-1), x3 = (lo2.p[0] + lo2.p[1] + hi2.p[0] + hi2.p[1]) / 4;
+        const d = clamp5(0.5 * (hi2.p[0] - lo2.p[1]) + 0.51, 1.05, 1.46);
+        const ds = [1, 2, 3, 4], xs = ds.map((_, b) => x3 + side7.s * d * (2 * b / 3 - 1)), jobs = xs.map((z) => z < x3 ? lo2.j : hi2.j);
+        motor(side7, k, first, "glide", x3, 0, { ds, xs, jobs, wrist: x3, rock: -0.108, vs: [0.34, 0.34, 0.364, 0.431] });
+      }
+    }
+  }
+  function diagonals19(a, rows, stats) {
+    const out = [];
+    for (const [i, r] of rows.entries()) {
+      const j = r.g.find((q) => !q.duet && q.n.kind === "slide" && q.n.endMs - q.t >= 273 && Math.abs(q.x - 8) >= 3 && width2(q) <= 6.2);
+      if (!j || r.rails.length || r.g.filter(life).length !== 1 || r.read < 220) continue;
+      const h = j.x < 8 ? "L" : "R", y = other(h), s = h === "L" ? 1 : -1, x2 = j.x;
+      const init = r.g.filter((q) => q !== j);
+      if (init.length > 2 || init.some((q) => q.duet || !tap(q) || !q.n.isEx || (q.x - x2) * s < 5)) continue;
+      if (!j.n.nodes?.some((q) => q.ms - j.t <= j.read && s * (center(q) - j.x) >= 7.5)) continue;
+      const packages = [];
+      for (let l = i + 1; l < rows.length && rows[l].t <= j.n.endMs + 0.25; l++) {
+        const q = rows[l];
+        if (!q || q.g.length !== 1 || !tap(q.g[0]) || !q.g[0].n.isEx || q.g[0].duet) continue;
+        const seq = [q.g[0]];
+        let dir3;
+        for (let b = l + 1; b < rows.length; b++) {
+          const z = rows[b], n = z.g[0], p = seq.at(-1);
+          if (z.t > j.n.endMs + 0.8 || z.t - p.t > 68 || z.t > q.t + q.read || z.g.length !== 1 || !tap(n) || !n.n.isEx || n.duet) break;
+          const dx = n.x - p.x;
+          if (Math.abs(dx) < 0.86 || Math.abs(dx) > 4.5 || dir3 && dir3 * dx < 0) break;
+          dir3 = Math.sign(dx);
+          seq.push(n);
+        }
+        if (seq.length < 3 || Math.abs(seq.at(-1).x - seq[0].x) < 6.3) continue;
+        const near3 = spanAt(j.n, q.t, q.t + q.read);
+        if (Math.abs((near3[0] + near3[1]) * 0.5 - seq[0].x) < 3.45) continue;
+        packages.push(seq);
+        l += seq.length - 1;
+      }
+      if (!packages.length || packages[0][0].t - j.t > r.read) continue;
+      const until = packages.at(-1).at(-1).t;
+      if (rows.some((q) => q.t > j.t && q.t <= until && q.g.some((z) => !packages.some((p) => p.includes(z))))) continue;
+      lay19(a, j, h, "anchorRail");
+      for (const q of init) lay19(a, q, y, "partnerPalm", init[0].n.id + 1);
+      for (const seq of packages) for (const [k, q] of seq.entries()) lay19(a, q, y, "goldSweep", seq[0].n.id + 1, k);
+      out.push({ j, h, y, packages, init });
+    }
+    stats.goldSweeps = out.reduce((a2, p) => a2 + p.packages.length, 0);
+    return out;
+  }
+  function goldDraw19(p, tr, lead) {
+    const { j, h, y, packages, init } = p, arm2 = tr[h], side7 = tr[y];
+    const a = frame(j.t), b = frame(j.n.endMs);
+    approach19(arm2, a, j.x, lead, 0.132);
+    solid19(arm2, j, a, b + 1, true);
+    if (init.length) {
+      const x2 = beat({ g: init }), v = palmShape({ g: init }, y, x2, 0, true);
+      approach19(side7, a, x2, lead, -0.145);
+      for (const n of init) label(n, y, "palm", v.ds, 0);
+      for (let k = a; k <= a + 2; k++) motor(side7, k, init[0], "palm", x2, 0, v);
+    }
+    let from = a + 2;
+    for (const seq of packages) {
+      const q = seq[0], on = frame(q.t), end = frame(seq.at(-1).t), last = seq.at(-1), dx = last.x - q.x;
+      for (let k = Math.max(from + 1, on - lead); k < on; k++) {
+        const u = (k - from) / (on - from);
+        clear(side7, k);
+        side7.x[k] = mix3(side7.x[from], q.x, smooth2(u));
+        side7.z[k] = 0.74 * Math.sin(Math.PI * u);
+      }
+      stroke19(side7, seq, { end: end + 1, path: (k) => q.x + dx * (k - on) / (end - on) });
+      from = end + 1;
+    }
+  }
+  function rallies19(a, rows, moves, stats) {
+    const plans = [];
+    const straight = (v) => v && v.chain.length >= 6 && v.chain.every((j) => tap(j)) && v.j.n.isEx && v.end.n.isEx && Math.abs(v.end.x - v.j.x) > 6.75 && (v.end.t - v.j.t) / (v.chain.length - 1) < 24.5;
+    for (let i = 0; i < moves.length; i++) {
+      const start = moves[i];
+      if (!straight(start)) continue;
+      const list = [start];
+      for (let q = i + 1; q < moves.length; q++) {
+        const b = moves[q], p = list.at(-1);
+        if (!straight(b) || b.dir !== start.dir || b.j.t - p.end.t > 68 || Math.abs(b.j.x - p.j.x) > 4.3 || b.j.t - p.j.t > p.j.read) break;
+        list.push(b);
+      }
+      if (list.length < 2 || list[1].end.t > start.j.t + start.j.read) continue;
+      const A = start.dir < 0 ? "R" : "L", B2 = other(A);
+      for (const [idx, v] of list.entries()) {
+        const h = idx % 2 ? B2 : A;
+        v.h = h;
+        v.release = null;
+        for (const j of v.chain) j.h = j.entry.hand = j.fixed = j.owner = h;
+      }
+      const before = moves[i - 1], prior = moves[i - 2];
+      let wind = null;
+      if (before && prior && prior.j.read >= start.j.t - prior.j.t && list[1].end.t - prior.j.t <= prior.j.read + Math.min(95, prior.j.read * 0.28) && start.j.t - before.end.t < 45 && before.dir === start.dir && prior.dir !== before.dir && before.j.t - prior.end.t <= 46 && Math.abs(prior.end.x - before.j.x) < 5.25 && [...prior.chain, ...before.chain].every((j) => tap(j))) {
+        wind = [...prior.chain, ...before.chain];
+        before.h = prior.h = B2;
+        before.release = prior.release = null;
+        for (const j of wind) {
+          j.h = j.entry.hand = j.fixed = j.owner = B2;
+          j.duet.unit = wind[0].n.id + 1;
+        }
+      }
+      const tail = list.at(-1), next = rows.findIndex((r) => r.t > tail.end.t + 0.01);
+      const reply = [];
+      if (next >= 0) {
+        let expect = other(tail.h);
+        for (let b = next; b < rows.length - 2; b += 3) {
+          const r = rows[b], v = rows[b + 1], w3 = rows[b + 2];
+          if (r.t - (b === next ? tail.end.t : rows[b - 1].t) > 53 || w3.t - r.t > 93 || w3.t > r.t + r.read || r.g.length !== 1 || v.g.length !== 1 || w3.g.length !== 1) break;
+          const [key, fl, post] = [r.g[0], v.g[0], w3.g[0]];
+          if (!tap(key) || !key.n.isEx || fl.n.kind !== "flick" || !life(post) || Math.abs(post.x - 8) > 2.4 || Math.abs(key.x - 8) < 3.6 || Math.sign(key.x - 8) !== sign(expect) || Math.abs(fl.x - 8) >= Math.abs(key.x - 8) || [key, fl, post].some((j) => j.duet)) break;
+          const list2 = [key, fl, post];
+          for (const [q, j] of list2.entries()) lay19(a, j, expect, "relayExit", key.n.id + 1, q);
+          reply.push({ list: list2, h: expect });
+          expect = other(expect);
+        }
+      }
+      plans.push({ list, A, B: B2, wind, reply });
+      i += list.length - 1;
+    }
+    stats.relays = plans.length;
+    return plans;
+  }
+  function drawRally19(p, tr, lead) {
+    const { A, B: B2, list, wind, reply } = p, prior = {};
+    if (wind) {
+      const hand = tr[B2], a = frame(wind[0].t), b = frame(wind.at(-1).t);
+      approach19(hand, a, wind[0].x, lead, 0.12);
+      stroke19(hand, wind, { low: B2 === "L", begin: a, end: b, path: (k, j, m) => {
+        const next = wind[m + 1];
+        const f = (x2) => 8 + (x2.x - 8) * 0.84;
+        return next ? mix3(f(j), f(next), (k - frame(j.t)) / Math.max(1, frame(next.t) - frame(j.t))) : f(j);
+      } });
+      prior[B2] = b;
+    }
+    function over(h, start, x2, low) {
+      const arm2 = tr[h], end = prior[h];
+      if (end == null) {
+        approach19(arm2, start, x2, lead, low ? 0.138 : -0.086);
+        return;
+      }
+      const z = arm2.x[end], r = arm2.rock[end], u0 = Math.max(end, start - lead);
+      for (let k = u0 + 1; k < start; k++) {
+        const v = (k - u0) / (start - u0);
+        clear(arm2, k);
+        arm2.x[k] = mix3(z, x2, v);
+        arm2.z[k] = 0.94 * Math.sin(Math.PI * v);
+        arm2.rock[k] = mix3(r, low ? 0.138 : -0.086, v);
+      }
+    }
+    for (const v of list) {
+      const { h, dir: dir3, chain } = v, hand = tr[h], low = h === "L";
+      const start = frame(v.j.t), stop = frame(v.end.t), x1 = v.j.x + dir3 * 0.51, x2 = v.end.x - dir3 * 0.27;
+      over(h, start, x1 + dir3 * 0.84, low);
+      for (const j of chain) label(j, h, "red", [2, 3], +low, v.unit);
+      let m = 0;
+      for (let k = start; k <= stop; k++) {
+        while (m + 1 < chain.length && frame(chain[m + 1].t) <= k) m++;
+        const u = (k - start) / (stop - start);
+        aim19(hand, k, chain[m], "red", mix3(x1, x2, u), low, dir3 * 0.865 * (1 - 2 * u), 0.317);
+      }
+      if (stop + 1 < hand.n) {
+        aim19(hand, stop + 1, chain.at(-1), "red", x2 + dir3 * 0.42, low, -dir3 * 0.865, 0.31);
+      }
+      prior[h] = stop + 1;
+    }
+    for (const { h, list: [cap, f, hold2] } of reply) {
+      const arm2 = tr[h], z = sign(h), low = h === "L";
+      const start = frame(cap.t), mid12 = frame(f.t), stop = frame(hold2.t);
+      const x1 = cap.x - z * Math.min(width2(cap) * 0.31, 1.14), x2 = f.x - z * 0.35;
+      const x3 = h === "L" ? hold2.n.l + 0.95 : hold2.n.r + 0.05;
+      over(h, start, x1 - z * 0.55, low);
+      for (const [j, type] of [[cap, "join"], [f, "flick"], [hold2, "glide"]]) label(j, h, type, [2, 3], +low, cap.n.id + 1);
+      for (let k = start; k <= stop + 2; k++) {
+        const x4 = k <= mid12 ? mix3(x1, x2, (k - start) / (mid12 - start)) : mix3(x2, x3, Math.min(1, (k - mid12) / (stop - mid12)));
+        const n = k < mid12 ? cap : k < stop ? f : hold2;
+        aim19(arm2, k, n, k < mid12 ? "join" : k < stop ? "flick" : "glide", x4, low, z * mix3(-0.62, 0.62, Math.min(1, (k - start) / (stop - start))));
+      }
+      prior[h] = stop + 2;
+    }
+  }
+  function posts19(a, rows, stats) {
+    const out = [];
+    let prev = -1;
+    for (const [i, r] of rows.entries()) {
+      if (r.t < prev || r.read < 154 || r.air || r.g.length > 2 || !r.g.length || !r.g.every((j) => tap(j) && !j.duet)) continue;
+      const holds = r.rails.filter((j) => j.n.kind === "hold" && !j.duet && j.n.endMs > r.t + 35);
+      if (holds.length < 3) continue;
+      const l = holds.find((j) => j.n.l < 1.5 && j.n.r + 1 <= 5), u = holds.find((j) => j.n.r >= 14 && j.n.l >= 11);
+      const c = holds.find((j) => j.n.l >= 4 && j.n.r <= 11 && Math.abs(j.x - 8) <= 1);
+      if (!l || !c || !u || width2(c) < 2.75 || l.n.r >= c.n.l || c.n.r >= u.n.l) continue;
+      const anchor = [l, u], extra = r.rails.filter((q) => q !== c && q !== l && q !== u);
+      if (extra.some((q) => q.n.kind !== "slide" || q.duet)) continue;
+      const stop = Math.min(...[l, c, u].map((j) => j.n.endMs)), pts = [];
+      const handsAt = (j, slot) => slot ? j.x > c.x && j.n.l < u.n.l - 0.3 && j.n.r >= c.n.r : j.x < c.x && j.n.r >= l.n.r + 0.3 && j.n.l <= c.n.l;
+      let finish = stop;
+      for (let p = i; p < rows.length; p++) {
+        const row = rows[p];
+        if (row.t >= stop - 0.1) break;
+        if (row.air || row.g.length > 2 || row.g.some((j) => j.duet || !tap(j) || !handsAt(j, +(j.x > c.x))) || row.g.length === 2 && (row.g[0].x - c.x) * (row.g[1].x - c.x) >= 0) {
+          finish = row.t;
+          break;
+        }
+        pts.push(...row.g);
+      }
+      if (!pts.length || pts[0].t - r.t > r.read || c.t + 75 > r.t || Math.max(l.t, u.t) + 54 > r.t) continue;
+      const poses = anchor.map((j, index) => {
+        const h = hands[index], z = sign(h);
+        const x2 = index ? Math.min(c.n.r + 0.63, 9.65) : Math.max(c.n.l + 0.37, 6.35);
+        const w3 = x2 + z * 2.49;
+        const edge = clamp5(w3 + z * 1.71, j.n.l + 0.23, j.n.r + 0.77);
+        const indexX = w3 - z * 1.04;
+        return { h, z, w: w3, x: x2, edge, indexX };
+      });
+      if (poses.some(({ w: w3, edge, z }) => Math.abs(edge - w3 - z * 1.02) > 0.85)) continue;
+      const taps2 = pts.filter((j) => j.t < finish);
+      if (!taps2.length || taps2.some((j) => {
+        const q = poses[+(j.x > c.x)];
+        return q.indexX < j.n.l - 0.22 || q.indexX > j.n.r + 1.22;
+      })) continue;
+      for (const j of taps2) lay19(a, j, j.x < c.x ? "L" : "R", "pinTap");
+      prev = finish;
+      out.push({ t: r.t, poses, anchor, c, taps: taps2, finish });
+    }
+    stats.fixedSupports = out.length;
+    return out;
+  }
+  function drawPosts19(p, tr, lead) {
+    const { poses, anchor, c, taps: taps2, finish } = p;
+    const first = frame(p.t), begin = Math.max(0, frame(Math.max(c.t + 75, ...anchor.map((j) => j.t + 54))), first - Math.min(lead, 16)), end = frame(finish);
+    for (const [i, { h, z, x: x2, w: w3, edge, indexX }] of poses.entries()) {
+      const arm2 = tr[h], part = taps2.filter((j) => j.h === h), bar2 = anchor[i];
+      if (!part.length && end < begin) continue;
+      let b = 0;
+      label(bar2, h, "fixedBrace", [4], 0);
+      for (const j of part) label(j, h, "press", [1], 0);
+      for (let k = begin; k < end; k++) {
+        if (k < first && arm2.pads.some((g) => g[k] && tap(g[k].j) && g[k].j.t < p.t)) continue;
+        while (b < part.length && frame(part[b].t) + 2 < k) b++;
+        const j = part[b], hit2 = j && k >= frame(j.t);
+        const ds = [0, 4], xs = [x2, edge], jobs = [c, bar2], vs = [0.75, 0.564];
+        if (hit2) {
+          ds.push(1);
+          xs.push(clamp5(indexX, j.n.l + 0.28, j.n.r + 0.72));
+          jobs.push(j);
+          vs.push(0.365);
+        }
+        motor(arm2, k, bar2, "fixedBrace", w3, 0, { ds, xs, wrist: w3, jobs, vs, rock: -0.022 });
+        for (const d of ds) {
+          const v = arm2.pads[d][k];
+          v.unit = v.j.n.id + 1;
+          if (d === 1) v.control = "press";
+        }
+      }
+    }
+    const q = c.entry;
+    q.hand = "L";
+    q.primaryFinger = "L1";
+    q.assistFinger = "R1";
+    q.control = "fixedBrace";
+    q.fingers = q.strikes = ["L1", "R1"];
+    q.badgeText = q.shortBadge = "双拇指守条";
+    q.isMultiFinger = true;
+    q.coordinated = true;
+  }
+  var dir19 = (x2) => x2 < 8 ? -1 : 1;
+  var up19 = (q) => q.n.kind === "air" && q.n.airDir?.startsWith("up");
+  var down19 = (q) => q.n.kind === "air" && q.n.airDir?.startsWith("down");
+  function wrap19(a, rows, stats) {
+    const stamps = /* @__PURE__ */ new Map(), lane = [], events = [], count = { cloth: 0, switchCloth: 0, windmill: 0 };
+    const stamp = (t) => Math.round(t * 500);
+    for (const q of a.airs) {
+      const k = stamp(q.t);
+      if (!stamps.has(k)) stamps.set(k, []);
+      stamps.get(k).push(q);
+    }
+    const at2 = (r) => stamps.get(stamp(r.t)) ?? [];
+    const linked = (j, q) => q.n.parentId === j.n.id || q.n.parentId == null && Math.abs(j.x - q.x) < 0.35;
+    for (const r of rows) {
+      if (r.read < 155) continue;
+      const onset = at2(r);
+      const up4 = onset.filter(up19), down4 = onset.filter(down19);
+      const high = r.g.filter((j) => j.n.kind === "flick" && up4.some((q) => linked(j, q)));
+      if (high.length !== 1 || high[0].duet) continue;
+      const f = high[0], rise = up4.find((q) => linked(f, q));
+      const d = r.g.find((j) => tap(j) && !j.duet && down4.some((q) => linked(j, q)));
+      const sink = d && down4.find((q) => linked(d, q));
+      if (d && down4.length > 2 || up4.length > 2 || onset.some((q) => q.n.kind === "crush")) continue;
+      const next = onset.filter((q) => q.sustain && q.n.kind !== "crush");
+      const v = { r, f, d, sink, rise, next };
+      lane.push(v);
+    }
+    for (const [idx, v] of lane.entries()) {
+      const { f, d, r, sink, rise, next } = v;
+      if (f.duet || d?.duet || width2(f) < 1.95) continue;
+      const s = d ? Math.sign(f.x - d.x) : dir19(f.x), h = s < 0 ? "L" : "R", y = other(h);
+      let type;
+      if (d) {
+        const gap2 = Math.max(f.n.l - d.n.r - 1, d.n.l - f.n.r - 1);
+        if (gap2 < -0.1 || Math.abs(f.x - d.x) < 1.8) continue;
+        if (gap2 <= 1.05 && Math.abs(f.x - d.x) <= 6 && (s * (f.x - 8) >= 1.75 || d.n.isEx && s * (f.x - 8) > -0.1)) type = "cloth";
+        else if (Math.abs(d.x - f.x) >= 6.35 && s * (f.x - 8) > 1 && s * (d.x - 8) < -0.7) type = "switchCloth";
+        else continue;
+      } else {
+        const near3 = (z) => z && Math.abs(z.f.x - f.x) <= 1.2 && Math.abs(z.r.t - r.t) >= 180 && Math.abs(z.r.t - r.t) <= 535;
+        if (Math.abs(f.x - 8) < 2.3 || !near3(lane[idx - 1]) && !(lane[idx + 1]?.r.t <= r.t + r.read && near3(lane[idx + 1])) && (!next.length || r.g.length > 2)) continue;
+        if (next.length === 0 && width2(f) < 3.5) continue;
+        type = "windmill";
+      }
+      if (f.stroke && f.stroke.mode === "rub" || r.rails.some((j) => s * (j.x - 8) > 2.1 && j.n.endMs > r.t + 10)) continue;
+      const companion = r.g.filter((j) => j !== f && j !== d);
+      if (companion.some((j) => j.duet || !tap(j) && !life(j) || s * (j.x - f.x) > -2.5)) continue;
+      if (type !== "switchCloth" && companion.some((j) => s * (j.x - 8) > 1.2)) continue;
+      const nearRow = rows[r.index + 1];
+      if (r.after < 80 && nearRow?.g.some((j) => j.n.kind === "flick" && s * (j.x - 8) > -1)) continue;
+      if (type === "windmill" && !d && !next.length && companion.length > 1) continue;
+      const lo2 = type === "cloth" ? Math.min(f.n.l, d.n.l) : f.n.l;
+      const hi2 = type === "cloth" ? Math.max(f.n.r, d.n.r) + 1 : f.n.r + 1;
+      const er = type === "cloth" ? s > 0 ? f.n.l : f.n.r + 1 : f.x;
+      const x0 = type === "cloth" ? er - s * 0.53 : clamp5(er - s * Math.min(1.32, width2(f) * 0.29), lo2 + 0.26, hi2 - 0.26);
+      const x1 = clamp5(type === "cloth" ? er + s * 2.37 : er + s * Math.min(1.22, width2(f) * 0.31), lo2 + 0.37, hi2 - 0.37);
+      const unit3 = f.n.id + 1;
+      lay19(a, f, h, type, unit3);
+      skyLock19(rise, h);
+      if (d) {
+        const keyHand = type === "cloth" ? h : y;
+        lay19(a, d, keyHand, type, type === "cloth" ? unit3 : void 0);
+        skyLock19(sink, keyHand);
+      }
+      for (const q of next) if (q.n.kind === "airhold" || Math.abs(q.x - f.x) < 4) skyLock19(q, h);
+      for (const q of companion) {
+        if (life(q)) {
+          q.h = q.owner = q.fixed = q.entry.hand = y;
+        } else if (!q.stroke && !q.sweep) {
+          q.h = q.owner = q.fixed = q.entry.hand = y;
+        }
+      }
+      const offs = [];
+      let end = next.length ? Math.min(...next.map((q) => q.n.endMs)) : r.t + 172;
+      const late = Math.min(r.t + Math.min(490, r.read), end - 0.1);
+      for (let b = r.index + 1; b < rows.length && rows[b].t <= late; b++) {
+        const row = rows[b];
+        if (at2(row).some((q) => q.n.kind !== "crush" || q.sustain)) break;
+        if (row.g.some((j) => !tap(j) || j.duet || s * (j.x - 8) > 1.15 || j.stroke || j.sweep) || row.g.length > 2 || row.rails.length) break;
+        if (row.g.length === 2 && row.g[1].n.l - row.g[0].n.r - 1 > 1.2) break;
+        if (row.t - r.t < 83) break;
+        for (const j of row.g) lay19(a, j, y, "clothBeat", row.g[0].n.id + 1);
+        offs.push(row);
+      }
+      count[type]++;
+      events.push({ ...v, s, h, y, type, x0, x1, companion, offs, end });
+    }
+    Object.assign(stats, count);
+    return events;
+  }
+  function paintWrap19(group, tr, lead, stats) {
+    const { f, r, d, s, h, y, type, x0, x1, next, end, offs, companion, rise } = group;
+    const arm2 = tr[h], free3 = tr[y], k = frame(r.t);
+    const start = k - (type === "cloth" ? 1 : 0), finish = k + 5;
+    const occupied2 = (a, j) => a.pads.some((p) => p[j] && p[j].j !== f && p[j].j !== d && !companion.includes(p[j].j));
+    if (start < 1 || finish >= arm2.n || [start, k, k + 1, k + 2, k + 3, k + 4].some((b) => occupied2(arm2, b))) {
+      stats.wipeConflicts = (stats.wipeConflicts ?? 0) + 1;
+      return;
+    }
+    label(f, h, "flick", [2, 3], 0, f.n.id + 1);
+    if (d && type === "cloth") label(d, h, "flick", [2, 3], 0, f.n.id + 1);
+    for (let b = start - 1; b >= Math.max(0, start - Math.min(lead, 18)); b--) {
+      if (occupied2(arm2, b) || arm2.ground[b] && !arm2.pads.some((p) => p[b]?.j === f || d && p[b]?.j === d)) break;
+      const age = start - b, w3 = 1 - smooth2(age / 18);
+      arm2.x[b] = mix3(arm2.x[b], x0 - s * Math.min(1, age * 0.16), w3);
+      if (type === "cloth") {
+        clear(arm2, b);
+        arm2.z[b] = Math.min(Math.max(arm2.z[b], Math.min(age * 0.59, 4.97) * Math.min(1, (18 - age) / 6)), age * 0.623);
+        arm2.dir[b] = d ? group.sink.n.airDir : "down";
+      }
+    }
+    for (let b = start; b <= finish; b++) {
+      const n = b - start, u = n / (finish - start);
+      const x2 = mix3(x0, x1, 0.84 * u + 0.16 * smooth2(u));
+      aim19(arm2, b, n === 0 && type === "cloth" ? d : f, "flick", x2, false, 0, 0.281);
+    }
+    if (d && type === "switchCloth") {
+      const overlap = companion.find((q) => life(q) && q.n.l <= d.x && q.n.r + 1 >= d.x);
+      approach19(free3, k, d.x, lead, 0.133);
+      label(d, y, "join", [2, 3], 1);
+      for (let b = k; b < k + 3; b++) aim19(free3, b, b === k || !overlap ? d : overlap, "join", d.x, true);
+    }
+    if (companion.length && companion.length <= 2 && companion.every(tap) && type !== "switchCloth" && !r.rails.length && companion.every((z) => !z.duet && Math.abs(z.x - f.x) > 4)) {
+      const x2 = beat({ g: companion });
+      const palm = companion.length > 1, shape2 = palm ? palmShape({ g: companion }, y, x2, 1, true) : null;
+      for (const j of companion) label(j, y, palm ? "palm" : "join", shape2?.ds ?? [2, 3], 1);
+      for (let b = k; b < k + 3; b++) {
+        if (palm) motor(free3, b, companion[0], "palm", x2, 1, shape2);
+        else aim19(free3, b, companion[0], "join", x2, true);
+      }
+    }
+    for (const row of offs) drawBeats([{ r: row, h: y, kind: "clothBeat", row: 1, rank: 0, x: beat(row), palm: row.g.length > 1, k: frame(row.t) }], tr, lead);
+    let room = Math.min(arm2.n - 1, frame(end), finish + Math.min(lead, 27));
+    for (let b = finish + 1; b <= room; b++) if (occupied2(arm2, b)) {
+      room = b;
+      break;
+    }
+    for (let b = finish + 1; b < room; b++) {
+      const u = b - finish;
+      clear(arm2, b);
+      const guided = next.length ? Math.min(5.02, u * 0.705) : Math.min(4.93, u * 0.705, (room - b) * 0.62);
+      arm2.z[b] = Math.min(Math.max(guided, arm2.z[b]), u * 0.708, (room - b) * 0.625 + Math.max(0, arm2.z[room]));
+      arm2.x[b] = mix3(x1, arm2.x[b], smooth2(u / Math.max(2, room - finish)));
+      arm2.dir[b] = rise.n.airDir;
+    }
+    stats.clothDrawn = (stats.clothDrawn ?? 0) + 1;
+  }
+  function freeGap19(arm2, begin, end, owned) {
+    for (let k = begin; k < end; k++) {
+      if (arm2.reserved?.[k] || arm2.holdArm?.[k] || arm2.returnArc?.[k]) return false;
+      if (arm2.slots[k].some((c) => !owned.has(c.j)))
+        return false;
+      if (arm2.pads.some((p) => p[k] && !owned.has(p[k].j)))
+        return false;
+      if (arm2.ground[k] && !arm2.pads.some((p) => p[k]))
+        return false;
+    }
+    return true;
+  }
 
   // runtime/v2/air-destinations.mjs
   var { abs, min, max, sign: sign2 } = Math;
@@ -3997,7 +4938,7 @@
   var rail = (j) => j.n.kind === "slide" || j.n.kind === "hold";
   var down = (v) => v.n.airDir?.startsWith("down");
   var up = (v) => v.n.airDir?.startsWith("up");
-  var width2 = (j) => j.n.r + 1 - j.n.l;
+  var width3 = (j) => j.n.r + 1 - j.n.l;
   var range = (js, t, cut) => {
     let l = 0, r = 16;
     for (const j of js) {
@@ -4122,7 +5063,7 @@
           reserve(source, b, k - 2, k, "arrow");
           for (const v of follow.js) reserve(v, h, k, min(v.n.endMs, k + min(v.read, 436)), "closingPair");
           add(q, "heldExit");
-        } else if (band3 && pad && abs(band3.n.endMs - source.n.endMs) < 2 && band3.n.endMs > k + 82 && d * (band3.x - old) > 6.5 && abs(seam - x2) < 2.25 && width2(band3) >= 2 && width2(pad) >= 2) {
+        } else if (band3 && pad && abs(band3.n.endMs - source.n.endMs) < 2 && band3.n.endMs > k + 82 && d * (band3.x - old) > 6.5 && abs(seam - x2) < 2.25 && width3(band3) >= 2 && width3(pad) >= 2) {
           const until = min(band3.n.endMs, k + min(430, band3.read));
           reserve(source, b, k - 2, until, "arrow");
           reserve(band3, h, k, until, "returnRail");
@@ -4130,10 +5071,10 @@
           const rim = rows[j + 2];
           if (rim && rim.t <= until + 1 && abs(rim.t - band3.n.endMs) < 1.1 && rim.js.length === 2 && free(rim.js) && rim.js.every(flick) && rim.as.every((v) => !v.fixed && !v.sustain && !v.spring && up(v))) {
             const bounds2 = [source, band3].map((z) => range([z], rim.t, until)[2]);
-            const near2 = bounds2.map((x3) => rim.js.find((u) => abs(u.x - x3) <= 2.3));
-            if (near2.every(Boolean) && near2[0] !== near2[1] && abs(bounds2[0] - bounds2[1]) >= 5.2) {
+            const near3 = bounds2.map((x3) => rim.js.find((u) => abs(u.x - x3) <= 2.3));
+            if (near3.every(Boolean) && near3[0] !== near3[1] && abs(bounds2[0] - bounds2[1]) >= 5.2) {
               for (let a2 = 0; a2 < 2; a2++) {
-                const wrist = a2 ? h : b, u = near2[a2];
+                const wrist = a2 ? h : b, u = near3[a2];
                 fix2(u, wrist, "railExit");
                 u.groundSwipe = true;
                 for (const v of rim.as) if (abs(v.x - u.x) < 3.2) air2(v, wrist);
@@ -4245,7 +5186,7 @@
     for (const r of rows) {
       if (r.held.length !== 1 || r.as.length || r.js.length !== 1) continue;
       const a = r.js[0], s = r.held[0], t = a.t;
-      if (!flick(a) || a.fixed || a.stroke || width2(a) < 11 || s.n.kind !== "slide" || s.fixed || s.airSeat || s.n.endMs - t < 87 || s.t + 90 > t || a.read < 112 || !s.n.nodes?.length) continue;
+      if (!flick(a) || a.fixed || a.stroke || width3(a) < 11 || s.n.kind !== "slide" || s.fixed || s.airSeat || s.n.endMs - t < 87 || s.t + 90 > t || a.read < 112 || !s.n.nodes?.length) continue;
       const points = s.n.nodes.filter((v2) => v2.ms >= t - 77 && v2.ms <= t + 88);
       if (points.length < 6) continue;
       const l = min(...points.map((p) => p.l)), v = max(...points.map((p) => p.r + 1)), x2 = (l + v) * 0.5;
@@ -4264,7 +5205,7 @@
   function outerSeat(rows, q, fix2) {
     for (let i = 0; i + 2 < rows.length; i++) {
       const r = rows[i], s = r.js[0], base = r.held[0];
-      if (!s || r.js.length !== 1 || r.held.length !== 1 || r.as.length || s.n.kind !== "slide" || s.airSeat || s.fixed || base.n.kind !== "hold" || width2(base) < 15.8 || base.fixed || base.airSeat || width2(s) < 3.8 || abs(s.x - 8) < 4.2 || s.read < 148 || s.n.endMs - r.t < 205) continue;
+      if (!s || r.js.length !== 1 || r.held.length !== 1 || r.as.length || s.n.kind !== "slide" || s.airSeat || s.fixed || base.n.kind !== "hold" || width3(base) < 15.8 || base.fixed || base.airSeat || width3(s) < 3.8 || abs(s.x - 8) < 4.2 || s.read < 148 || s.n.endMs - r.t < 205) continue;
       const t = s.t, end = min(s.n.endMs, base.n.endMs), d = sign2(s.x - 8), b = side2(s.x);
       const left2 = rows[i + 1], next = rows[i + 2], cut = t + min(s.read, 352);
       if (next.t > cut || left2.t - t > 126 || next.t - left2.t > 104 || next.t >= end || [left2, next].some((r2) => r2.js.length !== 1 || !tap2(r2.js[0]) || r2.js[0].fixed || r2.as.length)) continue;
@@ -4291,10 +5232,10 @@
     for (const r of rows) {
       if (r.held.length < 3 || !r.js.length || r.as.length > 5 || r.rubbingHand) continue;
       const a = r.held[0];
-      if (a.read === Infinity || a.n.kind !== "slide" || width2(a) < 6.7 || abs(a.x - 8) < 3.2 || r.held.some((j) => j.n.kind !== "slide" || j.t !== a.t || j.n.l !== a.n.l || j.n.r !== a.n.r) || r.js.some((j) => j.stroke || j.fixed || j.airSeat) || r.as.some((v) => v.spring || v.fixed)) continue;
+      if (a.read === Infinity || a.n.kind !== "slide" || width3(a) < 6.7 || abs(a.x - 8) < 3.2 || r.held.some((j) => j.n.kind !== "slide" || j.t !== a.t || j.n.l !== a.n.l || j.n.r !== a.n.r) || r.js.some((j) => j.stroke || j.fixed || j.airSeat) || r.as.some((v) => v.spring || v.fixed)) continue;
       const h = other2(side2(a.x)), d = h === "L" ? -1 : 1;
       const s = r.js[0];
-      if (flick(s) && width2(s) >= 11 && r.js.length === 1) {
+      if (flick(s) && width3(s) >= 11 && r.js.length === 1) {
         fix2(s, h, "clearSwipe");
         s.exitPair = true;
         s.coast = { from: 8 + d * 2.18, dx: d * 2.66, leader: true };
@@ -4457,17 +5398,17 @@
           const v = rows[j];
           if (abs2(v.t - s.n.endMs) > 2 || v.js.length !== 2 || v.as.length || v.js.some((x2) => x2.fixed || !tap3(x2) && !flick2(x2))) continue;
           const target = midpoint(spanAt(s.n, s.n.endMs, horizon));
-          const [near2, far] = [...v.js].sort((u, z) => abs2(target - u.x) - abs2(target - z.x));
-          if (abs2(near2.x - target) > 4.1 || abs2(near2.x - far.x) < 4.8 || !tap3(far)) continue;
+          const [near3, far] = [...v.js].sort((u, z) => abs2(target - u.x) - abs2(target - z.x));
+          if (abs2(near3.x - target) > 4.1 || abs2(near3.x - far.x) < 4.8 || !tap3(far)) continue;
           beat2([far], b, "airBeat", fix2);
-          fix2(near2, h, "railExit");
-          if (flick2(near2)) {
-            const d2 = Math.sign(near2.x - target) || dir2(h);
-            near2.coast = { from: clamp6(target, near2.n.l + 0.55, near2.n.r + 0.45), dx: d2 * 2.22, leader: true };
-            near2.exitPair = true;
+          fix2(near3, h, "railExit");
+          if (flick2(near3)) {
+            const d2 = Math.sign(near3.x - target) || dir2(h);
+            near3.coast = { from: clamp6(target, near3.n.l + 0.55, near3.n.r + 0.45), dx: d2 * 2.22, leader: true };
+            near3.exitPair = true;
           } else {
-            near2.beat = "join";
-            near2.palmAt = clamp6(target, near2.n.l + 0.82, near2.n.r + 0.18);
+            near3.beat = "join";
+            near3.palmAt = clamp6(target, near3.n.l + 0.82, near3.n.r + 0.18);
           }
         }
       }
@@ -5101,7 +6042,7 @@
       const p = rows[i + 1], delay = p.t - a.t;
       if (delay > min3(a.read, 131) || !safe(p) || p.rubbingHand) continue;
       const h = a.fixed, b = other4(h), x2 = a.x;
-      let first = p.js, second = null, near2 = 1e8;
+      let first = p.js, second = null, near3 = 1e8;
       for (let j = 0; j <= p.js.length; j++) {
         const l = p.js.slice(0, j), z = p.js.slice(j);
         if (l.length && !fits(l) || z.length && !fits(z)) continue;
@@ -5111,8 +6052,8 @@
           const travel2 = abs3(aim(u) - x2);
           if (travel2 < reach4 + 1.45) continue;
           const cost = reach4 + 0.4 * abs3(aim(u) - (b === "L" ? 4 : 12)) + (v.length ? 0.3 : 0) - (v.length ? 0 : 0.7) + 0.16 * (u.filter((j2) => j2.h !== b).length + v.filter((j2) => j2.h !== h).length);
-          if (cost < near2) {
-            near2 = cost;
+          if (cost < near3) {
+            near3 = cost;
             first = u;
             second = v;
           }
@@ -5264,7 +6205,7 @@
   var opposite = (h) => h === "L" ? "R" : "L";
   var home2 = (x2) => x2 < 8 ? "L" : "R";
   var abs4 = Math.abs;
-  var width3 = (j) => j.n.r + 1 - j.n.l;
+  var width4 = (j) => j.n.r + 1 - j.n.l;
   var at = (r, cut) => r && r.t <= cut;
   var single2 = (r) => r?.js.length === 1 ? r.js[0] : null;
   var tap5 = (j) => j?.n.kind === "tap";
@@ -5295,14 +6236,14 @@
   }
   function ladder(rows, i, limit, a = single2(rows[i])) {
     const row = rows[i];
-    if (!tap5(a) || a.fixed || a.read < 85 || width3(a) > 4 || row.as.length || row.held.length) return;
+    if (!tap5(a) || a.fixed || a.read < 85 || width4(a) > 4 || row.as.length || row.held.length) return;
     const cut = Math.min(limit, row.t + Math.min(a.read, 260)), run = [a];
     let dir3 = 0, dt3 = 0;
     for (let u = i + 1; u < rows.length && run.length < 23; u++) {
       const r = rows[u], b = single2(r), p = run.at(-1);
-      if (!at(r, cut) || !(tap5(b) || a.n.isEx && b?.n.kind === "flick") || b.fixed || width3(b) > 4 || r.as.length || r.held.length) break;
+      if (!at(r, cut) || !(tap5(b) || a.n.isEx && b?.n.kind === "flick") || b.fixed || width4(b) > 4 || r.as.length || r.held.length) break;
       const gap2 = r.t - p.t, dx = b.x - p.x;
-      if (gap2 < 8 || gap2 > 42 || dt3 && abs4(gap2 - dt3) > Math.max(1.4, 0.14 * dt3) || abs4(dx) < 0.6 || abs4(dx) > 4.2 || dir3 && dx * dir3 <= 0 || abs4(dx) > (width3(p) + width3(b)) / 2 + 1.05) break;
+      if (gap2 < 8 || gap2 > 42 || dt3 && abs4(gap2 - dt3) > Math.max(1.4, 0.14 * dt3) || abs4(dx) < 0.6 || abs4(dx) > 4.2 || dir3 && dx * dir3 <= 0 || abs4(dx) > (width4(p) + width4(b)) / 2 + 1.05) break;
       dt3 = gap2;
       dir3 = Math.sign(dx);
       run.push(b);
@@ -5336,12 +6277,12 @@
       m.lastX = tail.x;
       m.duration = tail.t - a.t;
       m.period = dt3;
-      if (run.every((j) => tap5(j) && width3(j) >= 3) && m.duration < 110) {
+      if (run.every((j) => tap5(j) && width4(j) >= 3) && m.duration < 110) {
         m.start = Math.floor(a.t * 0.12 + 1e-6);
         m.steps = Math.floor(tail.t * 0.12 + 1e-6) - m.start + 1;
         const trim = Math.max(0, (abs4(tail.x - a.x) - m.steps * 0.974 - 1.32) / 2);
-        m.originX += dir3 * Math.min(width3(a) / 2 - 0.36, trim);
-        m.lastX -= dir3 * Math.min(width3(tail) / 2 - 0.36, trim);
+        m.originX += dir3 * Math.min(width4(a) / 2 - 0.36, trim);
+        m.lastX -= dir3 * Math.min(width4(tail) / 2 - 0.36, trim);
       }
       m.paired = cont ? prev.m.id : null;
       prev = { ...p, hand: h, m };
@@ -5351,17 +6292,17 @@
   function accents(rows, q, seq) {
     for (let i = 0; i + 2 < rows.length; i++) {
       const a = single2(rows[i]);
-      if (!tap5(a) || a.fixed || !a.n.isEx || abs4(a.x - 8) < 4.5 || width3(a) < 2) continue;
+      if (!tap5(a) || a.fixed || !a.n.isEx || abs4(a.x - 8) < 4.5 || width4(a) < 2) continue;
       const d = a.x < 8 ? 1 : -1, cut = a.t + Math.min(a.read, 162);
       const f = single2(rows[i + 1]), c = single2(rows[i + 2]);
-      if (!at(rows[i + 2], cut) || f?.n.kind !== "flick" || !c || !["hold", "slide"].includes(c.n.kind) || f.fixed || c.fixed || abs4(c.x - 8) > 1.3 || width3(c) < 3.8 || rows[i].as.length || rows[i + 1].as.length || (f.x - a.x) * d < 1.4 || step(f, d) > -0.6 || abs4(f.x - a.x) > (width3(a) + width3(f)) * 0.5 + 0.5) continue;
+      if (!at(rows[i + 2], cut) || f?.n.kind !== "flick" || !c || !["hold", "slide"].includes(c.n.kind) || f.fixed || c.fixed || abs4(c.x - 8) > 1.3 || width4(c) < 3.8 || rows[i].as.length || rows[i + 1].as.length || (f.x - a.x) * d < 1.4 || step(f, d) > -0.6 || abs4(f.x - a.x) > (width4(a) + width4(f)) * 0.5 + 0.5) continue;
       const dt3 = f.t - a.t;
       if (dt3 < 13 || dt3 > 36 || abs4(c.t - f.t - dt3) > 2.5) continue;
       const before = single2(rows[i - 3]), after = single2(rows[i + 3]);
       const mate = (v) => tap5(v) && v.n.isEx && step(v, d) > 4 && abs4(abs4(a.t - v.t) - dt3 * 3) < 4;
       if (!(mate(before) || at(rows[i + 3], cut) && mate(after))) continue;
       const h = home2(a.x), m = stroke([a, f], h, "accent", seq, q);
-      m.originX = a.x + d * Math.max(0, width3(a) / 2 - 0.86);
+      m.originX = a.x + d * Math.max(0, width4(a) / 2 - 0.86);
       m.lastX = f.x + d * 0.62;
       m.period = dt3;
       m.duration = dt3 * 1.5;
@@ -5395,7 +6336,7 @@
       const prev = rows[i - 1], back = prev.as.find((a) => a.n.kind === "airslide" && abs4(a.n.endMs - r.t) < 3);
       if (!back || first.read < 94) continue;
       const dir3 = first.x < 8 ? 1 : -1, rails = r.held;
-      if (!rails.every((j) => j.n.kind === "slide" && abs4(j.x - 8) <= 2.7 && width3(j) >= 2 && (!j.fixed || j.flow === "post") && abs4(j.t - rails[0].t) < 3)) continue;
+      if (!rails.every((j) => j.n.kind === "slide" && abs4(j.x - 8) <= 2.7 && width4(j) >= 2 && (!j.fixed || j.flow === "post") && abs4(j.t - rails[0].t) < 3)) continue;
       const path = [first], cut = r.t + Math.min(120, first.read);
       let end = null;
       for (let u = i + 1; u < rows.length && at(rows[u], cut) && path.length < 10; u++) {
@@ -5424,8 +6365,8 @@
       }
       const m = stroke(path, h, "circle", seq, q);
       const last = path.at(-1);
-      m.originX = first.x + dir3 * (width3(first) / 2 - 0.12);
-      m.lastX = last.x - dir3 * (width3(last) / 2 - 0.12);
+      m.originX = first.x + dir3 * (width4(first) / 2 - 0.12);
+      m.lastX = last.x - dir3 * (width4(last) / 2 - 0.12);
       m.start = Math.floor(r.t * 0.12 + 1e-6);
       const steps = Math.floor(end.t * 0.12 + 1e-6) - m.start;
       const travel2 = abs4(m.lastX - m.originX);
@@ -5436,9 +6377,9 @@
   function escort(rows, q) {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i], slides = row.js.filter((j) => j.n.kind === "slide" && j.n.nodes?.length >= 2);
-      if (!slides.length || slides.length > 3 || slides.some((j) => j.fixed || j.fork || width3(j) < 2.5) || row.js.length !== slides.length || row.as.length) continue;
+      if (!slides.length || slides.length > 3 || slides.some((j) => j.fixed || j.fork || width4(j) < 2.5) || row.js.length !== slides.length || row.as.length) continue;
       const rail3 = slides[0], h = home2(rail3.x), dir3 = h === "L" ? 1 : -1;
-      if (rail3.read < 152 || abs4(rail3.x - 8) < 2.35 || slides.some((j) => abs4(j.x - rail3.x) > 1.7) || row.held.some((j) => j.n.kind !== "hold" || width3(j) < 7.5)) continue;
+      if (rail3.read < 152 || abs4(rail3.x - 8) < 2.35 || slides.some((j) => abs4(j.x - rail3.x) > 1.7) || row.held.some((j) => j.n.kind !== "hold" || width4(j) < 7.5)) continue;
       const start = row.t, firstCut = start + Math.min(rail3.read, 391);
       const stacked = slides.length > 1 || row.held.length;
       const next = rows[i + 1], reply = rows[i + 2];
@@ -5454,7 +6395,7 @@
         const r = rows[z], t = r.t;
         if (!accepted && t > firstCut || accepted && t > until || slides.some((j2) => j2.n.endMs <= t + 6)) break;
         const j = single2(r);
-        if (!tap5(j) || j.fixed || r.as.length || width3(j) > 6.5) break;
+        if (!tap5(j) || j.fixed || r.as.length || width4(j) > 6.5) break;
         const cut = accepted ? t + Math.min(360, j.read) : firstCut;
         const band3 = slides.map((s) => spanAt(s.n, t, cut));
         const low = Math.max(...band3.map((e) => e[0])), high = Math.min(...band3.map((e) => e[1]));
@@ -5541,7 +6482,7 @@
       if (!j || j.read < 145 || j.h === home2(j.x) || abs4(j.x - 8) < 3.4 || row.held.length) continue;
       const h = j.h, b = opposite(h), next = rows[i + 1], dt3 = next.t - j.t;
       if (dt3 < 27 || dt3 > 100) continue;
-      const ribbon = next.js.find((u) => !u.fixed && u.n.kind === "slide" && width3(u) >= 4 && abs4(u.x - j.x) < 1.4);
+      const ribbon = next.js.find((u) => !u.fixed && u.n.kind === "slide" && width4(u) >= 4 && abs4(u.x - j.x) < 1.4);
       const accent = next.js.find((u) => !u.fixed && tap5(u) && abs4(u.x - j.x) > 7.4);
       if (ribbon && accent && next.js.length === 2 && !next.held.length && next.as.every((a) => !a.sustain && abs4(a.x - accent.x) < 1.5)) {
         const cut = j.t + j.read;
@@ -5556,13 +6497,13 @@
           add3(q, "scrubExit");
         }
       }
-      const f = row.js.find((u) => u.n.kind === "flick" && u.fixed === b && width3(u) >= 4);
+      const f = row.js.find((u) => u.n.kind === "flick" && u.fixed === b && width4(u) >= 4);
       if (!f || abs4(f.x - j.x) < 7.4 || row.as.length || dt3 < 45) continue;
       const path = [f];
       let dir3 = 0;
       for (let u = i + 1; u < rows.length && at(rows[u], f.t + Math.min(f.read, 265)); u++) {
         const k = single2(rows[u]), p = path.at(-1);
-        if (k?.n.kind !== "flick" || k.fixed || width3(k) < 3 || rows[u].as.length || rows[u].held.length || abs4(k.t - p.t - dt3) > 3 || abs4(k.x - p.x) > 6 || abs4(k.x - p.x) < 2.5 || dir3 * (k.x - p.x) < 0) break;
+        if (k?.n.kind !== "flick" || k.fixed || width4(k) < 3 || rows[u].as.length || rows[u].held.length || abs4(k.t - p.t - dt3) > 3 || abs4(k.x - p.x) > 6 || abs4(k.x - p.x) < 2.5 || dir3 * (k.x - p.x) < 0) break;
         dir3 = Math.sign(k.x - p.x);
         path.push(k);
       }
@@ -5576,11 +6517,11 @@
   function diagonalExits(rows, q) {
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i], a = r.as[0], base = single2(r);
-      if (!a || !base || base.fixed || !["hold", "slide"].includes(base.n.kind) || abs4(base.x - 8) > 1.75 || width3(base) < 1.85 || width3(base) > 5 || a.read < 180 || !r.held.length) continue;
+      if (!a || !base || base.fixed || !["hold", "slide"].includes(base.n.kind) || abs4(base.x - 8) > 1.75 || width4(base) < 1.85 || width4(base) > 5 || a.read < 180 || !r.held.length) continue;
       const dir3 = a.n.airDir === "upleft" ? -1 : a.n.airDir === "upright" ? 1 : 0;
       if (!dir3 || r.as.some((v) => v.fixed || v.sustain || v.n.airDir !== a.n.airDir || step(v, dir3) > -1.9)) continue;
       const h = dir3 < 0 ? "R" : "L", support2 = opposite(h), cut = r.t + Math.min(a.read, 448);
-      if (r.held.some((j) => j.fixed || j.n.kind !== "slide" || width3(j) < 5.8)) continue;
+      if (r.held.some((j) => j.fixed || j.n.kind !== "slide" || width4(j) < 5.8)) continue;
       const first = rows[i + 1], lead = single2(first);
       if (!at(first, cut) || !tap5(lead) || lead.fixed || step(lead, dir3) < 3.4 || first.as.length || first.t - r.t < 155 || first.t >= base.n.endMs - 6) continue;
       const supportBand = (time2, view) => {
@@ -5612,13 +6553,13 @@
       const r = rows[i];
       if (r.held.length || r.rubbingHand || !r.js.length || r.js.length > 2) continue;
       for (const a of r.js) {
-        if (!tap5(a) || a.fixed || width3(a) > 2.55 || a.read < 64) continue;
+        if (!tap5(a) || a.fixed || width4(a) > 2.55 || a.read < 64) continue;
         const cut = r.t + Math.min(196, a.read), path = [a], beats = r.js.filter((j) => j !== a), up4 = [...r.as];
         let dir3 = 0, dt3 = 0, failed = false;
         for (let u = i + 1; u < rows.length && path.length < 18; u++) {
           const t = rows[u], p = path.at(-1), gap2 = t.t - p.t;
           if (!at(t, cut) || gap2 < 8 || gap2 > 26 || dt3 && abs4(dt3 - gap2) > Math.max(1.5, 0.12 * dt3) || t.held.length || t.rubbingHand) break;
-          const next = t.js.filter((j) => tap5(j) && !j.fixed && width3(j) <= 2.55 && (!dir3 || dir3 * (j.x - p.x) > 0) && abs4(abs4(j.x - p.x) - (width3(j) + width3(p)) / 2) < 0.2);
+          const next = t.js.filter((j) => tap5(j) && !j.fixed && width4(j) <= 2.55 && (!dir3 || dir3 * (j.x - p.x) > 0) && abs4(abs4(j.x - p.x) - (width4(j) + width4(p)) / 2) < 0.2);
           if (next.length !== 1) break;
           const b = next[0];
           dir3 = Math.sign(b.x - p.x);
@@ -5630,16 +6571,16 @@
           path.push(b);
           up4.push(...t.as);
           beats.push(...t.js.filter((j) => j !== b));
-          if (step(b, dir3) + width3(b) / 2 >= 7.9) break;
+          if (step(b, dir3) + width4(b) / 2 >= 7.9) break;
         }
         const end = path.at(-1);
-        if (failed || path.length < 5 || step(end, dir3) < 4.8 || abs4(end.x - a.x) < 4.75 || step(a, dir3) < -3 || !up4.length && r.js.length === 1 || beats.some((j) => !tap5(j) || j.fixed || step(j, dir3) > -1 || width3(j) < 1.6) || up4.some((v) => v.fixed || v.spring || v.n.kind !== "airhold" && !v.n.airDir?.startsWith("up") || !path.some((b) => b.t === v.t && abs4(v.x - b.x) < Math.max(0.7, width3(b) / 2)))) continue;
+        if (failed || path.length < 5 || step(end, dir3) < 4.8 || abs4(end.x - a.x) < 4.75 || step(a, dir3) < -3 || !up4.length && r.js.length === 1 || beats.some((j) => !tap5(j) || j.fixed || step(j, dir3) > -1 || width4(j) < 1.6) || up4.some((v) => v.fixed || v.spring || v.n.kind !== "airhold" && !v.n.airDir?.startsWith("up") || !path.some((b) => b.t === v.t && abs4(v.x - b.x) < Math.max(0.7, width4(b) / 2)))) continue;
         if (hasPrefix(rows[i - 1], a, dt3, dir3)) continue;
         const h = dir3 > 0 ? "R" : "L", other6 = opposite(h), m = stroke(path, h, "outward", seq, q);
         m.start = Math.floor(a.t * 0.12 + 1e-6);
         const n = Math.floor(end.t * 0.12 + 1e-6) - m.start;
         m.steps = Math.min(n + 1, Math.max(n, Math.ceil((abs4(end.x - a.x) - 0.3) / 0.985)));
-        m.originX = a.x + dir3 * Math.max(0, (width3(a) - 1) * 0.48);
+        m.originX = a.x + dir3 * Math.max(0, (width4(a) - 1) * 0.48);
         m.lastX = end.x - dir3 * 0.08;
         m.duration = end.t - a.t;
         for (const b of beats) {
@@ -5653,7 +6594,7 @@
         }
         for (let u = i + path.length; u < rows.length && beats.length; u++) {
           const t = rows[u], b = single2(t);
-          if (!at(t, cut) || t.held.length || t.as.length || t.t - end.t > 214 || !tap5(b) || b.fixed || width3(b) < 2.5 || step(b, dir3) > -0.9 || t.t - rows[u - 1].t < 30) break;
+          if (!at(t, cut) || t.held.length || t.as.length || t.t - end.t > 214 || !tap5(b) || b.fixed || width4(b) < 2.5 || step(b, dir3) > -0.9 || t.t - rows[u - 1].t < 30) break;
           fix(b, other6, "cut");
           b.beat = "beat";
           b.palmAt = b.x;
@@ -5691,7 +6632,7 @@
       const shift = Math.max(0, (abs4(begin - end) - 0.975 * steps) / 2);
       const p = begin + m.dir * Math.min(shift, Math.max(0, contactWidth(first) * 0.5 - 0.38 - abs4(begin - first.x)));
       const t = end - m.dir * Math.min(shift, Math.max(0, contactWidth(last) * 0.5 - 0.38 - abs4(end - last.x)));
-      if (path.every((j, i) => abs4(p + (t - p) * i / (path.length - 1) - j.x) <= width3(j) * 0.5 - 0.11)) {
+      if (path.every((j, i) => abs4(p + (t - p) * i / (path.length - 1) - j.x) <= width4(j) * 0.5 - 0.11)) {
         m.steps = steps;
         m.start = frame12(first);
         m.originX = p;
@@ -5762,7 +6703,7 @@
         const start = a.fixed ?? (lead?.fixed ? opposite(lead.fixed) : lead ? a.x < lead.x ? "L" : "R" : null);
         const close = exit?.fixed ? opposite(exit.fixed) : exit ? last.x < exit.x ? "L" : "R" : null;
         const after = at(rows[i + n + 1], cut) ? rows[i + n + 1] : null;
-        const answer = repeat && next.js.length <= 2 && next.js.every((j) => tap5(j) && width3(j) >= 1.9 && dir3 * (last.x - j.x) > 4.2) && !next.as.length && (!after || after.t - next.t >= 65);
+        const answer = repeat && next.js.length <= 2 && next.js.every((j) => tap5(j) && width4(j) >= 1.9 && dir3 * (last.x - j.x) > 4.2) && !next.as.length && (!after || after.t - next.t >= 65);
         const needReturn = answer && !a.fixed && back < 0 && span >= 7 && (!prior || r.t - prior.t >= 62) && !extras.length && !flights.length;
         const wait = p?.stroke && p.flow === "arc" && r.t - p.t >= 60 && r.t - p.t <= 206 && abs4(p.x - a.x) < 0.8 && p.stroke.dir === -dir3 && !extras.length && !flights.length && !prior.as.length && !repeat && back < 0 && span >= 8 && p.stroke.origin !== p.t;
         const preceding = dt3 > 48.1 ? home2(a.x) : null;
@@ -5841,7 +6782,7 @@
         const v = rows[z], p = path.at(-1);
         if (!at(v, cut) || v.held.length || v.rubbingHand || v.js.length > 2 || abs4(v.t - p.t - dt3) > 1.5) break;
         const u = v.js.find((t) => !t.fixed && aligned(p, t) && (t.n.kind === "flick" || tap5(t) && t.n.isEx));
-        if (!u || width3(u) > 4) break;
+        if (!u || width4(u) > 4) break;
         if ((u.x - p.x) * dir3 < 0) {
           if (!turn) turn = path.length - 1;
         } else if (turn) break;
@@ -5865,15 +6806,15 @@
   }
   function coastFan(path, maxPad = 2) {
     const first = path[0], last = path.at(-1), m = first.stroke;
-    if (m.blade || width3(first) < 2 || width3(last) < 2 || first.read < 160 || first.t < 25) return;
+    if (m.blade || width4(first) < 2 || width4(last) < 2 || first.read < 160 || first.t < 25) return;
     const start = Math.floor(first.t * 0.12 + 1e-6), end = Math.floor(last.t * 0.12 + 1e-6), n = end - start;
     const d = Math.sign(last.x - first.x), dx = abs4(last.x - first.x);
     if (dx < n * 1.04 || n < 2 || path.some((a) => !tap5(a))) return;
     const pad = Math.min(maxPad, Math.ceil((dx / 0.958 - n) * 0.5));
     const trim = Math.max(0, (dx - (n + pad * 2) * 0.963) * 0.5);
-    const p = first.x + d * Math.min(trim, width3(first) / 2 - 0.56);
-    const t = last.x - d * Math.min(trim, width3(last) / 2 - 0.56);
-    if (path.some((j, i) => abs4(p + (t - p) * i / (path.length - 1) - j.x) > width3(j) * 0.5 - 0.13)) return;
+    const p = first.x + d * Math.min(trim, width4(first) / 2 - 0.56);
+    const t = last.x - d * Math.min(trim, width4(last) / 2 - 0.56);
+    if (path.some((j, i) => abs4(p + (t - p) * i / (path.length - 1) - j.x) > width4(j) * 0.5 - 0.13)) return;
     m.start = start - pad;
     m.steps = n + pad * 2;
     m.originX = p;
@@ -5886,7 +6827,7 @@
       const r = rows[i];
       if (!r.js.length || r.js.length > 4 || r.rubbingHand) continue;
       const support2 = [...r.held, ...r.js.filter((z) => z.n.kind === "hold" || z.n.kind === "slide")];
-      if (!support2.length || support2.length > 4 || support2.some((z) => z.fixed || z.fork || z.flow || width3(z) < 1.75)) continue;
+      if (!support2.length || support2.length > 4 || support2.some((z) => z.fixed || z.fork || z.flow || width4(z) < 1.75)) continue;
       const a = r.js.find(freeTap);
       if (!a || a.fixed || a.read < 115) continue;
       const extra = r.js.filter((j) => j !== a && !support2.includes(j));
@@ -5943,7 +6884,7 @@
   function flickFeeds(rows, q, seq) {
     for (let i = 0; i + 4 < rows.length; i++) {
       const r = rows[i], a = r.js.find((j) => j.n.kind === "flick");
-      if (!a || a.fixed || contactWidth(a) > 4.1 || contactWidth(a) < 1 || r.rubbingHand || a.read < 102 || r.js.length > 2 || r.held.some((b) => b.n.kind !== "hold" || width3(b) < 15.8)) continue;
+      if (!a || a.fixed || contactWidth(a) > 4.1 || contactWidth(a) < 1 || r.rubbingHand || a.read < 102 || r.js.length > 2 || r.held.some((b) => b.n.kind !== "hold" || width4(b) < 15.8)) continue;
       const path = [a], dt3 = rows[i + 1].t - r.t, cut = r.t + Math.min(a.read, 416);
       if (dt3 < 12 || dt3 > 41) continue;
       let dir3 = 0;
@@ -5980,7 +6921,7 @@
   function sustainedReturns(rows, q, seq) {
     for (let i = 0; i + 6 < rows.length; i++) {
       const r = rows[i], pad = r.held.concat(r.js.filter((j) => j.n.kind === "hold"));
-      if (pad.length !== 1 || pad[0].n.kind !== "hold" || pad[0].fixed || width3(pad[0]) < 15.9 || r.as.length !== 1 || r.as[0].fixed || r.as[0].spring || !r.as[0].n.airDir?.startsWith("up")) continue;
+      if (pad.length !== 1 || pad[0].n.kind !== "hold" || pad[0].fixed || width4(pad[0]) < 15.9 || r.as.length !== 1 || r.as[0].fixed || r.as[0].spring || !r.as[0].n.airDir?.startsWith("up")) continue;
       const pair2 = r.js.filter((j) => j !== pad[0]);
       if (pair2.length !== 2 || !pair2.every((j) => freeTap(j) && !j.fixed && j.n.isEx && abs4(j.x - 8) > 4.5) || home2(pair2[0].x) === home2(pair2[1].x) || r.rubbingHand) continue;
       const pulse2 = pair2.find((j) => r.as[0].x >= j.n.l && r.as[0].x < j.n.r + 1);
@@ -6015,7 +6956,7 @@
     let prior = null;
     for (let i = 0; i + 5 < rows.length; i++) {
       const r = rows[i];
-      if (r.held.length || r.js.length !== 2 || r.as.length || r.rubbingHand || !r.js.every((j) => j.n.kind === "hold" && j.n.isEx && !j.fixed && width3(j) >= 2)) continue;
+      if (r.held.length || r.js.length !== 2 || r.as.length || r.rubbingHand || !r.js.every((j) => j.n.kind === "hold" && j.n.isEx && !j.fixed && width4(j) >= 2)) continue;
       const [a, b] = r.js.slice().sort((u2, v) => u2.x - v.x), u = rows[i + 1], c = single2(u), cut = a.t + Math.min(a.read, 460);
       if (!at(u, cut) || a.n.r + 1 !== b.n.l || abs4(a.n.endMs - u.t) > 0.2 || abs4(b.n.endMs - u.t) > 0.2 || u.t - r.t < 85 || u.t - r.t > 235 || u.as.length !== 2 || !freeTap(c) || c.fixed || abs4(c.x - 8) < 5.5 || !u.as.every((v) => v.n.airDir?.startsWith("up") && !v.sustain && !v.fixed && !v.spring)) continue;
       const dir3 = c.x < 8 ? 1 : -1, span = rows[i + 2].t - u.t;
@@ -6041,7 +6982,7 @@
   function threadFans(rows, q, seq) {
     for (let i = 1; i + 7 < rows.length; i++) {
       const r = rows[i], a = single2(r), feed = single2(rows[i - 1]);
-      if (!freeTap(a) || a.fixed || !feed || feed.flow !== "feed" || r.t - feed.t > 45 || r.as.length || r.held.some((j) => j.n.kind !== "hold" || width3(j) < 15.8) || abs4(a.x - feed.x) < 10) continue;
+      if (!freeTap(a) || a.fixed || !feed || feed.flow !== "feed" || r.t - feed.t > 45 || r.as.length || r.held.some((j) => j.n.kind !== "hold" || width4(j) < 15.8) || abs4(a.x - feed.x) < 10) continue;
       const pitch = r.t - feed.t, cut = r.t + Math.min(a.read, 480), dir3 = Math.sign(feed.x - a.x);
       const entry2 = [a], b0 = r.held.slice();
       if (a.read < 300 || pitch < 14) continue;
@@ -6054,7 +6995,7 @@
       const pivot = rows[z], p = entry2.at(-1);
       if (!at(pivot, cut) || entry2.length < 3 || pivot.js.length !== 3 || pivot.as.length || pivot.rubbingHand || abs4(pivot.t - p.t - pitch) > 1.4 || pivot.js.some((j) => j.fixed)) continue;
       const edge = pivot.js.find((j) => freeTap(j) && j.n.isEx && abs4(j.x - feed.x) < 1.5);
-      const rail3 = pivot.js.find((j) => j.n.kind === "slide" && width3(j) <= 4 && j.n.endMs <= cut);
+      const rail3 = pivot.js.find((j) => j.n.kind === "slide" && width4(j) <= 4 && j.n.endMs <= cut);
       const tap0 = pivot.js.find((j) => j !== edge && freeTap(j) && rail3 && abs4(j.x - rail3.x) < 0.2 && aligned(p, j));
       if (!tap0 || !edge || !rail3 || dir3 * (tap0.x - p.x) < 0 || rail3.n.endMs - pivot.t < pitch * 1.7) continue;
       const exit = [edge], sky = [], bands = b0.concat([rail3, tap0]);
@@ -6157,7 +7098,7 @@
       if (!owner || bundle.some((c) => (c.j.carryArm ?? c.j.fixed) !== owner || k > c.j.carryEnd)) return false;
       if (leader.carryArm && cells.some((c) => c.j.flow && !bundle.includes(c) && c.j.flow !== "outer")) return false;
       const cover = cells.filter((c) => !c.j.flow);
-      if (cover.some((c) => c.on || !leader.coveredRails?.includes(c.j) && (c.kind !== "hold" || width3(c.j) < 7.5))) return false;
+      if (cover.some((c) => c.on || !leader.coveredRails?.includes(c.j) && (c.kind !== "hold" || width4(c.j) < 7.5))) return false;
       const stack = bundle.concat(cover), post = bundle[0].j.flow === "post", s = owner === "L" ? -1 : 1;
       const bands = stack.map((c) => c.wave?.w > 3 ? [c.wave.x - 1.2, c.wave.x + 1.2] : spanAt(c.j.n, k / 0.12, k / 0.12 + c.j.read));
       const l = Math.max(...bands.map((a) => a[0])), r = Math.min(...bands.map((a) => a[1]));
@@ -6210,7 +7151,7 @@
         const cells = tr.slots[k];
         const flow = cells.find((c) => c.j.flow && !(k > c.j.carryEnd))?.j;
         if (last >= 0 && k - last > 1 && (flow || prev) && !tr.ribbon?.[last] && !tr.ribbon?.[k]) {
-          const red = prev?.flow === "red" && flow?.flow === "red";
+          const red2 = prev?.flow === "red" && flow?.flow === "red";
           const circle = flow?.flow === "circle" && flow.arcFrom != null;
           const recover = prev?.flow === "accent" || flow?.flow === "accent" || prev?.stroke?.coupled || flow?.stroke?.coupled || prev?.flow === "cascade" || flow?.flow === "cascade" || circle || flow?.flow === "outward";
           const gap2 = k - last, allowed = Math.min(preview - 2, 22);
@@ -6231,9 +7172,9 @@
             last = k;
             continue;
           }
-          if (gap2 <= Math.max(allowed, red ? 37 : 0) || flow || prev?.flow === "landing") {
+          if (gap2 <= Math.max(allowed, red2 ? 37 : 0) || flow || prev?.flow === "landing") {
             const a = tr.x[last], b = tr.x[k], span = Math.abs(a - b);
-            const length = Math.min(gap2, allowed, red ? Math.max(6, Math.ceil(2.5 * span)) : allowed);
+            const length = Math.min(gap2, allowed, red2 ? Math.max(6, Math.ceil(2.5 * span)) : allowed);
             const from = k - length, origin2 = tr.x[from];
             for (let i = from + 1; i < k; i++) {
               if (tr.ribbon?.[i] || tr.ground[i]) continue;
@@ -6252,7 +7193,7 @@
   function crushScrubs(rows, q, seq) {
     for (let i = 0; i + 5 < rows.length; i++) {
       const r = rows[i], airParts = r.as.filter((a2) => a2.sustain && a2.n.kind === "crush");
-      if (!airParts.length || r.js.length !== 2 || r.held.length || r.rubbingHand || r.as.some((a2) => a2.spring || a2.fixed || a2.n.airDir?.startsWith("down")) || r.js.some((j) => !tap5(j) || j.fixed || !j.n.isEx || width3(j) < 5)) continue;
+      if (!airParts.length || r.js.length !== 2 || r.held.length || r.rubbingHand || r.as.some((a2) => a2.spring || a2.fixed || a2.n.airDir?.startsWith("down")) || r.js.some((j) => !tap5(j) || j.fixed || !j.n.isEx || width4(j) < 5)) continue;
       const centre5 = airParts.reduce((s, a2) => s + a2.x, 0) / airParts.length;
       if (abs4(centre5 - 8) < 1.6) continue;
       const sky = home2(centre5), h = opposite(sky), a = r.js.find((j) => home2(j.x) === h), pulse2 = r.js.find((j) => j !== a);
@@ -6262,7 +7203,7 @@
       const run = [a];
       for (let z = i + 1; z < rows.length; z++) {
         const row = rows[z], j = single2(row), p = run.at(-1);
-        if (row.t > (run.length < 6 ? cut : p.t + p.read) || !tap5(j) || j.fixed || row.as.length || row.held.length || abs4(row.t - p.t - pitch) > 1.6 || width3(j) < 5.5 || abs4(j.x - p.x) > 3.35 || Math.min(p.n.r + 1, j.n.r + 1) - Math.max(p.n.l, j.n.l) < 3.4) break;
+        if (row.t > (run.length < 6 ? cut : p.t + p.read) || !tap5(j) || j.fixed || row.as.length || row.held.length || abs4(row.t - p.t - pitch) > 1.6 || width4(j) < 5.5 || abs4(j.x - p.x) > 3.35 || Math.min(p.n.r + 1, j.n.r + 1) - Math.max(p.n.l, j.n.l) < 3.4) break;
         run.push(j);
       }
       if (run.length < 6 || abs4(run[5].x - centre5) > 3 || abs4(run[5].x - a.x) < 4) continue;
@@ -6279,9 +7220,9 @@
   function landingHold(rows, q) {
     for (let i = 0; i + 1 < rows.length; i++) {
       const r = rows[i], pad = r.held[0], rail3 = r.js.find((v) => v.n.kind === "slide");
-      if (!pad || r.held.length > 4 || r.held.some((t) => t.n.kind !== "hold" || width3(t) < 15.8 || t.fixed) || r.js.length > 2 || !rail3 || rail3.fixed || rail3.read < 195 || width3(rail3) < 4 || abs4(rail3.x - 8) < 3) continue;
+      if (!pad || r.held.length > 4 || r.held.some((t) => t.n.kind !== "hold" || width4(t) < 15.8 || t.fixed) || r.js.length > 2 || !rail3 || rail3.fixed || rail3.read < 195 || width4(rail3) < 4 || abs4(rail3.x - 8) < 3) continue;
       const end = rail3.n.endMs, next = rows[i + 1], j = single2(next), until = r.t + Math.min(rail3.read, 460);
-      if (end > until || !at(next, until) || abs4(next.t - end) > 1.5 || end - r.t < 180 || !tap5(j) || j.fixed || width3(j) < 3 || next.as.length || abs4(j.x - rail3.x) > 1.45 || r.held.some((t) => t.n.endMs <= end + 30)) continue;
+      if (end > until || !at(next, until) || abs4(next.t - end) > 1.5 || end - r.t < 180 || !tap5(j) || j.fixed || width4(j) < 3 || next.as.length || abs4(j.x - rail3.x) > 1.45 || r.held.some((t) => t.n.endMs <= end + 30)) continue;
       const dest = spanAt(rail3.n, end, until), x2 = (dest[0] + dest[1]) * 0.5, hand = home2(x2);
       if (home2(rail3.x) === hand || abs4(x2 - rail3.x) < 7 || dest[1] - dest[0] < 3.2) continue;
       const seg = {
@@ -6296,7 +7237,7 @@
       (pad.holdSeats ??= []).push(seg);
       for (let z = i + 2; z < rows.length; z++) {
         const t = rows[z], b = single2(t), p = seg.notes.at(-1);
-        if (t.t - p.t > 240 || t.t - p.t > p.read || t.t > pad.n.endMs - 26 || t.as.length || t.held.length !== r.held.length || t.held.some((v) => !seg.pads.includes(v)) || !tap5(b) || b.fixed || width3(b) < 3 || abs4(b.x - j.x) > 2.15) break;
+        if (t.t - p.t > 240 || t.t - p.t > p.read || t.t > pad.n.endMs - 26 || t.as.length || t.held.length !== r.held.length || t.held.some((v) => !seg.pads.includes(v)) || !tap5(b) || b.fixed || width4(b) < 3 || abs4(b.x - j.x) > 2.15) break;
         seg.notes.push(b);
         seg.end = Math.floor((b.t + 86) * 0.12);
       }
@@ -6334,7 +7275,7 @@
     for (const r of rows) {
       if (r.held.length !== 2 || r.as.length || r.js.length !== 2 || r.rubbingHand || r.held.some((j) => j.n.kind !== "slide" || j.flow || j.fixed || j.n.endMs < r.t + 86)) continue;
       const f = r.js.find((j) => j.n.kind === "flick"), b = r.js.find(tap5);
-      if (!f || !b || f.fixed || b.fixed || f.read < 220 || !b.n.isEx || abs4(b.x - f.x) < 5.2 || width3(f) < 3.7 || width3(b) < 3.7 || home2(f.x) === home2(b.x)) continue;
+      if (!f || !b || f.fixed || b.fixed || f.read < 220 || !b.n.isEx || abs4(b.x - f.x) < 5.2 || width4(f) < 3.7 || width4(b) < 3.7 || home2(f.x) === home2(b.x)) continue;
       const dir3 = f.x < 8 ? -1 : 1, t = r.t, span = (j, k2) => spanAt(j.n, k2, t + 72);
       const coord = (j, k2) => {
         const a = span(j, k2);
@@ -6343,7 +7284,7 @@
       const rail3 = r.held.find((j) => dir3 * (coord(j, t + 12) - coord(j, t)) > 8);
       if (!rail3) continue;
       const mid12 = r.held.find((j) => j !== rail3), pt = coord(mid12, t), p = coord(rail3, t), end = coord(rail3, t + 33);
-      if (r.held.some((j) => j.t > t - 110) || abs4(pt - 8) > 1.3 || abs4(coord(mid12, t - 76) - pt) > 0.2 || abs4(coord(mid12, t + 65) - pt) > 0.2 || dir3 * (p - 8) > -5 || dir3 * (end - 8) < 5 || abs4(coord(rail3, t - 74) - p) > 0.25 || abs4(coord(rail3, t + 65) - end) > 0.25 || abs4(f.x - pt) > 3.5 || abs4(f.x - end) > 3.55 || width3(mid12) < 3) continue;
+      if (r.held.some((j) => j.t > t - 110) || abs4(pt - 8) > 1.3 || abs4(coord(mid12, t - 76) - pt) > 0.2 || abs4(coord(mid12, t + 65) - pt) > 0.2 || dir3 * (p - 8) > -5 || dir3 * (end - 8) < 5 || abs4(coord(rail3, t - 74) - p) > 0.25 || abs4(coord(rail3, t + 65) - end) > 0.25 || abs4(f.x - pt) > 3.5 || abs4(f.x - end) > 3.55 || width4(mid12) < 3) continue;
       const k = Math.floor(t * 0.12 + 1e-6), h = home2(f.x);
       const plan = { f, b, h, k, dir: dir3, rail: rail3, mid: mid12, pt, p, endX: end, first: k - 9, end: k + 8 };
       (rail3.stepSwipes ??= []).push(plan);
@@ -6416,17 +7357,17 @@
 
   // runtime/v2/flank-corridor.mjs
   function posture(c, beat3, s, edge) {
-    const near2 = s * ((s < 0 ? c.r : c.l) - 8), far = s * ((s < 0 ? c.l : c.r) - 8);
-    if (!(near2 >= 1.5 && far <= 8 && far - near2 >= 1.57 && far - near2 <= 4.01 && s * (c.x - 8) >= 3)) return;
+    const near3 = s * ((s < 0 ? c.r : c.l) - 8), far = s * ((s < 0 ? c.l : c.r) - 8);
+    if (!(near3 >= 1.5 && far <= 8 && far - near3 >= 1.57 && far - near3 <= 4.01 && s * (c.x - 8) >= 3)) return;
     const guard = edge === void 0 ? 0 : s * (edge - 8) + 0.45;
-    const inner = Math.max(near2 + 0.24, guard), outer = inner + 0.76;
+    const inner = Math.max(near3 + 0.24, guard), outer = inner + 0.76;
     if (!(outer <= far - 0.12)) return;
     const ds = [3, 4], dots = [8 + s * inner, 8 + s * outer];
     if (beat3) {
       const n = beat3.j.n;
       const lo2 = Math.max(0.45, outer - 4.4, s * ((s < 0 ? beat3.r : beat3.l) - 8));
       const hi2 = Math.min(inner - 1.15, s * ((s < 0 ? beat3.l : beat3.r) - 8));
-      if (!(s * ((s < 0 ? n.l : n.r + 1) - 8) <= near2 && hi2 - lo2 >= 0.12)) return;
+      if (!(s * ((s < 0 ? n.l : n.r + 1) - 8) <= near3 && hi2 - lo2 >= 0.12)) return;
       ds.unshift(0);
       dots.unshift(8 + s * Math.max(lo2, Math.min(hi2, s * (beat3.x - 8))));
     }
@@ -7778,7 +8719,7 @@
 
   // runtime/v2/human-phrases.mjs
   var clamp11 = (x2, l, r) => Math.max(l, Math.min(r, x2));
-  var width4 = (n) => Math.min(16, n.r + 1) - Math.max(0, n.l);
+  var width5 = (n) => Math.min(16, n.r + 1) - Math.max(0, n.l);
   var left = (n) => Math.max(n.l, 0);
   var right = (n) => Math.min(n.r + 1, 16);
   var side6 = (x2) => x2 < 8 ? "L" : "R";
@@ -7797,7 +8738,7 @@
   };
   function sequence(js, h, mode, info) {
     const m = { h, mode, origin: js[0].t, id: js[0].n.id + 1 };
-    if (info.followFlow && (mode === "stair" || mode === "return") && js.length >= 4 && js.every((j, i) => j.n.kind === "tap" && (!i || j.t - js[i - 1].t >= 31 && Math.abs(Math.abs(j.x - js[i - 1].x) - (width4(j.n) + width4(js[i - 1].n)) * 0.5) < 0.21)))
+    if (info.followFlow && (mode === "stair" || mode === "return") && js.length >= 4 && js.every((j, i) => j.n.kind === "tap" && (!i || j.t - js[i - 1].t >= 31 && Math.abs(Math.abs(j.x - js[i - 1].x) - (width5(j.n) + width5(js[i - 1].n)) * 0.5) < 0.21)))
       m.blade = js.map((j, i) => Math.sign(i ? j.x - js[i - 1].x : js[1].x - j.x));
     const sweep = { dir: Math.sign(js[1].x - js[0].x), h, owner: h, notes: js.map((j) => j.n), first: m.origin, wide: false };
     for (let i = 0; i < js.length; i++) {
@@ -7835,14 +8776,14 @@
   }
   function detectSweep(rows, i, info, prev, onlyRed = false) {
     const a = rows[i], first = a.js[0];
-    if (!canTouch(a) || a.as.length || first.n.kind !== "tap" || width4(first.n) > 6.2 || a.held.length) return;
+    if (!canTouch(a) || a.as.length || first.n.kind !== "tap" || width5(first.n) > 6.2 || a.held.length) return;
     const run = [first], cut = a.t + Math.min(first.read, 510);
     let direction2 = 0, back = -1, minX = first.x, maxX = first.x, len = 0;
     for (let p = i + 1; p < rows.length && run.length < 28; p++) {
       const r = rows[p], q = run.at(-1);
       if (r.t > cut || !canTouch(r) || r.t - q.t > 48 || r.t - q.t < 12 || r.held.length) break;
       const j = r.js[0], dx = j.x - q.x, d = Math.abs(dx);
-      if (d < 0.54 || d > 4.65 || width4(j.n) > 5 || reg(q.n, j.n) > 0.66) break;
+      if (d < 0.54 || d > 4.65 || width5(j.n) > 5 || reg(q.n, j.n) > 0.66) break;
       if (direction2 * dx < 0) {
         if (back >= 0 || run.length < 4) break;
         back = run.length - 1;
@@ -7860,8 +8801,8 @@
     const dt3 = (end.t - a.t) / (run.length - 1);
     const even = run.every((j, k) => Math.abs(j.t - first.t - dt3 * k) < Math.max(1.9, 0.08 * dt3));
     const tapRun = run.every((j) => j.n.kind === "tap");
-    if (back < 0 && tapRun && even && run.length >= 5 && len >= 7 && (dir3 > 0 ? right(end.n) >= 15.75 : left(end.n) <= 0.25) && next?.t <= cut && Math.abs(next.t - end.t - dt3) < 0.23 * dt3 && next.js.length >= 1 && next.js.length <= 2 && next.js.every((j) => (j.n.kind === "tap" || j.n.kind === "slide") && width4(j.n) >= 2.5 && dir3 * (j.x - 8) < -0.45)) {
-      const linked = (aa, bb) => aa.length === bb.length && aa.every((l) => (l.n.airDir?.startsWith("up") || l.n.kind === "airhold") && bb.some((j) => reg(j.n, l.n) >= width4(j.n) - 0.2));
+    if (back < 0 && tapRun && even && run.length >= 5 && len >= 7 && (dir3 > 0 ? right(end.n) >= 15.75 : left(end.n) <= 0.25) && next?.t <= cut && Math.abs(next.t - end.t - dt3) < 0.23 * dt3 && next.js.length >= 1 && next.js.length <= 2 && next.js.every((j) => (j.n.kind === "tap" || j.n.kind === "slide") && width5(j.n) >= 2.5 && dir3 * (j.x - 8) < -0.45)) {
+      const linked = (aa, bb) => aa.length === bb.length && aa.every((l) => (l.n.airDir?.startsWith("up") || l.n.kind === "airhold") && bb.some((j) => reg(j.n, l.n) >= width5(j.n) - 0.2));
       const touch3 = next.js.filter((j) => j.n.kind === "tap");
       const tail2 = touch3.length === 1 && next.js.every((j) => reg(j.n, touch3[0].n) > 2) && linked(last.as, [end]) && !next.as.length;
       const split = !last.as.length && touch3.length === 2 && linked(next.as, next.js);
@@ -7908,7 +8849,7 @@
     if (info.followFlow && next?.t <= cut && next.t - end.t <= 60 && len >= 7 && next.js.length === 1 && dir3 * (end.x - next.js[0].x) > 7.6 && (!past || a.t - past.t >= 65))
       h = side6(end.x);
     const m = sequence(run, h, "stair", info);
-    if (info.followFlow && !tapRun && end.n.kind === "flick" && run.length >= 4 && run.every((j, i2) => !i2 || j.n.kind === "flick") && width4(end.n) >= 1.9) {
+    if (info.followFlow && !tapRun && end.n.kind === "flick" && run.length >= 4 && run.every((j, i2) => !i2 || j.n.kind === "flick") && width5(end.n) >= 1.9) {
       m.roll = dir3;
       m.flow = "through";
       m.nodes = run.map((j) => j.x);
@@ -7929,7 +8870,7 @@
   function brush(rows, i, q) {
     const a = rows[i];
     if (!a.js.length || a.js.length > 2 || a.held.length) return;
-    const eligible = (j) => j && j.n.kind === "flick" && (!j.fixed || j.openTurn && !j.stroke) && !j.rail && !j.precision && width4(j.n) >= 1.9;
+    const eligible = (j) => j && j.n.kind === "flick" && (!j.fixed || j.openTurn && !j.stroke) && !j.rail && !j.precision && width5(j.n) >= 1.9;
     for (const first of a.js) {
       if (!eligible(first) || Math.abs(first.x - 8) < 4) continue;
       const h = side6(first.x), cut = a.t + Math.min(405, first.read);
@@ -7968,7 +8909,7 @@
     }
   }
   function mayRub(j) {
-    return !j.fixed && isHead(j.n) && width4(j.n) >= 2.6;
+    return !j.fixed && isHead(j.n) && width5(j.n) >= 2.6;
   }
   function detectRub(rows, i, first, info) {
     const a = rows[i];
@@ -7977,14 +8918,14 @@
     const cut = a.t + first.read;
     let h = null, last = first, alternations = 0, maxdt = 0, tempo = 0, confirmed = false;
     let origin2 = first.x, drift = 0, slides = 0;
-    const shape2 = (n) => width4(n) >= 2.6 && reg(last.n, n) >= 0.75 * Math.min(width4(n), width4(last.n)) && (Math.abs(mid2(n) - last.x) <= 0.68 || n.r - n.l >= 10 && last.n.r - last.n.l >= 10 && Math.abs(mid2(n) - last.x) <= 1.65);
+    const shape2 = (n) => width5(n) >= 2.6 && reg(last.n, n) >= 0.75 * Math.min(width5(n), width5(last.n)) && (Math.abs(mid2(n) - last.x) <= 0.68 || n.r - n.l >= 10 && last.n.r - last.n.l >= 10 && Math.abs(mid2(n) - last.x) <= 1.65);
     for (let k = i; k < rows.length; k++) {
       const r = rows[k];
       if (k > i && (r.t > last.t + 98.5 || r.t > (confirmed ? last.t + last.read : cut))) break;
       let j = k === i ? first : r.js.find((v) => mayRub(v) && shape2(v.n));
       let move = false;
-      if (k > i && confirmed && info.followFlow && tempo >= 41 && tempo <= 70 && Math.abs(r.t - last.t - tempo) < tempo * 0.105 && last.n.kind === "tap" && width4(last.n) >= 5.8) {
-        const viable = r.js.filter((v) => mayRub(v) && v.n.kind === "tap" && width4(v.n) >= 5.8 && Math.abs(v.x - last.x) <= 4.67 && reg(v.n, last.n) >= Math.min(width4(v.n), width4(last.n)) * 0.388);
+      if (k > i && confirmed && info.followFlow && tempo >= 41 && tempo <= 70 && Math.abs(r.t - last.t - tempo) < tempo * 0.105 && last.n.kind === "tap" && width5(last.n) >= 5.8) {
+        const viable = r.js.filter((v) => mayRub(v) && v.n.kind === "tap" && width5(v.n) >= 5.8 && Math.abs(v.x - last.x) <= 4.67 && reg(v.n, last.n) >= Math.min(width5(v.n), width5(last.n)) * 0.388);
         if (viable.length === 1 && (!j || j === viable[0])) {
           const b = viable[0], dx = b.x - last.x;
           if (Math.abs(dx) > 0.68 && (!drift || drift === Math.sign(dx)) && slides < 3) {
@@ -8008,7 +8949,7 @@
         if (dt3 < 21 || dt3 > 81 && j.n.kind === last.n.kind || tempo && dt3 < tempo * 0.52 || tempo && dt3 > tempo * 1.64) break;
         if (!confirmed && dt3 > 78 && j.n.kind === last.n.kind) break;
         if (j.n.kind !== last.n.kind) alternations++;
-        if (j.n.kind === "flick" && last.n.kind === "flick" && (dt3 > 66 || width4(j.n) < 4 || width4(j.n) !== width4(first.n) || Math.abs(j.x - first.x) > 0.3)) break;
+        if (j.n.kind === "flick" && last.n.kind === "flick" && (dt3 > 66 || width5(j.n) < 4 || width5(j.n) !== width5(first.n) || Math.abs(j.x - first.x) > 0.3)) break;
         if (!move && Math.abs(j.x - origin2) > 1.3 && !(alternations >= 2 && j.n.r - j.n.l >= 10)) break;
         if (confirmed && j.n.isEx && j.n.kind === "tap" && dt3 > 80) break;
         if (move) {
@@ -8034,7 +8975,7 @@
       if (!confirmed) {
         if (path.length >= 4 && alternations >= 3 || path.length >= 6 && maxdt <= 76) {
           const x2 = path.reduce((s, v) => s + v.x, 0) / path.length;
-          const wall2 = path.every((j2) => j2.n.kind === "flick" && width4(j2.n) >= 12);
+          const wall2 = path.every((j2) => j2.n.kind === "flick" && width5(j2.n) >= 12);
           if (!wall2 && Math.abs(x2 - 8) < 1.2 && extras.length === 0) break;
           h = wall2 ? a.rubbingHand ?? first.h : extras.length ? other5(side6(extras[0].x)) : side6(x2);
           if (extras.some((v) => sign3(h) * (v.x - x2) > 0)) break;
@@ -8068,7 +9009,7 @@
       if (sky && sky.n.endMs <= row.t) sky = null;
       for (const a of row.as) if (a.sustain && (!sky || a.n.endMs > sky.n.endMs)) sky = a;
       if (!sky || sky.n.kind !== "airslide" || sky.spring || row.js.length !== 1 || first.n.kind !== "flick" || first.fixed || Math.abs(first.x - 8) < 1.8 || first.read < 170) continue;
-      const step2 = width4(first.n);
+      const step2 = width5(first.n);
       if (step2 < 2 || step2 > 4) continue;
       const path = [], cut = Math.min(first.t + Math.min(341, first.read - 10), sky.n.endMs);
       let beat3 = 0, d = 0;
@@ -8076,7 +9017,7 @@
         const r = rows[p];
         if (r.t > cut || r.js.length !== 1 || r.held.length || r.as.some((e) => e.sustain || e.spring || e.fixed)) break;
         const j = r.js[0];
-        if (j.fixed || j.stroke || j.sweep || j.rail || j.coast || j.n.kind !== "flick" || width4(j.n) !== step2) break;
+        if (j.fixed || j.stroke || j.sweep || j.rail || j.coast || j.n.kind !== "flick" || width5(j.n) !== step2) break;
         if (path.length) {
           const dx = j.x - path.at(-1).x, dt3 = j.t - path.at(-1).t;
           if (Math.abs(dx) !== step2 || d && Math.sign(dx) !== d || dt3 < 51 || dt3 > 84 || beat3 && Math.abs(beat3 - dt3) > 3) break;
@@ -8104,8 +9045,8 @@
   }
   function stripePairs(rows, info) {
     let block = -Infinity;
-    const single3 = (r) => r && r.js.length === 1 && r.js[0].n.kind === "flick" && width4(r.js[0].n) === 4;
-    const boundary = (r) => r && r.js.length === 2 && r.js.every((b) => b.n.kind === "flick" && width4(b.n) === 4 && Math.abs(b.x - 8) === 6);
+    const single3 = (r) => r && r.js.length === 1 && r.js[0].n.kind === "flick" && width5(r.js[0].n) === 4;
+    const boundary = (r) => r && r.js.length === 2 && r.js.every((b) => b.n.kind === "flick" && width5(b.n) === 4 && Math.abs(b.x - 8) === 6);
     const free3 = (r) => !r.held.length && r.js.every((j) => j.stroke?.stripe || !j.fixed && !j.rail && !j.stroke && !j.precision);
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i], b = rows[i + 1];
@@ -8134,13 +9075,13 @@
     const m = a.js.filter((j) => j.n.kind === "tap"), bars = a.js.filter((j) => j.n.kind === "hold");
     if (m.length !== 1 || m.length + bars.length !== a.js.length || !bars.length) return;
     const tap6 = m[0];
-    if (tap6.fixed || tap6.stroke || tap6.rail || width4(tap6.n) > 5 || tap6.read < 125) return;
+    if (tap6.fixed || tap6.stroke || tap6.rail || width5(tap6.n) > 5 || tap6.read < 125) return;
     const dom = side6(bars[0].x - tap6.x + 8), h = other5(dom), s = sign3(h);
-    if (bars.some((j) => j.fixed || j.stroke || (j.x - tap6.x) * s > -2.95 || j.n.endMs - a.t < 56 || width4(j.n) < 1.9) || a.held.some((j) => j.n.kind === "slide")) return;
+    if (bars.some((j) => j.fixed || j.stroke || (j.x - tap6.x) * s > -2.95 || j.n.endMs - a.t < 56 || width5(j.n) < 1.9) || a.held.some((j) => j.n.kind === "slide")) return;
     const path = [tap6], cut = a.t + Math.min(201, tap6.read);
     for (let b = i + 1; b < rows.length && path.length <= 4; b++) {
       const r = rows[b], j = r.js[0], z = path.at(-1);
-      if (r.t > cut || r.js.length !== 1 || j.n.kind !== "flick" || j.fixed || j.rail || j.stroke || j.precision || r.t - z.t > 59 || r.t - z.t < 24 || s * (j.x - z.x) < 1.11 || s * (j.x - z.x) > 4.5 || width4(j.n) < 1.85) return;
+      if (r.t > cut || r.js.length !== 1 || j.n.kind !== "flick" || j.fixed || j.rail || j.stroke || j.precision || r.t - z.t > 59 || r.t - z.t < 24 || s * (j.x - z.x) < 1.11 || s * (j.x - z.x) > 4.5 || width5(j.n) < 1.85) return;
       path.push(j);
       if (!r.as.length) continue;
       if (path.length < 3 || r.as.length !== 1 || r.as[0].sustain || r.as[0].fixed || !r.as[0].n.airDir?.startsWith("up") || s * (j.x - 8) < 5.65) return;
@@ -8171,9 +9112,9 @@
       if (rubLock && rubLock.end < row.t - 0.01) rubLock = null;
       const sustained = row.as.filter((a2) => a2.sustain);
       if (sustained.length) {
-        const wall2 = (v) => v?.js.length === 1 && v.js[0].n.kind === "flick" && width4(v.js[0].n) >= 12;
+        const wall2 = (v) => v?.js.length === 1 && v.js[0].n.kind === "flick" && width5(v.js[0].n) >= 12;
         const p = wall2(row) ? i : i + 1, b = rows[p], c = rows[p + 1], cut = row.t + Math.min(135, sustained[0].read);
-        if (!rubLock && b?.t <= cut && c?.t <= cut && c.t - b.t <= 66 && wall2(b) && wall2(c) && !sustained.some((a2) => a2.spring || a2.fixed) && row.js.every((j) => isHead(j.n) && width4(j.n) >= 11)) {
+        if (!rubLock && b?.t <= cut && c?.t <= cut && c.t - b.t <= 66 && wall2(b) && wall2(c) && !sustained.some((a2) => a2.spring || a2.fixed) && row.js.every((j) => isHead(j.n) && width5(j.n) >= 11)) {
           const airborne = side6(sustained.reduce((x2, q2) => x2 + q2.x, 0) / sustained.length - 0.01);
           rubLock = { airborne, end: row.t };
         }
@@ -8216,7 +9157,7 @@
       if (!js.length) continue;
       if (js.length === 2 && !r.held.length && airEnd < r.t && js.every((j) => !j.fixed && !j.sweep && !j.rail)) {
         const u = js.find((j) => j.n.kind === "tap"), v = js.find((j) => j.n.kind === "flick");
-        if (u && v && Math.abs(u.x - v.x) >= 6.5 && side6(u.x) !== side6(v.x) && width4(u.n) >= 2 && width4(v.n) >= 2 && r.as.length === 1 && reg(u.n, r.as[0].n) >= 1.5) {
+        if (u && v && Math.abs(u.x - v.x) >= 6.5 && side6(u.x) !== side6(v.x) && width5(u.n) >= 2 && width5(v.n) >= 2 && r.as.length === 1 && reg(u.n, r.as[0].n) >= 1.5) {
           fixed(u, side6(u.x));
           fixed(v, side6(v.x));
           lift(r.as[0], u.h);
@@ -8224,11 +9165,11 @@
         }
       }
       if (!r.held.length && r.t > airEnd && js.length <= 3 && js.every((j) => isHead(j.n))) {
-        for (const j of js) if (j.n.kind === "flick" && !j.sweep && !j.rail && width4(j.n) >= 3 && js.every((z) => j === z || reg(j.n, z.n) <= 0 && Math.abs(z.x - j.x) >= 5.5))
+        for (const j of js) if (j.n.kind === "flick" && !j.sweep && !j.rail && width5(j.n) >= 3 && js.every((z) => j === z || reg(j.n, z.n) <= 0 && Math.abs(z.x - j.x) >= 5.5))
           j.freeSwipe = true;
       }
       const allTaps = js.every((j) => j.n.kind === "tap" && !j.fixed);
-      if (allTaps && js.length === 1 && width4(js[0].n) >= 8 && !r.held.length) {
+      if (allTaps && js.length === 1 && width5(js[0].n) >= 8 && !r.held.length) {
         const j = js[0], q2 = rows[i + 1], hand = ["L", "R"].find((h) => {
           const last = prior[h];
           if (!last || r.t - last.t > 214 || !last.dense || last.t === prior[other5(h)]?.t) return false;
@@ -8280,7 +9221,7 @@
       const p = j.x - m.blade[j.step] * offset;
       if (!next) return clamp11(p + d * offset * clamp11((k - j.k) / 2, 0, 1), 0.58, 15.42);
       const f = clamp11((k / 0.12 - j.t + 1.8) / (next.t - j.t), 0, 1);
-      const a = width4(n), b = width4(next.n), edge = d > 0 ? right(n) : left(n);
+      const a = width5(n), b = width5(next.n), edge = d > 0 ? right(n) : left(n);
       const v = 2 * a * b / (a + b), g = f < 0.5 ? 2 * f : 2 * f - 1;
       const mid12 = edge - d * offset, span = f < 0.5 ? a : b;
       const delta = f < 0.5 ? g * g * (g - 1) * (v - a) : g * (g - 1) * (g - 1) * (v - b);
@@ -8405,6 +9346,9 @@
   var clamp13 = (x2, l, r) => Math.max(l, Math.min(r, x2));
   var modes = { spread: 2, sustainRub: 2, brace: 1, anchor: 1, join: 1, glide: 1, flick: 1, beat: 1, palm: 2, red: 3, brush: 3, return: 3, stair: 3, rub: 4, precision: 5 };
   var forms = {
+    fixedBrace: "定掌守条",
+    press: "独立指压",
+    counter: "双手对切",
     brace: "并指守外沿",
     anchor: "拇指守条",
     sustainRub: "整掌贴板慢搓",
@@ -9272,11 +10216,11 @@
       const g = c.open;
       const broad = copies === 1 && c.r - c.l >= 7.3 && g?.age >= 175;
       if ((broad || copies > 1) && g && c.bar && !c.on && !g.incoming && !g.dx && g.age >= 92 && !L.reserved[k] && !R.reserved[k] && !L.soft[k] && !R.soft[k] && !L.holdArm[k] && !R.holdArm[k] && c.j.read >= 125 && (broad || c.merged.every((j) => j.n.kind === "slide" && j.n.l === c.j.n.l && j.n.r === c.j.n.r && Math.abs(j.t - c.j.t) < 0.1))) {
-        const centre5 = (c.l + c.r) * 0.5, width5 = c.r - c.l;
-        if (Math.abs(centre5 - 8) < 1.1 && (copies >= 3 || width5 > 5.5)) {
+        const centre5 = (c.l + c.r) * 0.5, width6 = c.r - c.l;
+        if (Math.abs(centre5 - 8) < 1.1 && (copies >= 3 || width6 > 5.5)) {
           const left2 = a.length > 0, open2 = clamp18((g.age - 85) / (copies >= 3 ? 630 : 910), 0, 1);
-          const core = broad && g.age > 2650 && width5 > 13;
-          const span = core ? 2.62 - 1.98 * clamp18((g.age - 2650) / 1600, 0, 1) : clamp18((width5 - 1) * 0.27, 0.54, broad ? 2.62 : 1.44);
+          const core = broad && g.age > 2650 && width6 > 13;
+          const span = core ? 2.62 - 1.98 * clamp18((g.age - 2650) / 1600, 0, 1) : clamp18((width6 - 1) * 0.27, 0.54, broad ? 2.62 : 1.44);
           const base = clamp18(centre5 + (left2 ? -1 : 1) * span, c.l + 0.04, c.r - 0.04);
           c.x = base;
           c.l = Math.max(c.l, base - 0.22);
@@ -9447,14 +10391,14 @@
       const first = ar[0];
       const til = Math.min(200, first.read ?? Infinity);
       const left2 = Math.min(preview, 18);
-      const near2 = [];
+      const near3 = [];
       let lo2 = 0, hi2 = rows.length;
       while (lo2 < hi2) {
         const m = lo2 + hi2 >> 1;
         if (rows[m].t <= g.t + 0.01) lo2 = m + 1;
         else hi2 = m;
       }
-      for (let i = lo2; i < rows.length && rows[i].t <= g.t + til; i++) near2.push(...rows[i].g);
+      for (let i = lo2; i < rows.length && rows[i].t <= g.t + til; i++) near3.push(...rows[i].g);
       let carry = null;
       if (!owner && !hasLong && !first.spring && ar.every((a) => a.n.airDir?.startsWith("up"))) {
         const later = Math.min(72, til);
@@ -9480,7 +10424,7 @@
           if (c.bar) cost += Math.min(6, Math.max(0, Math.min(til, c.j.n.endMs - g.t)) / 20);
           if (c.flick) cost += 0.8;
         }
-        for (const q of near2) {
+        for (const q of near3) {
           const d = q.ms - g.t, dx = (mid10(q) - 8) * (h === "R" ? 1 : -1);
           const local = clamp19(0.6 + dx * 0.25, 0, 1);
           cost += (1.4 + Math.max(0, 1.6 - d * 9e-3)) * local;
@@ -9904,21 +10848,21 @@
       const a = jobs.slice(i, b);
       for (const j of a) {
         if (j.stroke || j.n.kind !== "flick") continue;
-        const n = j.n, x2 = mid11(n), width5 = size(n);
+        const n = j.n, x2 = mid11(n), width6 = size(n);
         const recent = prev && j.t > prev.t && j.t - prev.t <= 62 && Math.abs(x2 - mid11(prev.n)) < 5;
         const heading = recent ? Math.sign(x2 - mid11(prev.n)) : 0;
         const tap6 = a.find((q) => !q.coast && compact2(j, q));
         const chord = a.some((q) => q !== j && q.n.kind === "flick" && Math.abs(mid11(q.n) - x2) < 8);
         const edge = n.l === 0 || n.r === 15;
         const sign5 = x2 < 8 ? -1 : 1;
-        const dir3 = heading || (tap6 || edge || chord || width5 >= 7 ? sign5 : 0);
+        const dir3 = heading || (tap6 || edge || chord || width6 >= 7 ? sign5 : 0);
         if (dir3) j.slash = dir3;
         if (chord) {
           j.chord = true;
           info.swipeChords++;
         }
-        if (tap6 && !heading && !j.sweep && width5 <= 6 && Math.sign(x2 - mid11(tap6.n)) === sign5) {
-          const outer = clamp21(x2 - sign5 * Math.min(1.25, 0.39 * (width5 - 1)), n.l + 0.29, n.r + 0.71);
+        if (tap6 && !heading && !j.sweep && width6 <= 6 && Math.sign(x2 - mid11(tap6.n)) === sign5) {
+          const outer = clamp21(x2 - sign5 * Math.min(1.25, 0.39 * (width6 - 1)), n.l + 0.29, n.r + 0.71);
           const y = clamp21(outer - sign5 * 2.57, tap6.n.l + 0.42, tap6.n.r + 0.58);
           const reach4 = Math.min(2.86, sign5 < 0 ? outer - 0.29 : 15.71 - outer);
           if (reach4 >= 1.57 && Math.abs(outer - y) <= 3.38) {
@@ -9929,11 +10873,11 @@
         }
         if (j.freeSwipe && !j.coast && !j.precision && !j.sweep && n.l >= 0 && n.r < 16 && j.read >= 70) {
           const next = jobs[b], dt3 = next ? next.t - j.t : Infinity;
-          if (dt3 >= 49 && width5 >= 3) {
+          if (dt3 >= 49 && width6 >= 3) {
             const h = x2 === 8 ? j.h : x2 < 8 ? "L" : "R", s = h === "L" ? -1 : 1;
             const p = arcs[h], reach4 = p && j.t - p.t <= 186;
-            const len = width5 >= 4 ? 2.24 : 1.9, half3 = len / 2;
-            const centre5 = width5 > 5 ? clamp21(8 + s * 3.15, n.l + half3 + 0.42, n.r + 1 - half3 - 0.42) : x2;
+            const len = width6 >= 4 ? 2.24 : 1.9, half3 = len / 2;
+            const centre5 = width6 > 5 ? clamp21(8 + s * 3.15, n.l + half3 + 0.42, n.r + 1 - half3 - 0.42) : x2;
             let d = dir3 || s;
             const delta = reach4 ? centre5 - p.x : 0;
             if (reach4) d = Math.abs(delta) > 0.35 ? Math.sign(delta) : -p.d;
@@ -9949,7 +10893,7 @@
     }
   }
   function strokeAt(j, t, dir3, x2) {
-    const n = j.n, width5 = size(n);
+    const n = j.n, width6 = size(n);
     if (j.blade) {
       const b = j.blade, u2 = clamp21(t / b.span, 0, 1);
       return b.from + (b.to - b.from) * u2 * (0.78 + 0.22 * u2 * (3 - 2 * u2));
@@ -9959,8 +10903,8 @@
       return j.coast.from + j.coast.dx * (u2 * u2 * (3 - 2 * u2));
     }
     const u = clamp21(t / 5, 0, 1);
-    const range2 = width5 >= 7 ? 2.84 : width5 >= 4 ? 2.51 : width5 >= 3 ? 2.19 : 1.62;
-    const a = clamp21(x2 - dir3 * Math.min(1.23, (width5 - 1) * 0.46), n.l + 0.26, n.r + 0.74);
+    const range2 = width6 >= 7 ? 2.84 : width6 >= 4 ? 2.51 : width6 >= 3 ? 2.19 : 1.62;
+    const a = clamp21(x2 - dir3 * Math.min(1.23, (width6 - 1) * 0.46), n.l + 0.26, n.r + 0.74);
     return clamp21(a + dir3 * range2 * u * u * (3 - 2 * u), 0.24, 15.76);
   }
 
@@ -10012,7 +10956,7 @@
   // runtime/v2/rail-sweep.mjs
   var axis = (n) => (n.l + n.r + 1) * 0.5;
   var head2 = (n) => n.kind === "tap" || n.kind === "flick";
-  var near = (p, q) => Math.max(q.l - p.r - 1, p.l - q.r - 1) <= 1;
+  var near2 = (p, q) => Math.max(q.l - p.r - 1, p.l - q.r - 1) <= 1;
   function railSweepPlan(jobs, enabled, spanAt2, info) {
     const groups2 = [];
     let rails = [];
@@ -10037,11 +10981,11 @@
       const a = groups2[i - 2], b = groups2[i - 1], c = groups2[i];
       if (Math.min(b.t - a.t, c.t - b.t) < 8 || Math.max(b.t - a.t, c.t - b.t) > 100) continue;
       for (const p of a.heads) for (const q of b.heads) {
-        if (!near(p.n, q.n)) continue;
+        if (!near2(p.n, q.n)) continue;
         const dir3 = Math.sign(axis(q.n) - axis(p.n));
         if (!dir3) continue;
         for (const r of c.heads) {
-          if (!near(q.n, r.n) || dir3 * (axis(r.n) - axis(q.n)) <= 0 || r.j.t > p.j.cut) continue;
+          if (!near2(q.n, r.n) || dir3 * (axis(r.n) - axis(q.n)) <= 0 || r.j.t > p.j.cut) continue;
           const rail3 = p.hold.find((h) => q.hold.includes(h) && r.hold.includes(h) && [p.n, q.n, r.n].every((n) => intersects(h, n, p.j.cut)));
           if (!rail3) continue;
           const abc = [p.j, q.j, r.j];
@@ -10090,6 +11034,7 @@
     return u * u * (3 - 2 * u);
   };
   var sign4 = (h) => h === "L" ? -1 : 1;
+  var SIDES = ["L", "R"];
   var joint = (x2, y, z, p) => ({ x: x2, deckV: y / 3, z, p });
   var digit = (rank, h) => h === "L" ? 4 - rank : rank;
   var life2 = (n) => n.kind === "slide" || n.kind === "hold";
@@ -10236,7 +11181,7 @@
   function addJob(tr, j, info, jobs) {
     const { n, k, stop, sweep, role, span } = j;
     const maxK = Math.min(tr.n - 1, stop);
-    const s = tr.s, width5 = n.r + 1 - n.l, x0 = j.x;
+    const s = tr.s, width6 = n.r + 1 - n.l, x0 = j.x;
     const dir3 = j.rail?.dir ?? j.slash ?? sweep?.dir ?? (x0 > 12 ? -1 : x0 < 4 ? 1 : Math.abs(j.p?.traj?.[2] ?? 0) > 0.015 ? Math.sign(j.p.traj[2]) : s);
     const flick4 = n.kind === "flick", bar2 = life2(n), pin = steadyFlare(j);
     if (pin !== void 0) info.fixedFlares = (info.fixedFlares ?? 0) + 1;
@@ -10412,7 +11357,7 @@
           }
         }
       }
-      if (info.followFlow && n.kind === "hold" && width5 >= 3 && width5 <= 6 && n.endMs - ms2 <= 108 && j.read >= 120) {
+      if (info.followFlow && n.kind === "hold" && width6 >= 3 && width6 <= 6 && n.endMs - ms2 <= 108 && j.read >= 120) {
         for (let z = j.cueIndex; z < jobs.length && jobs[z].t <= Math.min(cut, n.endMs + 5); z++) {
           const a = jobs[z];
           if (Math.abs(a.t - n.endMs) > 3 || a.n.kind !== "tap" || Math.abs(a.x - x2) < 3.5) continue;
@@ -10856,7 +11801,7 @@
       const ik = chainAt(tr, i, k, q, u, x2, get(tr.rock), lift2, pressure);
       const down4 = ik.tip.z >= -0.03 && ik.tip.z <= 0.012 && ik.tip.deckV >= 0 && ik.tip.deckV <= 1 && ik.tip.x >= -0.06 && ik.tip.x < 16.06;
       const role = down4 && pad ? pad.j.role : air2 ? "AIR" : "IDLE";
-      if (down4 && pad?.control) control = pad.control;
+      if (down4 && pad?.control && control !== "press" && control !== "counter") control = pad.control;
       if (down4 && pad) {
         hits++;
         glide ||= pad.control === "sustainRub";
@@ -10952,6 +11897,7 @@
     info.palmPairsOn = info.layPalms && plan.palmPairsOn !== false;
     if (info.palmPairsOn) primePalms(jobs);
     if (info.layPalms && plan.ignoreOrnaments !== false) ornamentalEdge(jobs);
+    if (human) shareDuty19(a, duet, preview);
     info.settle = 0;
     for (let index = 0; index < jobs.length; index++) {
       const j = jobs[index];
@@ -11027,7 +11973,7 @@
     function evalWristsAt(t) {
       const at2 = clamp22(t * 0.12, 0, n - 1), k = Math.floor(at2), q = Math.min(k + 1, n - 1), u = Math.max(0, at2 - k);
       const get = (a2) => u === 0 ? a2[k] : mix5(a2[k], a2[q], u);
-      const read2 = (tr) => ({ wrist: { x: get(tr.x), z: get(tr.z) + 0.3 + 0.06 } });
+      const read2 = (tr) => ({ wrist: { x: get(tr.x), z: get(tr.z) + 0.3 + 0.06, deckV: (3.12 + 1.98) / 3 + get(tr.rock) } });
       const L = read2(tracks.L), R = read2(tracks.R);
       return { L, R, xBody: mix5(body[k], body[q], u), wristCrossed: L.wrist.x > R.wrist.x };
     }
@@ -11047,22 +11993,156 @@
       beforeSmooth: evalPoseAt
     };
   }
+  function shareDuty19(a, d, preview) {
+    if (!d) return;
+    const stat = a.info.duty19 = {
+      early: 0,
+      forced: 0,
+      protected: 0,
+      support: 0,
+      occupied: 0,
+      far: 0,
+      saturated: 0
+    };
+    const state = (h) => ({
+      hits: [],
+      seen: /* @__PURE__ */ new Set(),
+      x: h === "L" ? 4.6 : 11.4,
+      end: -1,
+      held: -1,
+      air: -1
+    });
+    const S = { L: state("L"), R: state("R") };
+    const incoming = /* @__PURE__ */ new WeakSet();
+    let ai = 0;
+    function prune(s, k) {
+      while (s.hits.length && s.hits[0] <= k - 240)
+        s.hits.shift();
+    }
+    function count(s, j, k) {
+      const key = j.duet?.unit ?? j.sweep ?? j.stroke ?? j.run ?? j;
+      if (s.seen.has(key)) return;
+      s.seen.add(key);
+      if (s.hits.at(-1) !== k) s.hits.push(k);
+    }
+    function plain(j, r) {
+      return r.g.length === 1 && j.n.kind === "tap" && j.role === "TAP" && !j.n.isEx && j.n.r + 1 - j.n.l < 6 && !j.duet && !j.stroke && !j.sweep && !j.run && !j.rail && !j.follow && !incoming.has(j) && !j.coast && !j.brick && !j.catch && !j.fork && !j.flow && !j.redPartner && !j.gateEnd && !j.arrivalFrom && !j.runIn && !j.runOut && !j.releaseAt && !j.swoop && !j.blade && !j.foldHold && !j.entry.gestureId && !j.entry.gestures?.length;
+    }
+    function capacity(n) {
+      let cm = 0;
+      for (let i = 1; i <= n; i++)
+        cm += Math.min(218, 87 * i, 87 * (n + 1 - i)) / HZ2;
+      return cm;
+    }
+    function move(j, h) {
+      const id = h + "3";
+      j.h = j.owner = j.fixed = h;
+      j.duty19 = true;
+      Object.assign(j.entry, {
+        hand: h,
+        primaryFinger: id,
+        fingers: [id],
+        strikes: [id],
+        assistFinger: null,
+        badgeText: id,
+        shortBadge: id
+      });
+    }
+    for (const r of d.rows) {
+      const k = frame11(r.t);
+      while (ai < a.airs.length && a.airs[ai].t <= r.t + 0.01) {
+        const q = a.airs[ai++], s = S[q.h];
+        const on = frame11(q.t);
+        const down4 = q.n.airDir?.startsWith("down");
+        s.air = Math.max(s.air, q.sustain ? frame11(q.n.endMs) + 10 : on + (down4 ? 3 : q.spring ? 29 : 25));
+        count(s, q, on);
+      }
+      for (const h2 of SIDES) prune(S[h2], k);
+      const j = r.g[0];
+      const h = j.h, y = h === "L" ? "R" : "L";
+      const src = S[h], dst = S[y];
+      const hard = src.hits.length >= 15 && src.hits.length > dst.hits.length * 1.6;
+      const streak = src.hits.length >= 6 && k - src.hits.at(-6) < 76 && dst.end < k - 57;
+      const early = src.hits.length >= 12 && dst.hits.length <= 4;
+      if (hard || early || streak) {
+        if (!plain(j, r)) {
+          stat.protected++;
+        } else if (dst.hits.length >= 16) {
+          stat.saturated++;
+        } else if (r.rails.length) {
+          stat.support++;
+        } else {
+          let busy = r.air || src.air >= k || dst.air >= k || dst.held >= k || dst.end >= k - 1 || r.before < 48 || j.read >= 48 && r.after < 48;
+          const cut = r.t + j.read;
+          const horizon = msec(k + 24);
+          if (cut < horizon) busy = true;
+          for (let b = ai; b < a.airs.length; b++) {
+            const q = a.airs[b];
+            if (q.t > Math.min(cut, horizon)) break;
+            busy = true;
+            break;
+          }
+          const free3 = Math.max(
+            0,
+            Math.min(preview, k - dst.end - 1) - 3
+          );
+          const wx = clamp22(j.x + sign4(y) * 0.37, 0.68, 15.32);
+          const travel2 = Math.abs(wx - dst.x) * IR.pitch;
+          let safe = free3 >= 3 && travel2 <= capacity(free3);
+          for (let b = r.index + 1; b < d.rows.length; b++) {
+            const q = d.rows[b];
+            if (q.t > Math.min(cut, horizon)) break;
+            const gap2 = frame11(q.t) - k - 3;
+            const nearest = Math.min(...q.g.map(
+              (v) => Math.abs(v.x - wx) * IR.pitch
+            ));
+            if (gap2 < 2 || nearest > capacity(gap2))
+              safe = false;
+            break;
+          }
+          if (busy) stat.occupied++;
+          else if (!safe) stat.far++;
+          else {
+            move(j, y);
+            if (hard) stat.forced++;
+            else stat.early++;
+          }
+        }
+      }
+      for (const q of r.g) {
+        if (q.follow) incoming.add(q.follow);
+        jobWindow(q);
+        const s = S[q.h];
+        const stop = life2(q.n) ? Math.max(q.stop, frame11(q.n.endMs)) : q.stop;
+        if (life2(q.n)) s.held = Math.max(s.held, stop);
+        count(s, q, k);
+        if (stop >= s.end) {
+          s.end = stop;
+          s.x = clamp22(q.x + sign4(q.h) * 0.37, 0.68, 15.32);
+        }
+      }
+    }
+  }
 
   // web/entry.mjs
-  var RELEASE = "v3_h18";
+  var RELEASE = "v3_h19";
   var meta = window.DeepChuniData;
   function requireValue(valid, message) {
     if (!valid) throw Error(message);
   }
   requireValue(meta?.schema === 1 && meta.version === RELEASE && /^[a-f0-9]{64}$/.test(meta.full) && /^[a-f0-9]{64}$/.test(meta.lookahead) && meta.full !== meta.lookahead, "模型与目录版本不匹配");
+  requireValue(Array.isArray(meta.tracks) && meta.tracks.length > 0 && meta.tracks.length <= 3641, "未读取到谱面目录");
   var db = /* @__PURE__ */ new Map();
   for (const row of meta.tracks) {
     const key = row.id + ":" + row.d;
-    requireValue(Number.isSafeInteger(row.id) && row.id >= 0 && [2, 3, 4].includes(row.d) && Number.isSafeInteger(row.n) && row.n > 0 && row.n < 1e5 && !db.has(key), "曲目索引损坏");
+    requireValue(Number.isSafeInteger(row.id) && row.id >= 0 && [2, 3, 4].includes(row.d) && Number.isSafeInteger(row.n) && row.n > 0 && row.n < 1e5 && !db.has(key) && typeof row.title === "string" && typeof row.lv === "string" && [row.file, row.sha, row.geometry].every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)), "曲目索引损坏");
     db.set(key, Object.freeze(row));
   }
   var pending = /* @__PURE__ */ new Map();
-  window.acceptMotionData = (key, b64) => pending.get(key)?.accept(b64);
+  window.acceptMotionData = (key, b64) => {
+    const job = pending.get(key);
+    if (job && job.script === document.currentScript) job.accept(b64);
+  };
   function fetchLocal(item) {
     const key = item.id + ":" + item.d;
     return new Promise((resolve, reject) => {
@@ -11079,7 +12159,7 @@
         else resolve(b64);
       };
       const timer = setTimeout(() => finish(Error("读取超时，请完整解压目录")), 18e3);
-      pending.set(key, { accept: (b64) => finish(null, b64) });
+      pending.set(key, { script, accept: (b64) => finish(null, b64) });
       script.onerror = () => finish(Error("找不到对应谱面数据，请完整解压目录"));
       script.onload = () => finish(Error("数据文件编号与目录不一致"));
       script.src = "data/" + item.id + "-" + item.d + ".js";
@@ -11114,6 +12194,7 @@
     requireValue(window.crypto?.subtle && window.DecompressionStream, "请用新版 Chrome 或 Edge 离线打开");
     const buf = await unpack(await fetchLocal(item), 8 * 1024 * 1024);
     requireValue(await hash(buf) === item.sha, "动作文件校验失败");
+    requireValue(buf.byteLength >= 20, "动作文件过短");
     const view = new DataView(buf), u = (i) => view.getUint32(i, true), n = u(12), size2 = u(16);
     requireValue(u(0) === 827147076 && u(4) === id && u(8) === d && n === item.n && size2 + 20 + 60 * n === buf.byteLength, "谱面和模型索引不匹配");
     const body = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(buf, 20, size2));
@@ -11139,6 +12220,8 @@
         modeBits
       };
     });
+    const durationMs = Math.max(pc.durationMs ?? 0, x2.notes.reduce((t, q) => Math.max(t, q.endMs ?? q.ms), 0));
+    requireValue(Number.isFinite(durationMs) && durationMs > 0 && durationMs < 36e5, "时间轴长度异常");
     const timeline = buildContactTimeline(pc, x2.notes, {
       predictions,
       mode,
@@ -11149,8 +12232,6 @@
       count: n,
       windows: 0
     });
-    const durationMs = Math.max(pc.durationMs ?? 0, ...x2.notes.map((q) => q.endMs ?? q.ms));
-    requireValue(Number.isFinite(durationMs) && durationMs > 0 && durationMs < 36e5, "时间轴长度异常");
     return {
       durationMs,
       notes: x2.notes,

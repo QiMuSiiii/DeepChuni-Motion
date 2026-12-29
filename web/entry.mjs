@@ -1,4 +1,4 @@
-const RELEASE="v3_h18";
+const RELEASE="v3_h19";
 import {compileChart} from './lexer.mjs';
 import {extractNoteFeatures} from '../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../runtime/v2/contacts.mjs';
@@ -6,15 +6,21 @@ const meta = window.DeepChuniData;
 function requireValue(valid, message) { if (!valid) throw Error(message); }
 requireValue(meta?.schema===1 && meta.version===RELEASE && /^[a-f0-9]{64}$/.test(meta.full)
     && /^[a-f0-9]{64}$/.test(meta.lookahead) && meta.full!==meta.lookahead, '模型与目录版本不匹配');
+requireValue(Array.isArray(meta.tracks) && meta.tracks.length>0 && meta.tracks.length<=3641,'未读取到谱面目录');
 const db=new Map();
 for (const row of meta.tracks) {
   const key=row.id+':'+row.d;
   requireValue(Number.isSafeInteger(row.id) && row.id>=0 && [2,3,4].includes(row.d) &&
-      Number.isSafeInteger(row.n) && row.n>0 && row.n<1e5 && !db.has(key),'曲目索引损坏');
+      Number.isSafeInteger(row.n) && row.n>0 && row.n<1e5 && !db.has(key) &&
+      typeof row.title==='string' && typeof row.lv==='string' &&
+      [row.file,row.sha,row.geometry].every(v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)),'曲目索引损坏');
   db.set(key,Object.freeze(row));
 }
 const pending = new Map();
-window.acceptMotionData = (key,b64) => pending.get(key)?.accept(b64);
+window.acceptMotionData = (key,b64) => {
+  const job=pending.get(key);
+  if(job && job.script===document.currentScript)job.accept(b64);
+};
 function fetchLocal(item) {
   const key=item.id+':'+item.d;
   return new Promise((resolve,reject)=>{
@@ -30,7 +36,7 @@ function fetchLocal(item) {
       if(error)reject(error); else resolve(b64);
     };
     const timer=setTimeout(()=>finish(Error('读取超时，请完整解压目录')),18000);
-    pending.set(key,{accept:b64=>finish(null,b64)});
+    pending.set(key,{script,accept:b64=>finish(null,b64)});
     script.onerror=()=>finish(Error('找不到对应谱面数据，请完整解压目录'));
     script.onload=()=>finish(Error('数据文件编号与目录不一致'));
     script.src='data/'+item.id+'-'+item.d+'.js';
@@ -60,6 +66,7 @@ async function load(id,d,mode) {
   requireValue(window.crypto?.subtle&&window.DecompressionStream,'请用新版 Chrome 或 Edge 离线打开');
   const buf=await unpack(await fetchLocal(item),8*1024*1024);
   requireValue(await hash(buf)===item.sha,'动作文件校验失败');
+  requireValue(buf.byteLength>=20,'动作文件过短');
   const view=new DataView(buf),u=i=>view.getUint32(i,true),n=u(12),size=u(16);
   requireValue(u(0)===0x314d4344&&u(4)===id&&u(8)===d&&n===item.n&&size+20+60*n===buf.byteLength,'谱面和模型索引不匹配');
   const body=new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(buf,20,size));
@@ -76,12 +83,12 @@ async function load(id,d,mode) {
     return {noteId:note.id,ms:note.ms,hand:h>.5?'R':'L',handProbs:[1-h,h],row:+(v(1)>.5),
       traj:[v(2),v(3),v(4)],crown:[v(5),v(6)],finger,modeBits};
   });
+  const durationMs=Math.max(pc.durationMs??0,x.notes.reduce((t,q)=>Math.max(t,q.endMs??q.ms),0));
+  requireValue(Number.isFinite(durationMs)&&durationMs>0&&durationMs<3600000,'时间轴长度异常');
   const timeline=buildContactTimeline(pc,x.notes,{
     predictions,mode,lookaheadMs:mode==='full'?null:650,modelVersion:RELEASE,modelReady:true,
     sha256:meta[mode],count:n,windows:0
   });
-  const durationMs=Math.max(pc.durationMs??0,...x.notes.map(q=>q.endMs??q.ms));
-  requireValue(Number.isFinite(durationMs)&&durationMs>0&&durationMs<3600000,'时间轴长度异常');
   return {durationMs,notes:x.notes,evalPoseAt:timeline.evalPoseAt,
     model:'V3 · '+RELEASE.slice(3).toUpperCase(),mode,
     noteFingerMap:timeline.noteFingerMap,modelHash:meta[mode]};

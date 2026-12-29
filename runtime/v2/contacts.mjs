@@ -803,7 +803,7 @@ function evaluateHand(tr,t,k,q,u,xBody) {
     const ik=chainAt(tr,i,k,q,u,x,get(tr.rock),lift,pressure);
     const down=ik.tip.z>=-.03&&ik.tip.z<=.012&&ik.tip.deckV>=0&&ik.tip.deckV<=1&&ik.tip.x>=-.06&&ik.tip.x<16.06;
     const role=down&&pad?pad.j.role:air?'AIR':'IDLE';
-    if(down&&pad?.control)control=pad.control;
+    if(down&&pad?.control&&control!=='press'&&control!=='counter')control=pad.control;
     if(down&&pad){hits++;glide||=pad.control==='sustainRub';swipe||=note.kind==='flick';glide||=!!(pad.j.sweep||pad.j.rail);technique=role}
     fingers[i]={id:h+(i+1),num:i+1,nameCn:'拇食中无小'[i],fullCn:(h==='L'?'左':'右')+'拇食中无小'[i],
       mcp,pip:ik.pip,dip:ik.dip,tip:ik.tip,pressed:down,holding:!!(down&&note&&life(note)),
@@ -864,6 +864,7 @@ export function buildContactTimeline(pc,notes,plan) {
   info.palmPairsOn=info.layPalms&&plan.palmPairsOn!==false;
   if(info.palmPairsOn)primePalms(jobs);
   if(info.layPalms&&plan.ignoreOrnaments!==false)ornamentalEdge(jobs);
+  if(human)shareDuty19(a,duet,preview);
   info.settle=0;
   for(let index=0;index<jobs.length;index++){
     const j=jobs[index];j.cueIndex=index+1;
@@ -938,7 +939,7 @@ export function buildContactTimeline(pc,notes,plan) {
   function evalWristsAt(t){
     const at=clamp(t*.12,0,n-1),k=Math.floor(at),q=Math.min(k+1,n-1),u=Math.max(0,at-k);
     const get=a=>u===0?a[k]:mix(a[k],a[q],u);
-    const read=tr=>({wrist:{x:get(tr.x),z:get(tr.z)+.30+.06}});
+    const read=tr=>({wrist:{x:get(tr.x),z:get(tr.z)+.30+.06,deckV:(3.12+1.98)/3+get(tr.rock)}});
     const L=read(tracks.L),R=read(tracks.R);
     return {L,R,xBody:mix(body[k],body[q],u),wristCrossed:L.wrist.x>R.wrist.x};
   }
@@ -946,4 +947,185 @@ export function buildContactTimeline(pc,notes,plan) {
   return {mode:plan.mode,lookaheadMs:plan.lookaheadMs,modelVersion:plan.modelVersion,
     noteFingerList,noteFingerMap:map,issues:[],airPlans,layerSweeps:[],f44:info,evalPoseAt,evalWristsAt,
     beforeSmooth:evalPoseAt};
+}
+
+
+function shareDuty19(a,d,preview){
+  if(!d)return;
+
+  const stat=a.info.duty19={
+    early:0,forced:0,protected:0,
+    support:0,occupied:0,far:0,
+    saturated:0
+  };
+
+  const state=h=>({
+    hits:[],seen:new Set(),
+    x:h==='L'?4.6:11.4,
+    end:-1,held:-1,air:-1
+  });
+
+  const S={L:state('L'),R:state('R')};
+  const incoming=new WeakSet();
+  let ai=0;
+
+  function prune(s,k){
+    while(s.hits.length&&s.hits[0]<=k-240)
+      s.hits.shift();
+  }
+
+  function count(s,j,k){
+    const key=j.duet?.unit??
+      j.sweep??j.stroke??j.run??j;
+
+    if(s.seen.has(key))return;
+    s.seen.add(key);
+
+    if(s.hits.at(-1)!==k)s.hits.push(k);
+  }
+
+  function plain(j,r){
+    return r.g.length===1 &&
+      j.n.kind==='tap' &&
+      j.role==='TAP' &&
+      !j.n.isEx &&
+      j.n.r+1-j.n.l<6 &&
+      !j.duet &&
+      !j.stroke&&!j.sweep&&!j.run &&
+      !j.rail&&!j.follow&&!incoming.has(j) &&
+      !j.coast&&!j.brick&&!j.catch &&
+      !j.fork&&!j.flow&&!j.redPartner &&
+      !j.gateEnd&&!j.arrivalFrom &&
+      !j.runIn&&!j.runOut&&!j.releaseAt &&
+      !j.swoop&&!j.blade&&!j.foldHold &&
+      !j.entry.gestureId &&
+      !j.entry.gestures?.length;
+  }
+
+  // 以巡航速度、静止起步和结束估算横向行程。
+  function capacity(n){
+    let cm=0;
+    for(let i=1;i<=n;i++)
+      cm+=Math.min(218,87*i,87*(n+1-i))/HZ;
+    return cm;
+  }
+
+  function move(j,h){
+    const id=h+'3';
+    j.h=j.owner=j.fixed=h;
+    j.duty19=true;
+    Object.assign(j.entry,{
+      hand:h,primaryFinger:id,
+      fingers:[id],strikes:[id],
+      assistFinger:null,
+      badgeText:id,shortBadge:id
+    });
+  }
+
+  for(const r of d.rows){
+    const k=frame(r.t);
+
+    while(ai<a.airs.length&&a.airs[ai].t<=r.t+.01){
+      const q=a.airs[ai++],s=S[q.h];
+      const on=frame(q.t);
+      const down=q.n.airDir?.startsWith('down');
+
+      s.air=Math.max(s.air,q.sustain
+        ?frame(q.n.endMs)+10
+        :on+(down?3:q.spring?29:25));
+
+      count(s,q,on);
+    }
+
+    for(const h of SIDES)prune(S[h],k);
+
+    const j=r.g[0];
+    const h=j.h,y=h==='L'?'R':'L';
+    const src=S[h],dst=S[y];
+
+    const hard=src.hits.length>=15 && src.hits.length>dst.hits.length*1.6;
+    const streak=src.hits.length>=6&&k-src.hits.at(-6)<76&&dst.end<k-57;
+    const early=src.hits.length>=12 &&
+                dst.hits.length<=4;
+
+    if(hard||early||streak){
+      if(!plain(j,r)){
+        stat.protected++;
+      }else if(dst.hits.length>=16){
+        stat.saturated++;
+      }else if(r.rails.length){
+        stat.support++;
+      }else{
+        let busy=r.air ||
+          src.air>=k || dst.air>=k ||
+          dst.held>=k || dst.end>=k-1 ||
+          r.before<48 ||
+          (j.read>=48&&r.after<48);
+
+        const cut=r.t+j.read;
+        const horizon=msec(k+24);
+
+        if(cut<horizon)busy=true;
+
+        for(let b=ai;b<a.airs.length;b++){
+          const q=a.airs[b];
+          if(q.t>Math.min(cut,horizon))break;
+          busy=true;
+          break;
+        }
+
+        const free=Math.max(0,
+          Math.min(preview,k-dst.end-1)-3
+        );
+
+        const wx=clamp(j.x+sign(y)*.37,.68,15.32);
+        const travel=Math.abs(wx-dst.x)*IR.pitch;
+        let safe=free>=3&&travel<=capacity(free);
+
+        // 接收后仍要给下一行留出回程。
+        // 只读取可见谱面几何，不读取未来最终手别。
+        for(let b=r.index+1;b<d.rows.length;b++){
+          const q=d.rows[b];
+          if(q.t>Math.min(cut,horizon))break;
+
+          const gap=frame(q.t)-k-3;
+          const nearest=Math.min(...q.g.map(v=>
+            Math.abs(v.x-wx)*IR.pitch
+          ));
+
+          if(gap<2||nearest>capacity(gap))
+            safe=false;
+          break;
+        }
+
+        if(busy)stat.occupied++;
+        else if(!safe)stat.far++;
+        else{
+          move(j,y);
+          if(hard)stat.forced++;
+          else stat.early++;
+        }
+      }
+    }
+
+    for(const q of r.g){
+      if(q.follow)incoming.add(q.follow);
+
+      jobWindow(q);
+      const s=S[q.h];
+
+      const stop=life(q.n)
+        ?Math.max(q.stop,frame(q.n.endMs))
+        :q.stop;
+
+      if(life(q.n))s.held=Math.max(s.held,stop);
+
+      count(s,q,k);
+
+      if(stop>=s.end){
+        s.end=stop;
+        s.x=clamp(q.x+sign(q.h)*.37,.68,15.32);
+      }
+    }
+  }
 }

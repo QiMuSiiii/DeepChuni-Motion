@@ -6,7 +6,7 @@ import {protectedSwipe} from './hand-corridor.mjs';
 import {U_ROOT,ABD_CAP} from './digit-ik.mjs';
 const clamp=(x,l,r)=>Math.max(l,Math.min(r,x));
 const modes={spread:2,sustainRub:2,brace:1,anchor:1,join:1,glide:1,flick:1,beat:1,palm:2,red:3,brush:3,return:3,stair:3,rub:4,precision:5};
-export const forms={brace:'并指守外沿',anchor:'拇指守条',sustainRub:'整掌贴板慢搓',spread:'整掌守条',join:'并指拍',glide:'并指随条',flick:'并指滑',beat:'接拍',palm:'整掌拍',
+export const forms={fixedBrace:'定掌守条',press:'独立指压',counter:'双手对切',brace:'并指守外沿',anchor:'拇指守条',sustainRub:'整掌贴板慢搓',spread:'整掌守条',join:'并指拍',glide:'并指随条',flick:'并指滑',beat:'接拍',palm:'整掌拍',
   brush:'并指折返滑',red:'并指红滑',return:'并指折返',stair:'并指扫',rub:'锁手搓',precision:'精度拨',split:'分指'};
 const names={spread:'掌',sustainRub:'贴',brace:'沿',anchor:'守',join:'并',glide:'随',flick:'滑',beat:'拍',palm:'掌',brush:'折滑',red:'红滑',return:'折返',stair:'扫',rub:'搓',precision:'拨',split:'分'};
 function mark(j,h,id,mode,ds,primary){

@@ -4,8 +4,8 @@
 import {IR} from '../../air-physics/air-sensor-refined.mjs';
 import {U_ROOT,V_ROOT,ABD_CAP,solveRigidDigitChain} from './digit-ik.mjs';
 const P=IR.pitch,Z=IR.zScale,D=IR.depth,F=120;
-export const limits=Object.freeze({x:218,y:95,up:IR.up,down:IR.down,arm:298,
- armDxChange:63,tip:352,relative:167,relX:127,relY:136,relZ:128,body:16.2});
+export const limits=Object.freeze({x:290,y:109,up:IR.up,down:IR.down,arm:343,
+ armDxChange:87,tip:396,relative:209,relX:157,relY:164,relZ:156,body:16.2});
 const clip=(x,l,r)=>Math.min(r,Math.max(l,x));
 const mix=(a,b,t)=>a+t*(b-a);
 const smooth=x=>{x=clip(x,0,1);return x*x*(3-2*x)};
@@ -68,7 +68,80 @@ function reachBand(dist,h){
   return [l,r];
 }
 
-function wristStep(t,k,raw,lead,v,last){
+
+const CRUISE19 = 238;
+const NORMAL19 = CRUISE19 - 1e-5;
+
+function effortBudget19() {
+  // 决策前保存过去119段、239段，当前段另计
+  const fast = new Uint8Array(119);
+  const load = new Float64Array(239);
+
+  let index = 0, run = 0, hot = 0, used = 0;
+
+  // 假设下一帧开始立即沿X最大减速。
+  // Y、Z现有模型没有额外加速度下限。
+  function reserve(speed) {
+    let q = Math.min(speed, CRUISE19);
+    let x = Math.min(speed, B.x);
+
+    while (x > B.armDxChange) {
+      x -= B.armDxChange;
+      q += Math.min(x, CRUISE19);
+    }
+    return q;
+  }
+
+  function radius(brake) {
+    let l = Math.abs(brake);
+    let h = run >= 15 || hot >= 51
+      ? NORMAL19 : B.arm;
+
+    const available = 207 * CRUISE19 - used - 1e-4;
+
+    if (l > h + 1e-7 ||
+        reserve(l) > available + 1e-6)
+      throw Error('H19 exhausted brake reserve');
+
+    if (reserve(h) <= available) return h;
+
+    for (let i = 0; i < 28; i++) {
+      const m = (l + h) * .5;
+      if (reserve(m) <= available) l = m;
+      else h = m;
+    }
+    return l;
+  }
+
+  function commit(V) {
+    const speed = Math.hypot(V.x, V.y, V.z);
+    const f = +(speed > CRUISE19);
+    const q = Math.min(speed, CRUISE19);
+
+    if (!Number.isFinite(speed) ||
+        speed > limits.arm + 1e-7 ||
+        run * f + f > 15 ||
+        hot + f > 51 ||
+        used + q > 207 * CRUISE19 + 1e-6)
+      throw Error('H19 effort invariant');
+
+    run = f ? run + 1 : 0;
+
+    const a = index % fast.length;
+    const b = index % load.length;
+
+    hot += f - fast[a];
+    used += q - load[b];
+
+    fast[a] = f;
+    load[b] = q;
+    index++;
+  }
+
+  return {radius, commit};
+}
+
+function wristStep(t,k,raw,lead,v,last,budget){
   const p=k-1,x=t.x[p],z=t.z[p],r=t.rock[p];
   const ground=!!t.ground[k];
   let want=raw.x[k],height=raw.z[k];
@@ -87,8 +160,24 @@ function wristStep(t,k,raw,lead,v,last){
   }
 
   const A=B.armDxChange;
-  let L=Math.max(-B.x,v-A);
-  let H=Math.min(B.x,v+A);
+  // The extra travel budget is for a short stroke, not a sustained pace.
+  let fast=0;
+  for(let b=p;b>0&&b>p-30;b--)fast+=+(Math.abs(t.x[b]-t.x[b-1])*unit>218.001);
+  // A brief transfer off the deck is allowed to outrun a normal
+  // swipe. Reserve a brake and enforce the rolling count also used
+  // by the independent final-pose audit.
+  let peak=fast>=16?218:247;
+  if(!ground && fast<16 && Math.abs(want-x)>.65){
+    let impulses=0,lastSign=0;
+    for(let b=Math.max(1,k-16);b<k;b++){
+      const step=t.x[b]-t.x[b-1],sign=Math.abs(step)>.7?Math.sign(step):0;
+      if(sign&&lastSign!==sign)impulses++;
+      lastSign=sign;
+    }
+    if(impulses<2||lastSign===Math.sign(want-x))peak=B.x;
+  }
+  let L=Math.max(-peak,v-A);
+  let H=Math.min(peak,v+A);
 
   const end=A*(t.n-k);
   L=Math.max(L,-end);
@@ -97,20 +186,34 @@ function wristStep(t,k,raw,lead,v,last){
   if(last>.109*unit)L=Math.max(L,-.095*unit);
   if(last<-.109*unit)H=Math.min(H,.095*unit);
 
-  const vy=clip((depth-r)*D*F,-B.y,B.y);
-  const brake=clip(0,L,H);
-  const maxZ=Math.sqrt(Math.max(0,
-    B.arm**2-vy*vy-brake*brake));
 
-  const vz=clip((height-z)*Z*F,
-    -Math.min(B.down,maxZ),
-     Math.min(B.up,maxZ));
+const brake = clip(0,L,H);
+const R = budget.radius(brake);
 
-  const maxX=Math.sqrt(Math.max(0,
-    B.arm**2-vy*vy-vz*vz));
+const maxY = Math.sqrt(Math.max(
+  0, R*R - brake*brake
+));
 
-  L=Math.max(L,-maxX);
-  H=Math.min(H,maxX);
+const yCap = Math.min(B.y,maxY);
+const vy = clip((depth-r)*D*F,-yCap,yCap);
+
+const maxZ = Math.sqrt(Math.max(
+  0, R*R - vy*vy - brake*brake
+));
+
+const vz = clip(
+  (height-z)*Z*F,
+  -Math.min(B.down,maxZ),
+   Math.min(B.up,maxZ)
+);
+
+const maxX = Math.sqrt(Math.max(
+  brake*brake,
+  R*R - vy*vy - vz*vz
+));
+
+L = Math.max(L,-maxX);
+H = Math.min(H,maxX);
   if(L>H+1e-8)throw Error('H18 wrist interval');
   if(L>H)H=L;
 
@@ -123,16 +226,17 @@ function wristStep(t,k,raw,lead,v,last){
     l=Math.max(l,(c-ABD_CAP[i])*unit);
     h=Math.min(h,(c+ABD_CAP[i])*unit);
   }
-  if(l<=h){L=l;H=h}
+  if(l<=h){L=l;H=h}else if(active){L=H=clip((l+h)*.5,L,H)}
 
-  if(!ground&&!active){
+  if(H>L+.01){
     for(let j=k+1;j<=stop;j++){
       if(!t.ground[j])continue;
       const [a,b]=reachBand(
         (raw.x[j]-x)*unit,j-k);
       if(a<=H&&b>=L){
-        L=Math.max(L,a);
-        H=Math.min(H,b);
+        L=Math.max(L,a);H=Math.min(H,b);
+      }else if(!ground&&!active){
+        L=H=clip((a+b)*.5,L,H);break;
       }
     }
   }
@@ -141,7 +245,7 @@ function wristStep(t,k,raw,lead,v,last){
   // interval completing an unnecessary approach to today's centre.
   const now=clip((want-x)*unit,L,H);
   let vx=now;
-  if(k<stop&&Math.abs(now)>A*.5){
+  if(k<stop&&Math.abs(now)>A*.5&&(!active||L<H)){
    const target=(raw.x[k+1]-x)*unit;
    if(Math.sign(now)*(target-now)<Math.abs(now)-A)
     vx=clip((target+Math.sign(now)*A)*.5,L,H);
@@ -187,7 +291,9 @@ function digitStep(t,i,k,w,V,prev){
     const dz=(q.z-g.z)*Z;
 
     const c=dx*dx+dy*dy+
-        (pad?10:5)*dz*dz+
+        (pad?15:6)*dz*dz+
+        (pad&&q.z+w.z>ALT+.012?80:0)+
+        (!pad&&q.z+w.z<ALT+.033?120:0)+
         .08*(a.d-want.d)**2+
         .02*(a.a-want.a)**2;
     if(c<cost){cost=c;best={a,b}}
@@ -221,6 +327,13 @@ function digitStep(t,i,k,w,V,prev){
     }
   }
 
+  if(!pad&&old.a>.36){
+    offer({...old,a:.305,d:0});
+    offer({...old,a:.348,d:0});
+  }else if(pad&&old.a<.5){
+    offer({...old,a:.5,d:0});
+    offer(hold);
+  }
   ray(old,want);
   ray({...old,a:want.a,d:want.d},want);
   if(pad&&best?.b.tip.z>ALT+.012||!best)ray(hold,want);
@@ -250,11 +363,11 @@ export function capMotion(tracks,lead,info){
     t.bones=t.fingers.map(()=>new Float32Array(9*n));
 
     let previous=Array(5).fill(null);
-    let v=0,last=0;
+    let v=0,last=0;const budget=effortBudget19();
 
     for(let k=0;k<n;k++){
       const p=Math.max(0,k-1);
-      const w=k?wristStep(t,k,raw,lead,v,last):{
+      const w=k?wristStep(t,k,raw,lead,v,last,budget):{
         x:raw.x[0],r:raw.r[0],z:Math.max(0,raw.z[0])
       };
       if(!Number.isFinite(w.x+w.r+w.z))
@@ -287,6 +400,7 @@ export function capMotion(tracks,lead,info){
       }
 
       const V=velocity();
+      if(k)budget.commit(V);
       for(let i=0;i<5;i++){
         let a=out[i];
         if(!a&&previous[i]&&

@@ -410,10 +410,16 @@
     return up ? '↑' : '↓';
   }
   function updateHands(pose) {
-    $('cross').textContent = !pose ? '—' : pose.wristCrossed ? '双腕交叉' : '双腕未交叉';
+    const sameSide=pose&&(pose.L.wrist.x-8)*(pose.R.wrist.x-8)>0;
+    $('cross').textContent = !pose ? '—' : pose.wristCrossed ? '双腕交叉' : sameSide ? '同侧 · 腕序保持' : '双腕未交叉';
     for (const s of sides) {
       const c = cards[s], hand = pose?.[s];
-      const summary = hand?.activeSummaryCn?.replace(/^[左右]手/,'');
+      const forms={press:'独立指压',counter:'双手对切',fixedBrace:'定掌守条',rub:'整手搓',join:'并指拍',palm:'掌拍',glide:'并指随条',red:'红键滑',flick:'并指滑',brush:'擦滑'};
+      const down=hand?.fingers.filter(f=>f.pressed)??[];
+      const fixed=down.some(f=>f.control==='fixedBrace');
+      const index=down.some(f=>f.control==='press');
+      const summary=fixed&&index?'定掌 · 食指按下':down.length?
+        (forms[hand.control]||hand.activeSummaryCn?.replace(/^[左右]手/,'')):(hand?.isAir?'抬手':'离板');
       c.action.textContent = hand ? [...new Set([summary,hand.airPhase,airArrow(hand.airDir)].filter(Boolean))].join(' · ') : '—';
       c.wrist.textContent = '腕位　' + (hand ? hand.wrist.x.toFixed(2) : '—') + ' 格';
       c.height.textContent = '掌高　' + (hand ? hand.palmHeightCm.toFixed(1) : '—') + ' cm';

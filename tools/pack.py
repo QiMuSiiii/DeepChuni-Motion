@@ -8,7 +8,16 @@ from collections import Counter
 def check(x,message):
     if not x: raise ValueError(message)
 def sha(b):return hashlib.sha256(b).hexdigest()
-def load(path):return json.loads(path.read_text('utf-8-sig'))
+def unique(pairs):
+    out={}
+    for k,v in pairs:
+        check(k not in out,'duplicate JSON field')
+        out[k]=v
+    return out
+def no_special_value(_):
+    raise ValueError('non-finite JSON constant')
+def parse(raw):return json.loads(raw,object_pairs_hook=unique,parse_constant=no_special_value)
+def load(path):return parse(path.read_text('utf-8-sig'))
 def js(data):
     return json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<','\\u003c')
 def write(path,s):
@@ -24,7 +33,8 @@ def source(body,d):
     check(part and not re.search(r'(?i)(?:^&|https?://|data:|file:|[A-Za-z]:\\|^#\s*(?:music|wav))',part,re.M),'unexpected chart field')
     return part.encode('utf-8')
 def header(path,mode,n,tag):
-    with path.open('rb') as f: info=json.loads(f.read(512))
+    with path.open('rb') as f: info=parse(f.read(512))
+    check(info.get('count')==3641 and re.fullmatch(r'[a-f0-9]{64}',info.get('geom','')),'invalid geometry manifest')
     check(info['shape']==[n,9] and path.stat().st_size==512+30*n,'invalid shape')
     check(info['tag']==tag and info['mode']==mode and info['lookaheadMs']==(650 if mode=='lookahead' else None),'mode mismatch')
     check(re.fullmatch('[a-f0-9]{64}',info['model']),'checkpoint')
@@ -43,16 +53,25 @@ def run(options):
     n=manifest['count']
     tag=options.tag
     check(re.fullmatch('v3_h[0-9]+',tag),'release')
-    items={(int(c['id']),int(c['d'])):c for c in load(options.catalogue) if c['d'] in [2,3,4]}
+    eligible=[c for c in load(options.catalogue) if c['d'] in [2,3,4]]
+    items={(int(c['id']),int(c['d'])):c for c in eligible}
+    check(len(items)==len(eligible),'duplicate catalogue record')
+    wanted={str(i)+':'+str(d) for i,d in items}
+    check({r['key'] for r in manifest['rows']}==wanted,'manifest keys')
+    check(type(n) is int and n>0 and {r['d'] for r in eligible}=={2,3,4},'catalogue scope')
     keys=set(options.keys or ())
+    check(len(keys)==len(options.keys or ()) and keys<=wanted,'invalid selection')
     check(len(items)==len(manifest['rows'])==3641,'catalogue size')
     a=header(options.full,'full',n,tag);b=header(options.lookahead,'lookahead',n,tag)
     check(a['geom']==b['geom'] and a['model']!=b['model'],'plan binding')
+    if options.geometry is not None:
+        check(sha(options.geometry.read_bytes())==a['geom'],'geometry file does not match the predictions')
     build={'version':tag,'schema':1,'full':a['model'],'lookahead':b['model'],'tracks':[]}
     pos=0
     with options.full.open('rb') as ff,options.lookahead.open('rb') as ll:
         for m in manifest['rows']:
-            check(pos==m['offset'] and m['count']>0,'row order')
+            check(type(m['offset']) is int and type(m['count']) is int and pos==m['offset'] and 0<m['count']<100000,'row order')
+            check(re.fullmatch('[a-f0-9]{64}',m['geometry']),'invalid feature digest')
             offset=pos;count=m['count'];pos+=count
             key=m['key']
             if keys and key not in keys:continue
@@ -77,4 +96,5 @@ if __name__=='__main__':
     for field in ['catalogue','manifest','charts','full','lookahead','root']:
         p.add_argument('--'+field,type=Path,required=True)
     p.add_argument('--keys',nargs='*')
+    p.add_argument('--geometry',type=Path,help='Optional original training geometry file to check prediction identity')
     run(p.parse_args())
