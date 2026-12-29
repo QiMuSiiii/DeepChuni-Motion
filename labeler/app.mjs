@@ -1,0 +1,419 @@
+import {prefill} from './core/prefill.mjs';
+import {validateLabelDocument,statistics,sections,verified,splitRelay,importJSONL} from './core/schema.mjs';
+import {clamp} from './core/interp.mjs';
+import {createPoseSynth} from './core/pose-synth.mjs';
+import {diagnose} from './core/diagnostics.mjs';
+import {dt} from '../air-physics/air-sensor-refined.mjs';
+import {catalogModal} from './ui/catalog-modal.mjs';
+import {audioController} from './ui/audio-controller.mjs';
+import {gestures} from './core/schema.mjs';
+import {chartCanvas,copyPreset,presetStroke} from './ui/chart-canvas.mjs';
+import {wristCanvas} from './ui/wrist-canvas.mjs';
+import {handPreview} from './ui/hand-preview.mjs';
+import {inspector,command,syncFirst} from './ui/inspector.mjs';
+import {progressPanel,timecode} from './ui/progress-panel.mjs';
+
+import {loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
+
+const view=loadViewState();
+const $=id=>document.getElementById(id);
+const s={view,selected:new Set(),now:0,issues:[],anchor:null,playing:false};
+const audio=audioController(s,request),catalog=catalogModal(request,openChart),undo=[],redo=[];
+let clipboard,strokeFrame;
+let serial=0,revision=0,saved=0,onDisk=false,timer,notice,tick,busy=false;
+function toast(message){
+  $('toast').textContent=message;$('toast').hidden=false;clearTimeout(notice);
+  notice=setTimeout(()=>$('toast').hidden=true,3500);
+}
+function report(e){
+  if($('library').open)$('loadError').textContent=e.message;
+  else toast(e.message);
+}
+async function request(url,method='GET',data){
+  const r=await fetch(url,{method,headers:data?{'Content-Type':'application/json'}:{},body:data?JSON.stringify(data):undefined});
+  if(!r.ok)throw Error((await r.json()).error||r.statusText);
+  return r.json();
+}
+function previewStroke(){
+  if(strokeFrame)return;
+  strokeFrame=requestAnimationFrame(()=>{
+    strokeFrame=null;
+    s.synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,$('preview').value);
+    inspect();draw();
+  });
+}
+const api={previewStroke,select,seek,draw,edit,commit,snapshot,mark,confirmNote,split,verifyRange,pause,gotoIssue,
+  inspect:()=>inspect(),remove:()=>wrist.remove(),editAnchors:fn=>{if(!s.doc)return;const before=snapshot([]);fn();commit(before)}};
+const chart=chartCanvas($('chart'),s,api),wrist=wristCanvas($('wrist'),s,api);
+const hands=handPreview($('hands'),s),inspect=inspector($('inspector'),s,api),panel=progressPanel(s,api);
+function draw(){
+  if(!s.doc)return;
+  chart.draw();wrist.draw();hands();
+  $('clock').textContent=timecode(s.now);$('seek').value=s.now;
+  $('measure').textContent='M'+(measure()+1);
+}
+function measure(){return s.pc.tickToMeasure(s.pc.msToTick(s.now)).measureIndex}
+function state(){
+  $('undo').disabled=!undo.length;$('redo').disabled=!redo.length;
+  $('save').classList.toggle('dirty',revision!==saved||!onDisk);
+  $('save').textContent=revision!==saved||!onDisk?' 保存':'✓ 已保存';
+}
+function scan(){
+  clearTimeout(timer);timer=null;
+  s.issues=diagnose(s.pc,s.activeNotes,s.doc,s.synth);
+  s.doc.stats=statistics(s.doc,s.issues);panel.render();draw();
+}
+function rebuild(){
+  s.synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,$('preview').value);
+  s.doc.stats=statistics(s.doc,s.issues);s.doc.sections=sections(s.pc,s.doc.notes);
+  clearTimeout(timer);timer=setTimeout(scan,120);
+  state();inspect();panel.render();draw();
+}
+function snapshot(ids=[...s.selected]){
+  return {ids,revision,notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
+}
+function commit(before){
+  cancelAnimationFrame(strokeFrame);strokeFrame=null;
+  undo.push(before);if(undo.length>150)undo.shift();redo.length=0;revision=++serial;rebuild();
+}
+function restore(from,to){
+  if(!from.length)return;
+  pause();
+  const a=from.pop();to.push(snapshot(a.ids));
+  if(a.wrist)s.doc.wristAnchors=a.wrist;
+  else{for(const n of a.notes)s.doc.notes[n.eventIndex]=n;s.selected=new Set(a.ids)}
+  s.anchor=a.anchor;revision=a.revision;rebuild();
+}
+function mark(n){Object.assign(n,{verified:true,source:'human_edited',ambiguous:false})}
+function confirmNote(n,value=true){
+  n.verified=value;n.ambiguous=false;
+  if(n.source!=='human_edited')n.source=value?'human_confirmed':'solver_prefill';
+}
+function edit(fn,auto=true,ids=[...s.selected]){
+  if(!ids.length)return;
+  const before=snapshot(ids);
+  for(const i of ids){
+    const n=s.doc.notes[i];
+    if(fn(n)===false)continue;
+    if(auto)mark(n);syncFirst(n);
+  }
+  commit(before);
+}
+function select(ids){
+  s.selected=new Set(ids);s.anchor=null;$('inspector').scrollTop=0;inspect();chart.draw();
+}
+function verifyRange(start,end){
+  const ids=s.doc.notes.filter(n=>n.measureIndex>=start&&n.measureIndex<=end).map(n=>n.eventIndex);
+  edit(n=>confirmNote(n),false,ids);
+}
+function split(ms){
+  const ids=[...s.selected].filter(i=>{
+    const n=s.doc.notes[i];return n.ms<ms&&ms<n.endMs&&['hold','slide','airhold','airslide'].includes(n.kind);
+  });
+  if(!ids.length)return toast('请把播放头或鼠标移到选中长条的内部');
+  edit(n=>splitRelay(n,ms),true,ids);
+}
+function pause(){
+  s.playing=false;cancelAnimationFrame(s.raf);audio.pause();$('play').textContent='▶ 播放';
+}
+function animate(t){
+  if(!s.playing)return;
+  const elapsed=Math.max(0,t-tick);tick=t;
+  s.now=audio.step(elapsed);
+  draw();if(s.now>=s.doc.chart.durationMs)pause();else s.raf=requestAnimationFrame(animate);
+}
+function play(){
+  if(!s.doc)return;
+  if(s.playing)return pause();
+  if(s.now>=s.doc.chart.durationMs)s.now=0;
+  s.playing=true;tick=performance.now();$('play').textContent='Ⅱ 暂停';audio.seek(s.now);s.raf=requestAnimationFrame(animate);
+}
+function seek(ms,reveal=true){
+  if(!s.doc||!Number.isFinite(ms))return;
+  pause();s.now=clamp(ms,0,s.doc.chart.durationMs);
+  audio.seek(s.now);if(reveal)chart.revealTime();
+  draw();
+}
+function gotoIssue(i){
+  if(!i)return;
+  seek(i.ms);select(i.noteIds.map(id=>s.index.get(id)).filter(Number.isInteger));
+}
+function step(type,back=false){
+  if(!s.doc)return;
+  if(type==='issue'){
+    if(timer)scan();
+    const items=s.issues.filter(i=>i.severity!=='info');
+    if(!items.length)return toast('没有符合条件的错误或警告');
+    return gotoIssue(back?items.findLast(i=>i.ms<s.now-.01)??items.at(-1):items.find(i=>i.ms>s.now+.01)??items[0]);
+  }
+  const list=s.doc.notes;
+  if(type==='note'){
+    const i=[...s.selected].at(-1);
+    const start=i!=null&&Math.abs(list[i].ms-s.now)<1?i:back?list.findLastIndex(n=>n.ms<s.now)+1:list.findLastIndex(n=>n.ms<s.now);
+    for(let j=1;j<=list.length;j++){
+      const n=list[(start+(back?-j:j)+list.length*2)%list.length];
+      if(!n.verified&&!n.ambiguous){seek(n.ms);select([n.eventIndex]);return}
+    }
+    return toast('没有待核验音符');
+  }
+  const n=back?list.findLast(n=>n.ms<s.now-2):list.find(n=>n.ms>s.now+2);
+  if(n){seek(n.ms);select(list.filter(a=>Math.abs(a.ms-n.ms)<=2).map(a=>a.eventIndex))}
+}
+function bind(id,fn){$(id).onclick=()=>{if(s.doc)fn()}}
+bind('play',play);bind('minus',()=>seek(s.now-dt));bind('plus',()=>seek(s.now+dt));
+bind('back',()=>step('group',true));bind('next',()=>step('group'));
+bind('unverified',()=>step('note'));bind('issue',()=>step('issue'));
+bind('go',()=>seek(+$('jump').value));$('jump').onkeydown=e=>{if(e.key==='Enter'){seek(+e.target.value);e.target.blur()}};
+$('seek').oninput=e=>seek(+e.target.value);$('seek').onchange=e=>e.target.blur();
+$('preview').onchange=()=>{if(s.doc)rebuild()};$('overlay').checked=view.overlay;
+$('overlay').onchange=e=>{view.overlay=e.target.checked;saveViewState(view);chart.draw()};
+bind('undo',()=>restore(undo,redo));bind('redo',()=>restore(redo,undo));
+const left=document.querySelector('.left'),root=document.documentElement;
+const asideLimit=()=>Math.min(500,Math.floor(innerWidth*.42));
+const wristLimit=()=>Math.min(480,Math.floor(left.getBoundingClientRect().height*.5));
+function applyPanels(){
+  // Respect the CSS breakpoint for the default width, including after a resize.
+  if(view.asideWidth===DEFAULT_VIEW_STATE.asideWidth)root.style.removeProperty('--aside');
+  else root.style.setProperty('--aside',clamp(view.asideWidth,310,asideLimit())+'px');
+  left.classList.toggle('wrist-collapsed',view.wristCollapsed);
+  root.style.setProperty('--wrist-h',clamp(view.wristHeight,150,wristLimit())+'px');
+  $('toggleWrist').textContent=view.wristCollapsed?'▴ 展开腕轨':'▾ 收起';
+  $('toggleWrist').setAttribute('aria-expanded',!view.wristCollapsed);
+}
+$('toggleWrist').onclick=()=>{
+  view.wristCollapsed=!view.wristCollapsed;
+  applyPanels();saveViewState(view);
+};
+for(const splitter of [$('splitter'),$('hSplitter')]){
+  splitter.onpointerdown=e=>{
+    if(e.button)return;
+    e.preventDefault();splitter.setPointerCapture(e.pointerId);
+  };
+  splitter.onpointermove=e=>{
+    if(!splitter.hasPointerCapture(e.pointerId))return;
+    if(splitter.id==='splitter')view.asideWidth=clamp(Math.round(innerWidth-e.clientX-13),310,asideLimit());
+    else view.wristHeight=clamp(Math.round(left.getBoundingClientRect().bottom-e.clientY-4),150,wristLimit());
+    applyPanels();
+  };
+  splitter.onlostpointercapture=()=>saveViewState(view);
+}
+applyPanels();
+window.addEventListener('resize',applyPanels);
+window.addEventListener('pagehide',()=>saveViewState(view));
+new ResizeObserver(()=>{draw();panel.heat()}).observe($('chart'));
+window.addEventListener('beforeunload',e=>{if(revision!==saved){e.preventDefault();e.returnValue=''}});
+function download(text,name,type){
+  const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');
+  a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+async function save(){
+  if(!s.doc)return;
+  if(timer)scan();
+  s.doc.updatedAt=new Date().toISOString();
+  validateLabelDocument(s.doc,s.parsed);
+  const rev=revision,doc=s.doc;
+  const result=await request('/api/labels/'+doc.chart.chartKey,'PUT',doc);
+  if(doc===s.doc){onDisk=true;saved=rev;state();toast('已保存 · '+result.path)}
+  return result;
+}
+bind('save',()=>save().catch(report));
+$('export').onchange=async e=>{
+  const type=e.target.value;e.target.value='';
+  if(!type||!s.doc)return;
+  try{
+    const key=s.doc.chart.chartKey;
+    if(type==='json'){
+      if(timer)scan();
+      s.doc.updatedAt=new Date().toISOString();
+      validateLabelDocument(s.doc,s.parsed);
+      download(JSON.stringify(s.doc,null,2),key+'.label.json','application/json');return;
+    }
+    await save();
+    if(type==='dataset'){
+      const r=await request('/api/labels/export-dataset','POST');
+      return toast('已合并 '+r.charts+' 张谱 · '+r.path);
+    }
+    const url='/api/labels/'+key+'/export-jsonl?verifiedOnly='+(type==='verified'?1:0);
+    const r=await request(url,'POST');
+    const a=document.createElement('a');a.href=url;a.download=key+'.train.jsonl';a.click();
+    toast('已导出 '+r.lines+' 行 · '+r.path);
+  }catch(e){report(e)}
+};
+
+async function choose(){
+  pause();$('loadError').textContent='';$('library').showModal();
+  try{
+    await catalog.refresh();$('query').focus();
+  }catch(e){report(e)}
+}
+async function openChart(spec){
+  if(busy)return;
+  if(revision!==saved&&!confirm('当前修改尚未保存，确定放弃并切换谱面？'))return;
+  busy=true;pause();$('loadError').textContent='正在解析谱面并生成动作…';
+  const prev=$('song').textContent;$('song').textContent='正在载入 / 预填…';
+  try{
+    let doc=spec.doc,source=spec.input,mode=$('mode').value;
+    if(spec.savedKey||spec.restore)doc=await request('/api/labels/'+(spec.savedKey??spec.id+'-'+spec.d));
+    if(doc){
+      mode=doc.prefill.mode;
+      if(doc.chart.sourceKind!=='catalog_dcm1')source={...doc.chart,chartText:doc.chartText};
+    }
+    if(spec.jsonl){
+      const meta=JSON.parse(spec.jsonl.split(/\r?\n/,1)[0]);
+      mode=meta.prefill_mode;
+      if(meta.geometry_sha256===s.doc?.chart.geometrySha256)source=s.input;
+      else if(meta.song_id!=null){spec.id=meta.song_id;spec.d=meta.diff}
+      else throw Error('请先打开对应的原始谱面');
+    }
+    const id=doc?.chart.songId??spec.id,d=doc?.chart.diff??spec.d;
+    const item=catalog.find(id,d);
+    if(!source){
+      const remote=spec.catalogSource==='studio'||(!doc&&spec.jsonl&&item?.catalogSource==='studio');
+      source=await request('/api/chart/'+(remote?'studio':'catalog')+'/'+id+'/'+d);
+    }
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const data=await prefill(source,mode);
+    if(spec.jsonl)doc=importJSONL(spec.jsonl,data.doc);
+    if(doc){
+      validateLabelDocument(doc,data.parsed);
+      if(doc.chart.chartKey!==data.doc.chart.chartKey||doc.chart.durationMs!==data.doc.chart.durationMs)throw Error('工程与谱面不匹配');
+      data.doc=doc;
+    }
+    Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),anchor:null,issues:[],
+      index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
+    undo.length=redo.length=0;revision=++serial;saved=(spec.restore||spec.savedKey||!doc&&!spec.reset)?revision:-1;
+    onDisk=!!(spec.restore||spec.savedKey);
+    const c=s.doc.chart;
+    $('mode').value=s.doc.prefill.mode;$('song').title=$('song').textContent=c.title+'　'+c.diffName+' '+c.lv;
+    $('choose').textContent='曲库 · '+(c.songId??'TXT')+' ▾';$('choose').title='打开曲库 / 上传 .txt / 导入工程';
+    $('seek').max=c.durationMs;$('duration').textContent='/ '+timecode(c.durationMs);
+    setBrush(null);
+    if(catalog.fullApi)audio.load(source.weOrigin??item?.weOrigin,c.songId);
+    else audio.load(null,null);
+    $('library').close();$('loadError').textContent='';$('inspector').scrollTop=0;
+    rebuild();
+  }catch(e){$('song').textContent=prev;report(e)}
+  finally{busy=false}
+}
+$('choose').onclick=choose;
+$('quickUpload').onclick=()=>{choose();$('rawDiff').value=String(s.doc?.chart.diff??3);$('upload').click()};
+
+bind('reload',()=>{
+  if(s.doc.stats.verifiedCount&&!confirm('重新预填会替换当前标注，已保存的文件会保留到下一次保存。继续？'))return;
+  openChart({input:s.input,reset:true});
+});
+async function raw(chartText,title,songId){
+  const input=await request('/api/chart/parse-raw','POST',{chartText,title,diff:+$('rawDiff').value,songId,sourceKind:songId==null?'raw':'studio'});
+  return openChart({input});
+}
+$('paste').onclick=()=>raw($('raw').value).catch(report);
+$('upload').onclick=()=>{$('file').accept='.txt,.lxchu';$('file').click()};
+$('import').onclick=()=>{$('file').accept='.json,.jsonl';$('file').click()};
+$('file').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  e.target.value='';
+  try{
+    const text=(await file.text()).trim();
+    if(/\.jsonl$/i.test(file.name))await openChart({jsonl:text});
+    else if(/\.json$/i.test(file.name))await openChart({doc:JSON.parse(text)});
+    else{
+      $('raw').value=text;
+      const available=[...text.matchAll(/^&chart_([234])=/gm)].map(m=>m[1]);
+      if(available.length&&!available.includes($('rawDiff').value))$('rawDiff').value=available[0];
+      await raw(text,file.name.replace(/\.[^.]+$/,''));
+    }
+  }catch(err){report(err)}
+};
+$('studio').onclick=async()=>{
+  const id=$('studioId').value;
+  try{
+    if(!/^\d{1,6}$/.test(id))throw Error('请输入 1–6 位曲号');
+    const r=await fetch('/api/studio/raw/'+id);
+    if(!r.ok)throw Error('Studio 不可用或未找到该曲目');
+    const text=await r.text(),data=text.trimStart().startsWith('{')?JSON.parse(text):null;
+    await raw(data?.raw??data?.chartText??data?.text??data?.body??text,data?.title,+id);
+  }catch(e){report(e)}
+};
+for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
+function help(){if($('shortcuts').open)$('shortcuts').close();else $('shortcuts').showModal()}
+$('help').onclick=help;
+function activePreset(){
+  const n=s.doc.notes[[...s.selected].at(-1)];
+  if(!n)toast('请先选中一个样本音符');
+  return copyPreset(n);
+}
+const describe=p=>[p.hand,gestures[p.primitive][p.subPrimitive],p.fingers.join('')].join(' · ');
+function setBrush(p){
+  s.brush=p;
+  const b=$('brush');
+  b.classList.toggle('active',!!p);b.setAttribute('aria-pressed',!!p);
+  b.textContent=p?'刷 '+describe(p):'格式刷 C';
+  b.title=p?describe(p)+' · Ctrl 点击或拖动刷标，C 关闭':'C 取样并开启格式刷，按住 Ctrl 点击或拖动刷标';
+}
+function toggleBrush(){
+  if(s.brush){setBrush(null);$('toast').hidden=true;return}
+  const preset=activePreset();
+  if(preset){setBrush(preset);toast('格式刷 · '+describe(preset)+'　按住 Ctrl 点击或拖动')}
+}
+bind('brush',toggleBrush);
+function copy(){
+  const p=activePreset();if(!p)return;
+  clipboard=p;toast('已复制 · '+describe(p));
+}
+function paste(){
+  if(!clipboard)return toast('标签剪贴板为空，请先按 Ctrl+C');
+  if(!s.selected.size)return toast('请先选择要改标的音符');
+  const stroke=presetStroke(s,api,clipboard);
+  for(const i of s.selected)stroke.touch(i);
+  stroke.finish();toast('已应用至 '+s.selected.size+' 个音符 · '+describe(clipboard));
+}
+for(const [keys,desc] of [
+  ['Space · ← → · ⇧← →','播放 / 暂停，逐帧或 50 ms 移动'],['↑ ↓ · [ ]','上一组 / 下一组'],
+  ['N / ⇧N · E / ⇧E','前后定位待核验音符或物理问题'],['点击 · Ctrl · Shift','单选、加减选、首尾连选，空白处拖动框选'],
+  ['Ctrl+C · Ctrl+V','复制当前标签 / 粘贴到所有选中音符，Ctrl+Z 整批撤销'],
+  ['C · Ctrl+点击或拖动','取样并开关格式刷，按住 Ctrl 连续刷标，每笔可撤销'],
+  ['3D 动画','滚轮翻谱，Ctrl+滚轮调 HiSpeed，单击直标，双击定位，右键长条接力'],
+  ['音频','有音乐时自动同步，♪ 音频可载入本地文件，正偏移使音乐提前'],
+  ['滚轮 · Ctrl+滚轮','多列横移，放大后纵移，Ctrl 以鼠标位置缩放'],
+  ['中键 / Alt+拖动','平移谱面，Shift+滚轮横移，拖动底部滑块快跳'],
+  ['多列框选','同列按轨道框选，跨列按时间连续选择，Ctrl 追加'],
+  ['小节号 / 双击谱面','定位播放头，拖动金色接力线可跨列换手'],
+  ['单列精修','滚轮移动时间，Ctrl+滚轮调整纵向比例'],['Ctrl+A · Esc','选中可见音符 / 清空选择'],
+  ['Q W B X','左手、右手、双手、左右互换'],['J P S R F A','并指、大巴掌、滑扫、搓、独立指压、AIR 或布'],
+  ['1–5 · Shift+1–5','拇、食、中、无名、小指，按 Shift 增删'],['U D','切换上排、下排，再按恢复自动'],
+  ['G / ⇧G · H','合并或解散动作组，在长条悬停处或播放头切分换手'],
+  ['K · 双击 · Delete','添加、定位添加、删除腕轨锚点，拖动时 Shift 锁时间、Alt 锁数值'],
+  ['V / ⇧V · M','切换核验 / 核验当前小节，模糊跳过'],['Alt+Backspace','恢复求解器预填'],
+  ['Ctrl+Z · Ctrl+Y / ⇧Ctrl+Z','撤销 / 重做'],['Ctrl+S · ?','保存工程 / 快捷键帮助']
+]){
+  const k=document.createElement('kbd'),d=document.createElement('span');k.textContent=keys;d.textContent=desc;$('keys').append(k,d);
+}
+document.addEventListener('keydown',e=>{
+  if(e.isComposing)return;
+  const presetKey=(e.ctrlKey||e.metaKey)&&/^[cv]$/i.test(e.key);
+  if(e.target.matches('input,textarea,select,[contenteditable]')&&
+     (!presetKey||e.target.isContentEditable||e.target.selectionStart!==e.target.selectionEnd))return;
+  if(e.key==='?'&&!$('library').open){e.preventDefault();help();return}
+  if(document.querySelector('dialog[open]')||!s.doc||busy)return;
+  const key=e.key.toLowerCase(),shift=e.shiftKey;
+  const run=k=>command(s,api,k,shift);
+  let action;
+  if(e.ctrlKey||e.metaKey)action=({c:copy,v:paste,s:()=>save().catch(report),a:()=>select(chart.visible()),
+    z:()=>shift?restore(redo,undo):restore(undo,redo),y:()=>restore(redo,undo)})[key];
+  else if(e.altKey)action=key==='backspace'?()=>run('reset'):null;
+  else if(/^Digit[1-5]$/.test(e.code))action=()=>run(e.code.at(-1));
+  else if(/^[qwbxjpsrfaudgm]$/.test(key))action=()=>run(key);
+  else action=({
+    c:()=>{if(!e.repeat)toggleBrush()},' ':play,arrowleft:()=>seek(s.now-(shift?50:dt)),arrowright:()=>seek(s.now+(shift?50:dt)),
+    arrowup:()=>step('group',true),arrowdown:()=>step('group'),'[':()=>step('group',true),']':()=>step('group'),
+    n:()=>step('note',shift),e:()=>step('issue',shift),escape:()=>{select([]);$('context').hidden=true},
+    h:()=>split(chart.splitTime()),k:wrist.add,delete:()=>wrist.remove(),v:()=>shift?verifyRange(measure(),measure()):run('v')
+  })[key];
+  if(action){e.preventDefault();action()}
+});
+document.addEventListener('change',e=>{if(e.target.matches('select,input[type=checkbox],input[type=range]'))e.target.blur()});
+try{
+  const library=await catalog.refresh();
+  const first=library.find(t=>t.id===3&&t.d===2)??library[0];
+  await openChart({...first,savedKey:first.savedChartKey});
+}catch(e){report(e)}

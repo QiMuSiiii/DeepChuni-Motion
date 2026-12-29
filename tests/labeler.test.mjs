@@ -1,0 +1,872 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {fork,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdtempSync,rmSync,readdirSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {catalog,loadCatalog,parseRaw} from '../tools/labeler-server.mjs';
+import {extractNoteFeatures} from '../runtime/feature-extractor.mjs';
+import {prefill} from '../labeler/core/prefill.mjs';
+import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primitives,sections} from '../labeler/core/schema.mjs';
+import {wristCurve,pchip} from '../labeler/core/interp.mjs';
+import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {diagnose} from '../labeler/core/diagnostics.mjs';
+import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
+import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
+import {spanAt} from '../runtime/v2/group-planner.mjs';
+import {onDeck,IR,dt,flightTime} from '../air-physics/air-sensor-refined.mjs';
+import {FREE_LEN} from '../runtime/v2/digit-ik.mjs';
+
+// CI normally allocates a free port. A constrained local run can pin both
+// sequential labeler instances to the allowed loopback port.
+const testPort=process.env.LABELER_TEST_PORT??'0';
+const parseLines=text=>text.trim().split('\n').map(line=>JSON.parse(line));
+const synth=(m,mode)=>createPoseSynth(m.pc,m.activeNotes,m.timeline,m.doc,mode);
+const issues=(m,mode)=>diagnose(m.pc,m.activeNotes,m.doc,synth(m,mode));
+const anchor=(ms,x,zCm=.885,id='a'+ms)=>({id,ms,x,zCm,deckV:.62,groupId:null,interp:'pchip',verified:true,comment:''});
+const tiny='bpm 0 200\nbeat 0 4/4\ntap 96 3-4\ntap 120 3-4\ntap 144 3-4\ntap 168 3-4\nslide 288 2-4 -> 480 10-12\ntap 672 5-6';
+const fixture=()=>prefill({chartText:tiny});
+function label(n,hand='L',sub='press',fingers=[hand+'2']){
+  Object.assign(n,{verified:true,source:'human_edited',hand,primitive:sub==='press'?'INDEP_PRESS':'SWEEP_BLADE',
+    subPrimitive:sub,fingers,slideRelays:[],airAction:null,gestureGroupId:null,row:'upper'});
+}
+function masked(r){
+  assert.equal(r.train_mask,0);
+  for(const k of ['hand_id','primitive_id','primary_finger_id','row_id','parity_id'])assert.equal(r[k],-100);
+  assert.deepEqual(r.finger_mask_10,Array(10).fill(0));
+  assert.equal(r.hand,null);assert.deepEqual(r.slide_relays,[]);assert.equal(r.air_action,null);
+}
+for(const key of ['3-2','2241-3','2999-4'])test(key+' / DCM1 → solver → dense and sparse supervision',async()=>{
+  const {input}=await loadCatalog(key),m=await prefill(input);
+  const {doc,pc,parsed}=m,n=doc.notes;
+  assert.equal(n.length,extractNoteFeatures(pc).count);
+  assert.equal(doc.chart.geometrySha256,catalog.tracks.find(t=>t.id===input.id&&t.d===input.d).geometry);
+  assert.ok(n.every((a,i)=>a.eventIndex===i&&a.noteId===m.activeNotes[i].id&&!a.verified&&!a.ambiguous&&a.source==='solver_prefill'));
+  assert.ok(n.some(a=>a.slideRelays.length>=2));
+  assert.equal(doc.sections.reduce((sum,s)=>sum+s.noteCount,0),n.length);
+  for(const mode of ['hybrid','solver_only']){
+    const t=synth(m,mode);
+    // Solver frames must never read the synthetic midpoint targets.
+    for(const h of ['L','R'])Object.defineProperty(t.tracks[h],'tips',{get(){throw Error('synthetic tips read')}});
+    const spans=diagnose(pc,m.activeNotes,doc,t).filter(i=>i.code==='FINGER_SPAN_OVERFLOW');
+    if(key==='3-2')assert.deepEqual(spans,[]);
+    else assert.ok(spans.length>0,'real overextended grips are still reported');
+    for(const issue of spans){
+      const involved=new Set();
+      for(let k=Math.round(issue.ms/dt);k<=Math.round(issue.endMs/dt);k++){
+        const f=m.timeline.evalPoseAt(k*dt)[issue.hand].fingers.filter(onDeck);
+        for(const a of f)for(const b of f){
+          if(a.tip.x-b.tip.x<=4.35||a.noteId===b.noteId)continue;
+          const left=pc.notes.find(n=>n.id===b.noteId),right=pc.notes.find(n=>n.id===a.noteId);
+          if(left&&right&&spanAt(right,k*dt)[0]-spanAt(left,k*dt)[1]>4.35){
+            involved.add(a.noteId);involved.add(b.noteId);
+          }
+        }
+      }
+      assert.ok(issue.noteIds.length>=2&&issue.noteIds.every(id=>involved.has(id)),JSON.stringify(issue));
+    }
+  }
+  const all=parseLines(exportJSONL(doc,synth(m)));
+  assert.equal(all.length,n.length+1);
+  assert.equal(all[0].chart_key,key.replace('-',':'));
+  all.slice(1).forEach(masked);
+  const data=[['join',0,'L',['L2','L3']],['palm',0,'R',['R2','R3','R4','R5']],['flick',1,'R',['R3']],
+    ['rub_protect',2,'L',['L2']],['press',3,'L',['L2']],['press',3,'R',['R4']],['cloth',4,'BOTH',['L2','R3']]];
+  data.forEach(([sub,id,h,f],i)=>{
+    label(n[i],h,sub,f);n[i].primitive=primitives[id];n[i].crossIntent='none';
+  });
+  n[7].verified=true;n[7].ambiguous=true;
+  const slide=n.find(a=>a.eventIndex>7&&a.kind==='slide'&&a.endMs>a.ms);
+  label(slide,'L','glide',['L2','L3']);assert.ok(splitRelay(slide,(slide.ms+slide.endMs)/2));
+  doc.wristAnchors.L.push(anchor(200,3),{...anchor(300,6),verified:false});
+  const copy=JSON.parse(JSON.stringify(doc));
+  assert.deepEqual(validateLabelDocument(copy,parsed),doc);
+  copy.chart.geometrySha256='0'.repeat(64);
+  assert.throws(()=>validateLabelDocument(copy,parsed),/geometrySha256/);
+  copy.chart.geometrySha256=doc.chart.geometrySha256;
+  copy.notes[slide.eventIndex].slideRelays[1].startMs+=1;
+  assert.throws(()=>validateLabelDocument(copy,parsed),/slideRelays/);
+  const timeline=synth(m),rows=parseLines(exportJSONL(doc,timeline));
+  data.forEach(([sub,id,h,f],i)=>{
+    const r=rows[i+1];
+    assert.equal(r.train_mask,1);assert.equal(r.hand_id,['L','R','BOTH'].indexOf(h));
+    assert.equal(r.primitive_id,id);assert.equal(r.sub_primitive,sub);assert.equal(r.primary_finger_id,+f[0][1]-1);
+    assert.equal(r.row_id,0);assert.equal(r.parity_id,0);
+    assert.deepEqual(r.finger_mask_10,['L1','L2','L3','L4','L5','R1','R2','R3','R4','R5'].map(d=>+f.includes(d)));
+  });
+  for(const r of rows.slice(8,-2))if(r.event_index!==slide.eventIndex)masked(r);
+  assert.deepEqual(rows[slide.eventIndex+1].slide_relays,slide.slideRelays);
+  const sparse=parseLines(exportJSONL(doc,timeline,{verifiedOnly:true}));
+  assert.equal(sparse.length,10);assert.equal(sparse.at(-1).record_type,'wrist_anchor');
+  assert.ok(sparse.slice(1).every(r=>r.train_mask===1));
+  if(key==='2999-4'){
+    const mines=pc.notes.filter(q=>q.kind==='mine');assert.equal(mines.length,814);
+    const mine=mines.find(q=>n.some(a=>a.kind==='tap'&&Math.abs(a.ms-q.ms)<2));
+    const target=n.find(a=>a.kind==='tap'&&Math.abs(a.ms-mine.ms)<2);
+    label(target);target.contactX=(mine.l+mine.r+1)/2;
+    doc.wristAnchors.L.push(anchor(target.ms,Math.max(0,target.contactX-1.02)));
+    assert.ok(issues(m).some(i=>i.code==='MINE_HIT'&&i.noteIds.includes(mine.id)&&i.severity==='error'));
+  }
+});
+
+test('raw text, multi-difficulty source and sparse JSONL reimport',async()=>{
+  const raw=await parseRaw({text:'\ufeff&title=Example\r\n&chart_2=lxchu/1\r\n'+tiny+'\n&chart_3=bad',diff:2});
+  assert.equal(raw.chartText,tiny);assert.equal(raw.title,'Example');
+  assert.equal(raw.geometrySha256,(await parseRaw({text:'lxchu/1\n'+tiny})).geometrySha256);
+  await assert.rejects(parseRaw({text:'#music forbidden\n'+tiny}));
+  const m=await prefill(raw),base=structuredClone(m.doc);
+  assert.equal(m.doc.prefill.modelVersion,'neutral-raw');
+  label(m.doc.notes[1]);m.doc.wristAnchors.L.push(anchor(200,6));
+  base.sections=sections(m.pc,base.notes,1);
+  const restored=importJSONL(exportJSONL(m.doc,synth(m),{verifiedOnly:true}),base);
+  assert.equal(restored.notes[1].verified,true);assert.equal(restored.notes[0].verified,false);
+  assert.equal(restored.wristAnchors.L[0].x,6);
+  assert.deepEqual(restored.sections,sections(m.pc,restored.notes,1));
+  assert.equal(base.sections[0].verifiedCount,0);
+  assert.equal(sections(m.pc,restored.notes,1).reduce((sum,s)=>sum+s.verifiedCount,0),1);
+});
+
+test('span uses reachable edges, explicit contacts, and finger abduction',async()=>{
+  const chord=async keys=>{
+    const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\n'+keys.map(key=>'tap 96 '+key).join('\n')+'\ntap 288 4-6'});
+    label(m.doc.notes[0],'L','press',['L5']);label(m.doc.notes[1],'L','press',['L1']);
+    return m;
+  };
+  const spans=m=>issues(m,'annotations_only').filter(i=>i.code==='FINGER_SPAN_OVERFLOW');
+  const wide=await chord(['4-7','12-15']);
+  assert.deepEqual(spans(wide),[]);
+  wide.doc.notes[0].contactX=6;
+  assert.deepEqual(spans(wide)[0].noteIds,[0,1]);
+  const far=await chord(['0-1','10-11']);
+  assert.deepEqual(spans(far)[0].noteIds,[0,1]);
+  const sweep=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 2-3\ntap 192 11-12\ntap 384 4-6'});
+  for(const n of sweep.doc.notes.slice(0,2)){
+    label(n,'L','sweep',['L2','L3']);n.gestureGroupId='sweep';
+  }
+  assert.deepEqual(spans(sweep),[]);
+  const single=await fixture();label(single.doc.notes[0]);
+  single.doc.wristAnchors.L=[anchor(300,14)];
+  assert.ok(spans(single).some(i=>i.noteIds.length===1&&i.noteIds[0]===0));
+});
+
+test('air_dip approaches smoothly, lands and re-triggers IR before descending',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 384 4-6\n  air up\ntap 768 4-6'});
+  const n=m.doc.notes.find(n=>n.kind==='air');
+  label(n,'L','air_dip',['L2','L3']);n.primitive='CLOTH_AIR';
+  n.airAction={motion:'dip',dir:'up',peakCm:IR.peak,targetX:5.5};
+  const {rise,fall}=flightTime(.30*IR.zScale,IR.peak,.30*IR.zScale);
+  const up=Math.ceil(rise/dt),down=Math.ceil(fall/dt);
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(m,mode),hand=k=>t.evalPoseAt(n.ms+k*dt).L;
+    assert.ok(hand(-down-up).palmHeightCm<1);
+    assert.ok(hand(-down).palmHeightCm>=IR.peak-.5);
+    assert.ok(hand(0).contact);assert.equal(hand(0).irMask,0);
+    assert.ok(hand(Math.floor(rise/dt)).palmHeightCm>=IR.peak-.5);
+    assert.ok(hand(up).irMask!==0);
+    assert.ok(Math.abs(hand(up+2).palmHeightCm-IR.peak)<1e-5);
+    assert.ok(hand(up+2+down).palmHeightCm<1);
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.code==='OVERSPEED_ARM'),[]);
+  }
+});
+
+test('air_dip follows an overlapping AIR hold at a different lane and height',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 6-8\n  airhold -> 576\ntap 384 4-6\n  air up\ntap 768 4-6'});
+  const hold=m.doc.notes.find(n=>n.kind==='airhold'),dip=m.doc.notes.find(n=>n.kind==='air');
+  for(const n of m.doc.notes){
+    if(n.kind==='tap')label(n,'R','press',['R3']);
+    else Object.assign(n,{hand:'L',fingers:['L2','L3'],verified:true,source:'human_edited',slideRelays:[]});
+  }
+  dip.subPrimitive='air_dip';dip.airAction.motion='air_dip';
+  for(const peak of [16,IR.peak,21]){
+    hold.airAction.peakCm=peak;
+    const t=synth(m,'annotations_only');
+    assert.ok(t.evalPoseAt(dip.ms).L.contact);
+    for(const delta of [-200,200])assert.equal(t.evalPoseAt(dip.ms+delta).L.palmHeightCm,peak);
+    assert.ok(t.evalPoseAt(dip.ms+100).L.palmHeightCm>=IR.peak-.5);
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.code==='OVERSPEED_ARM'),[]);
+  }
+});
+
+test('PCHIP hits knots, no overshoot, isolated and grouped cosine fades',()=>{
+  const a=[anchor(200,3,.9),anchor(300,3,.9),anchor(600,9,17.25),anchor(900,13,17.25)];
+  const f=wristCurve(a),base={x:2,zCm:1,deckV:.55};
+  for(const p of a)for(const k of ['x','zCm','deckV'])assert.ok(Math.abs(f(p.ms,base)[k]-p[k])<1e-6);
+  for(let t=200;t<=900;t++){const p=f(t,base);assert.ok(p.zCm>=.9&&p.zCm<=17.25);assert.ok(p.x>=3&&p.x<=13)}
+  for(const list of [a,[a[0]]]){
+    const g=wristCurve(list);
+    assert.deepEqual(g(80,base),base);assert.deepEqual(g(list.at(-1).ms+120,base),base);
+    assert.ok(Math.abs(g(140,base).x-2.5)<1e-6);
+  }
+  assert.equal(pchip([{...a[1],interp:'hold'},a[2]])(450),3);
+  assert.equal(pchip([{...a[1],interp:'linear'},a[2]])(450),6);
+});
+test('120 Hz rigid chain, reassignment, relay, IR and solver A/B',async()=>{
+  const m=await fixture(),[tap,,,,slide]=m.doc.notes;
+  label(tap);assert.ok(synth(m).evalPoseAt(tap.ms).L.contact);
+  label(tap,'R');label(slide,'L','glide');assert.ok(splitRelay(slide,1200));
+  const t=synth(m),p=t.evalPoseAt(tap.ms);
+  assert.ok(p.R.fingers.some(f=>onDeck(f)&&f.tip.x>=tap.l&&f.tip.x<=tap.r+1));
+  assert.ok(t.evalPoseAt(1050).L.contact);assert.ok(t.evalPoseAt(1350).R.contact);
+  assert.ok(t.evalPoseAt(1200).L.contact&&t.evalPoseAt(1200).R.contact);
+  m.doc.wristAnchors.R.push(anchor(1200,8,20));t.updateAnchors();
+  const q=t.evalPoseAt(1200);assert.ok(q.R.palmHeightCm>=19.5&&q.R.irMask!==0);
+  assert.deepEqual(synth(m,'solver_only').evalPoseAt(1200),m.timeline.evalPoseAt(1200));
+  for(const ms of [0,300,1050,1200,1350]){
+    const p=synth(m,'annotations_only').evalPoseAt(ms);
+    for(const k of ['ms','xBody','L','R','wristCrossed','irMask'])assert.ok(k in p);
+    for(const h of [p.L,p.R]){
+      assert.equal(h.fingers.length,5);
+      for(const [i,f] of h.fingers.entries()){
+        let length=0,prev;
+        for(const j of [f.mcp,f.pip,f.dip,f.tip]){
+          assert.ok(Object.values(j).every(Number.isFinite));
+          if(prev)length+=Math.hypot(j.x-prev.x,3*(j.deckV-prev.deckV),j.z-prev.z);
+          prev=j;
+        }
+        assert.ok(Math.abs(length-FREE_LEN[i])<1e-5);
+      }
+    }
+  }
+});
+test('physical limits, jack, crossing, hand collision and invalid relay',async()=>{
+  const m=await fixture();
+  m.doc.notes.slice(0,4).forEach(n=>label(n));
+  m.doc.wristAnchors.L=[anchor(100,1),anchor(140,15)];
+  const slide=m.doc.notes[4];slide.slideRelays=[{...segment(slide),endMs:slide.endMs-1}];
+  const codes=new Set(issues(m).map(i=>i.code));
+  for(const code of ['OVERSPEED_X','OVERSPEED_ARM','SINGLE_FINGER_JACK','SLIDE_RELAY_INVALID','RAPID_REV'])assert.ok(codes.has(code),code);
+  const b=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 6-7\ntap 96 8-9\ntap 192 1-2'});
+  for(const [i,h] of ['L','R'].entries()){
+    const n=b.doc.notes[i];label(n,h,'press',[h+'3']);n.contactX=8;
+    b.doc.wristAnchors[h]=[anchor(300,h==='L'?8.1:7.9,.885,h)];
+  }
+  assert.ok(issues(b).some(i=>i.code==='HAND_COLLISION'));
+  for(const h of ['L','R'])b.doc.wristAnchors[h][0].zCm=0;
+  const grounded=synth(b),pose=grounded.evalPoseAt(300);
+  for(const h of ['L','R']){
+    const f=pose[h].fingers[2];
+    assert.ok(f.tip.z>=0&&onDeck(f)&&pose[h].contact);
+    assert.equal(pose[h].palm.z,.30);
+    assert.deepEqual(pose[h].fingers.filter(onDeck).map(d=>d.id),[h+'3']);
+    assert.ok(onDeck(grounded.evalDigit(h,Math.round(300/dt),2,grounded.sample(h,300))));
+    assert.equal(b.doc.wristAnchors[h][0].zCm,0);
+  }
+  assert.ok(issues(b).some(i=>i.code==='HAND_COLLISION'&&i.ms<=300&&i.endMs>=300));
+  b.doc.wristAnchors.R[0].zCm=18;
+  const lifted=issues(b);
+  assert.ok(!lifted.some(i=>i.code==='HAND_COLLISION'));
+  assert.ok(lifted.some(i=>i.code==='WRIST_CROSS'&&i.severity==='info'));
+});
+
+test('canvas labels clear NOW and IR rows, height clicks and drags snap only near the deck',async t=>{
+  const m=await fixture(),s={...m,now:300,issues:[],synth:synth(m),selected:new Set()};
+  const controls={'#side':{value:'L'},'#window':{value:'500'},'#overlay':{checked:false}};
+  const noop=()=>{};
+  globalThis.window={devicePixelRatio:1};
+  globalThis.document={querySelector:key=>controls[key]??={},addEventListener:noop};
+  t.after(()=>{delete globalThis.document;delete globalThis.window});
+  const labels=new Map();
+  const ctx={fillText:(text,x,y)=>labels.set(text,y),setTransform:noop,clearRect:noop,fillRect:noop,
+    beginPath:noop,moveTo:noop,lineTo:noop,stroke:noop,setLineDash:noop,arc:noop,fill:noop};
+  const canvas={style:{},clientWidth:780,clientHeight:240,getContext:()=>ctx,addEventListener:noop,setPointerCapture:noop};
+  const api={editAnchors:fn=>fn(),pause:noop,inspect:noop,snapshot:noop,draw:noop,commit:noop};
+  const wrist=wristCanvas(canvas,s,api);
+  for(const h of [208,248]){
+    canvas.clientHeight=h;labels.clear();wrist.draw();
+    assert.ok(labels.get('L IR')-labels.get('0cm')>=12);
+    assert.ok(labels.get('R IR')-labels.get('L IR')>=10);
+    assert.ok(labels.get('NOW')-labels.get('R IR')>=12);
+  }
+  const offsetX=405,bottom=labels.get('0cm'),half=bottom-labels.get('40cm');
+  canvas.ondblclick({offsetX,offsetY:bottom-1.2*half/40});
+  const a=s.doc.wristAnchors.L[0];
+  assert.equal(a.zCm,.30*IR.zScale);
+  wrist.draw();
+  canvas.onpointerdown({offsetX,offsetY:bottom});
+  canvas.onpointermove({offsetX,offsetY:bottom-half/2});
+  assert.equal(a.zCm,20);
+  canvas.onpointermove({offsetX,offsetY:bottom+4});
+  canvas.onpointerup();
+  assert.equal(a.zCm,.30*IR.zScale);
+  s.pc={notes:[],measures:[-50,0,50,100].map((v,index)=>({index,startMs:s.now+v,endMs:600,num:1}))};
+  labels.clear();const chart=chartCanvas(canvas,s,api);chart.setMode('single');chart.draw();
+  assert.ok(labels.has('NOW')&&labels.has('M4'));
+  for(const name of ['M1','M2','M3'])assert.ok(!labels.has(name));
+});
+
+test('HTTP integration: isolated IPC server, static whitelist, save and dataset',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'deepchuni-labeler-'));
+  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,'--no-studio-proxy'],{windowsHide:true,silent:true});
+  t.after(async()=>{
+    if(child.connected){child.send('close');await once(child,'exit')}
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const [{port}]=await Promise.race([once(child,'message'),once(child,'exit').then(()=>{throw Error('server exited early')})]);
+  const base='http://127.0.0.1:'+port;
+  async function call(p,method='GET',data,status=200){
+    const r=await fetch(base+p,{method,body:data?JSON.stringify(data):undefined});
+    const text=await r.text();assert.equal(r.status,status,p+' '+text.slice(0,180));
+    return r.headers.get('content-type').startsWith('application/json')?JSON.parse(text):text;
+  }
+  const html=await call('/');assert.doesNotMatch(html,/<script[^>]*>\s*[^<\s]|onclick\s*=/i);
+  assert.match(html,/src="\/labeler\/app.mjs"/);
+  const health=await call('/api/health');
+  assert.equal(health.ok,true);assert.equal(health.port,port);assert.equal(health.studioProxy.enabled,false);
+  assert.equal(health.catalogCount,catalog.tracks.length);
+  assert.ok([17,3641].includes((await call('/api/catalog')).tracks.length));
+  const input=await call('/api/chart/catalog/3/2');
+  assert.equal(input.predictions.full.length,input.n);assert.equal(input.predictions.lookahead.length,input.n);
+  const {doc}=await prefill(input,'lookahead'),url='/api/labels/3-2';
+  label(doc.notes[0]);doc.notes[0].comment='并指标注';
+  const saved=await call(url,'PUT',doc);assert.equal(saved.stats.verifiedCount,1);
+  const roundtrip=await call(url);assert.equal(roundtrip.notes[0].comment,'并指标注');
+  assert.equal((await call('/api/labels')).items[0].chartKey,'3-2');
+  assert.equal((await call('/api/catalog')).tracks.find(t=>t.chartKey==='3-2').saved.verifiedCount,1);
+  const result=await call(url+'/export-jsonl','POST');assert.equal(result.lines,input.n+1);
+  assert.equal(result.maskedNotes,input.n-1);
+  const jsonl=await call(url+'/export-jsonl');
+  assert.equal(parseLines(jsonl)[1].hand_id,0);
+  assert.equal(parseLines(await call(url+'/export-jsonl?verifiedOnly=1')).length,2);
+  const raw=await call('/api/chart/parse-raw','POST',{chartText:tiny});
+  const m=await prefill(raw);await call('/api/labels/'+raw.chartKey,'PUT',m.doc);
+  const dataset=await call('/api/labels/export-dataset','POST');assert.equal(dataset.charts,2);
+  assert.equal(dataset.totalNotes,input.n+m.doc.notes.length);
+  assert.ok(readdirSync(dir).includes('dataset.train.jsonl'));
+  assert.ok(!readdirSync(dir).some(f=>f.endsWith('.tmp')));
+  doc.chart.geometrySha256='0'.repeat(64);
+  await call(url,'PUT',doc,400);
+  assert.equal((await call(url)).chart.geometrySha256,input.geometrySha256);
+  await call('/api/studio/raw/3','GET',null,503);
+  for(const p of ['/api/labels/..%2Fpackage.json','/labeler/../../package.json','/labeler/%2e%2e%5cpackage.json','/data/catalog.js','/web/entry.js']){
+    assert.ok([400,403,404].includes((await fetch(base+p)).status));
+  }
+});
+test('port 4399 is rejected before binding by both CLI and environment',()=>{
+  for(const args of [['--port','4399'],[]]){
+    const r=spawnSync(process.execPath,['tools/labeler-server.mjs',...args],{windowsHide:true,encoding:'utf8',timeout:5000,
+      env:{...process.env,LABELER_PORT:args.length?'0':'4399'}});
+    assert.ok(r.status>0);assert.match(r.stderr,/禁止使用端口 4399/);
+  }
+});
+
+test('grouped sweep, press release, palm chord and AIR cooldown',async()=>{
+  const m=await fixture(),notes=m.doc.notes;
+  for(const n of notes.slice(0,2)){label(n,'L','sweep',['L2','L3']);n.gestureGroupId='stroke'}
+  let timeline=synth(m,'annotations_only');
+  assert.ok(timeline.evalPoseAt(340).L.contact);
+  for(const n of notes.slice(0,2))label(n);
+  timeline=synth(m,'annotations_only');
+  assert.ok(!timeline.evalPoseAt(340).L.contact);
+  const c=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 4-5\ntap 96 6-7\ntap 192 2-3'});
+  for(const n of c.doc.notes.slice(0,2)){
+    label(n,'L','palm',['L2','L3','L4','L5']);n.primitive='PALM_JOIN';n.gestureGroupId='chord';
+  }
+  const tips=synth(c).evalPoseAt(300).L.fingers.filter(onDeck);
+  assert.equal(tips.length,4);assert.ok(tips.some(f=>f.tip.x<6)&&tips.some(f=>f.tip.x>=6));
+  const a=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 4-5\n  air up\ntap 120 4-5\ntap 288 6-7'});
+  for(const n of a.doc.notes){
+    if(n.kind==='air'){n.hand='L';n.fingers=['L3'];n.verified=true}
+    else label(n);
+  }
+  assert.ok(issues(a).some(i=>i.code==='AIR_FLIGHT_SHORT'));
+  assert.ok(synth(a).evalPoseAt(390).L.palmHeightCm>IR.beams[0].z);
+  const air=a.doc.notes.find(n=>n.kind==='air');
+  air.subPrimitive='air_dip';air.airAction.motion='dip';
+  assert.ok(!issues(a).some(i=>i.code==='AIR_FLIGHT_SHORT'));
+});
+
+test('read-only Studio proxy forwards ranges and degrades gracefully offline',async t=>{
+  const upstream=createServer((req,res)=>{
+    assert.equal(req.method,'GET');
+    if(req.url==='/api/music/12'){
+      assert.equal(req.headers.range,'bytes=2-4');
+      res.writeHead(206,{'Content-Range':'bytes 2-4/10','Accept-Ranges':'bytes','Content-Type':'application/octet-stream'});
+      return res.end(Buffer.from([2,3,4]));
+    }
+    res.end(req.url);
+  });
+  upstream.listen(0,'127.0.0.1');await once(upstream,'listening');
+  const dir=mkdtempSync(join(tmpdir(),'labeler-proxy-'));
+  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,'--studio-origin','http://127.0.0.1:'+upstream.address().port],
+    {windowsHide:true,silent:true});
+  t.after(async()=>{
+    if(upstream.listening)upstream.close();
+    if(child.connected){child.send('close');await once(child,'exit')}
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const [{port}]=await Promise.race([once(child,'message'),once(child,'exit').then(()=>{throw Error('server exited early')})]);
+  const base='http://127.0.0.1:'+port+'/api/';
+  assert.equal((await (await fetch(base+'health')).json()).studioProxy.reachable,true);
+  for(const name of ['raw','jacket']){
+    assert.equal(await (await fetch(base+'studio/'+name+'/12')).text(),'/api/'+name+'/12');
+  }
+  const range=await fetch(base+'studio/music/12',{headers:{Range:'bytes=2-4'}});
+  assert.equal(range.status,206);assert.equal(range.headers.get('content-range'),'bytes 2-4/10');
+  assert.deepEqual([...new Uint8Array(await range.arrayBuffer())],[2,3,4]);
+  assert.equal((await fetch(base+'studio/raw/1234567')).status,404);
+  assert.equal((await fetch(base+'studio/raw/12',{method:'POST'})).status,404);
+  upstream.close();await once(upstream,'close');
+  assert.equal((await fetch(base+'studio/raw/12')).status,503);
+});
+
+import {buildColumns,computeLayout,clipSustainedToColumns,computeLod,computeFollowScroll,
+  computeZoomAroundPoint,headBounds,hitTestMulti,selectInMarquee,marquee,LAYOUT_CONST} from '../labeler/core/multicolumn-layout.mjs';
+import {DEFAULT_VIEW_STATE,loadViewState,saveViewState,rememberScroll,VIEW_KEY} from '../labeler/ui/view-state.mjs';
+import {validRelays} from '../labeler/core/schema.mjs';
+
+const regular={
+  measures:Array.from({length:100},(_,index)=>({index,startTick:index*384,endTick:index*384+384,
+    lengthTicks:384,num:4,startMs:index*1536,endMs:index*1536+1536})),
+  tickToMs:t=>t*4,msToTick:ms=>ms/4
+};
+const viewport={width:887,height:390};
+const fit={fitMode:true,zoom:1,scrollX:0,scrollY:0};
+
+test('multi: real meters, exact column boundaries and inverse transforms across tempo changes',async()=>{
+  for(const [key,count,lengths] of [['3-2',90,[384]],['2241-3',144,[288,384,480]],['2999-4',152,[192,384,576,768]]]){
+    const {parsed:{pc,durationMs}}=await loadCatalog(key);
+    assert.equal(pc.measures.length,count);
+    assert.deepEqual(new Set(pc.measures.map(m=>m.lengthTicks)),new Set(lengths));
+    for(const size of [2,4,6,8]){
+      const model=buildColumns(pc,size,durationMs),{columns}=model;
+      assert.ok(model.useTicks);assert.equal(columns.length,Math.ceil(count/size));
+      assert.ok(model.maxColTicks>=size*384);
+      const L=computeLayout(model,viewport,{zoom:2.5,scrollX:320,scrollY:140});
+      for(const [i,col] of columns.entries()){
+        if(i)assert.equal(columns[i-1].endTick,col.startTick);
+        for(const tick of [col.startTick,col.startTick+13.75,col.endTick-1,col.endTick]){
+          const ms=pc.tickToMs(tick),p=L.msToPoint(ms,7.375),back=L.pointToTime(p.x,p.y);
+          assert.ok(Math.abs(back.ms-ms)<.05);assert.ok(Math.abs(back.lane-7.375)<1e-6);
+          assert.equal(p.colIndex,Math.min(columns.length-1,i+Number(tick===col.endTick)));
+        }
+        assert.ok(Math.abs(L.pointToTime(L.trackLeft(i),L.colTop(i)).ms-col.endMs)<.05);
+      }
+      const parts=clipSustainedToColumns({ms:columns[2].startMs,endMs:columns[2].endMs},L);
+      assert.equal(parts.length,1);assert.equal(parts[0].colIndex,2);assert.equal(parts[0].continuesToNext,false);
+    }
+  }
+});
+
+test('multi: 2999-4 clips heads, hides off-track mines and confines hits to the source column',async()=>{
+  const {parsed:{pc,durationMs,activeNotes}}=await loadCatalog('2999-4');
+  const model=buildColumns(pc,4,durationMs),active=new Set(activeNotes.map(p=>p.id));
+  for(const view of [{fitMode:true},{fitMode:true,scrollX:1600,scrollY:0},{zoom:2.5,scrollX:Infinity}]){
+    const L=computeLayout(model,{width:1025,height:481},view),lod=computeLod(L);
+    let hidden=0,pinnedLeft=0,pinnedRight=0,checked=0;
+    for(const p of pc.notes){
+      const i=L.msToPoint(p.ms).colIndex,b=headBounds(L,i,p,lod);
+      const outside=p.r<0||p.l>=16;
+      if(outside&&p.kind==='mine'){
+        assert.equal(b,null);hidden++;continue;
+      }
+      assert.ok(b&&b.x>=L.trackLeft(i)-.01&&b.r<=L.trackRight(i)+.01&&b.r>b.x);
+      if(!active.has(p.id))continue;
+      checked++;
+      if(outside){
+        assert.ok(Math.abs(b.r-b.x-3)<1e-6);
+        if(p.r<0){assert.equal(b.x,L.trackLeft(i));pinnedLeft++}
+        else{assert.equal(b.r,L.trackRight(i));pinnedRight++}
+      }
+      if(p.l>=0&&p.r<=15)continue;
+      const y=(b.top+b.bottom)/2;
+      assert.equal(hitTestMulti([b],[],L,(b.x+b.r)/2,y),b);
+      for(const neighbor of [i-1,i+1]){
+        if(!L.columns[neighbor])continue;
+        for(const lane of [0,8,16])assert.equal(hitTestMulti([b],[],L,L.laneToX(neighbor,lane),y),undefined);
+      }
+    }
+    assert.equal(checked,activeNotes.length);
+    assert.ok(hidden&&pinnedLeft&&pinnedRight);
+  }
+});
+
+test('multi: 2999-4 fits regular columns, opens at the baseline and scrolls to the full ending',async()=>{
+  const {parsed:{pc,durationMs}}=await loadCatalog('2999-4');
+  const size={width:1025,height:481};
+  for(const count of [4,8]){
+    const model=buildColumns(pc,count,durationMs);
+    const L=computeLayout(model,size,{fitMode:true});
+    assert.ok(L.maxScrollY>0);
+    assert.equal(L.scrollY,L.maxScrollY);
+    assert.ok(Math.abs(L.baselineY-(size.height-LAYOUT_CONST.PAD_BOTTOM))<.5);
+    if(count===4){
+      assert.equal(model.maxColTicks,3072);assert.equal(model.fitColTicks,1920);
+      assert.ok(L.fitZoom>=.68);
+      assert.ok((L.baselineY-L.colTop(0))/size.height>=.65);
+    }
+    const top=computeLayout(model,size,{fitMode:true,scrollX:L.maxScrollX,scrollY:0});
+    assert.equal(top.lastCol,model.columns.length-1);
+    assert.ok(Math.abs(top.colTop(top.lastCol)-LAYOUT_CONST.PAD_TOP)<.01);
+    assert.equal(top.fitZoom,L.fitZoom);
+  }
+});
+
+test('multi: empty and ms-only charts, tail extension and clipping to visible columns',()=>{
+  const empty=buildColumns({measures:[]});
+  assert.equal(empty.columns.length,1);assert.ok(empty.columns[0].totalTicks>0);
+  const fallback=buildColumns({measures:[{startMs:0,endMs:1099}]},4,1799);
+  assert.equal(fallback.useTicks,false);assert.equal(fallback.columns[0].endMs,1799);
+  assert.ok(Math.abs(fallback.toMs(fallback.columns[0].endTick)-1799)<1e-6);
+  const L=computeLayout(buildColumns(regular),viewport,fit);
+  const slide={ms:6000,endMs:12600};
+  const parts=clipSustainedToColumns(slide,L);
+  assert.deepEqual(parts.map(q=>[q.colIndex,q.segStartTick,q.segEndTick,q.continuedFromPrev,q.continuesToNext]),
+    [[0,1500,1536,false,true],[1,1536,3072,true,true],[2,3072,3150,true,false]]);
+  assert.deepEqual(clipSustainedToColumns(slide,{...L,firstCol:1,lastCol:1}),[parts[1]]);
+  assert.equal(L.pointToTime(860,150,{clampCol:[0,2]}).colIndex,2);
+});
+
+test('multi: exact lane marquee, ordered continuous forward/reverse ranges and expanded hit targets',()=>{
+  const L=computeLayout(buildColumns(regular),viewport,fit);
+  const notes=[900,900,1500,1590,2000,3020,3100,3500].map((tick,eventIndex)=>({tick,ms:tick*4,eventIndex}));
+  const shapes=notes.map((n,i)=>{
+    const {x,y}=L.msToPoint(n.ms,i%2?12:2);
+    return {x,r:x+7,top:y-3,bottom:y+3,n};
+  });
+  const box=(a,b,l=0,r=7)=>{const p=L.msToPoint(a*4,l),q=L.msToPoint(b*4,r);return {x:p.x,y:p.y,u:q.x,v:q.y}};
+  const select=b=>selectInMarquee([...notes].reverse(),shapes,L,b);
+  assert.deepEqual(select(box(800,1000)),[0]);
+  assert.deepEqual(select(box(1500,1590)),[2,3]);
+  assert.deepEqual(select(box(1590,1500)),[2,3]);
+  assert.deepEqual(select(box(3100,1490)),[2,3,4,5,6]);
+  assert.deepEqual(select({...box(1500,3100),keep:[6,0,2]}),[0,2,3,4,5,6]);
+  assert.deepEqual(select(box(900,901,2,2)),[]);
+  assert.equal(marquee(L,box(3100,1490)).rects.length,3);
+  assert.equal(hitTestMulti(shapes,[],L,shapes[0].x,shapes[0].top-2.9),shapes[0]);
+  const body={p:{ms:6000,endMs:8000,l:2,r:6,kind:'hold'}},pt=L.msToPoint(6300,4);
+  assert.equal(hitTestMulti([], [body],L,pt.x,pt.y),body);
+  assert.equal(hitTestMulti([], [body],L,pt.x+40,pt.y),undefined);
+});
+
+test('multi: three levels of detail and fit density at typical desktop sizes',()=>{
+  assert.deepEqual([36,83.9,84,139.9,140,170].map(trackW=>computeLod({trackW})),[0,0,1,1,2,2]);
+  for(const size of [viewport,{width:1023,height:468}]){
+    const L=computeLayout(buildColumns(regular),size,fit);
+    const visible=L.columns.filter(({colIndex:i})=>L.trackLeft(i)>=0&&L.trackRight(i)<=size.width).length;
+    assert.ok(visible>=8&&visible<=14);
+    assert.equal(computeLod(L),0);
+  }
+});
+
+test('multi: follow, no-op reveal, vertical paging and cursor-anchored zoom',()=>{
+  const model=buildColumns(regular),L=computeLayout(model,viewport,fit);
+  const ms=L.columns[15].startMs+1000;
+  const page=computeFollowScroll(L,ms,{playing:true});
+  const next=computeLayout(model,viewport,{...fit,...page});
+  assert.ok(Math.abs(next.colLeft(15)-viewport.width*.18)<.01);
+  assert.deepEqual(computeFollowScroll(next,ms,{forceReveal:true}),page);
+  const p=next.msToPoint(ms,4.5);
+  const detail=computeZoomAroundPoint(model,viewport,{...fit,...page},2.5,p.x,p.y);
+  const zoomed=computeLayout(model,viewport,detail),q=zoomed.msToPoint(ms,4.5);
+  assert.ok(Math.abs(p.x-q.x)<1e-6&&Math.abs(p.y-q.y)<1e-6);
+  const later=ms+4000,follow=computeFollowScroll(zoomed,later,{playing:true});
+  assert.ok(follow.scrollY<detail.scrollY);
+  const p2=computeLayout(model,viewport,{...detail,...follow}).msToPoint(later);
+  assert.ok(p2.y>=0&&p2.y<viewport.height);
+});
+
+function mountMulti(t,m){
+  const s={...m,now:m.doc.notes[0].ms,selected:new Set([0]),index:new Map(m.activeNotes.map((p,i)=>[p.id,i])),
+    view:{...DEFAULT_VIEW_STATE,scrollByChart:{}}};
+  const noop=()=>{},labels=[],controls={},gold=[];
+  const storage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{value:undefined,configurable:true});
+  t.after(()=>{if(storage)Object.defineProperty(globalThis,'localStorage',storage);else delete globalThis.localStorage});
+  globalThis.window={devicePixelRatio:1};
+  globalThis.document={querySelector:key=>controls[key]??={},addEventListener:noop};
+  t.after(()=>{delete globalThis.document;delete globalThis.window});
+  const ctx=new Proxy({
+    fillText:text=>labels.push(text),createLinearGradient:()=>({addColorStop:noop}),
+    stroke(){if(this.strokeStyle==='#ffdf7c')gold.push(['line',this.lineWidth])},
+    arc(x,y,r){this.radius=r},
+    fill(){if(this.fillStyle==='#ffdf7c')gold.push(['dot',this.radius])},
+    fillRect(){if(this.fillStyle==='#ffdf7c')gold.push(['label'])}
+  },{get:(o,k)=>o[k]??noop});
+  const el={clientWidth:viewport.width,clientHeight:viewport.height,style:{},setPointerCapture:noop,
+    addEventListener(type,fn){this['on'+type]=fn},getContext:()=>ctx};
+  const commits=[];
+  const chart=chartCanvas(el,s,{pause:noop,select:ids=>{s.selected=new Set(ids)},mark:noop,snapshot:noop,commit:v=>commits.push(v)});
+  return {chart,el,s,labels,gold,controls,commits};
+}
+
+test('multi: 2999-4 canvas opens at the bottom and resets after wheel, fit and regrouping',async t=>{
+  const m=await prefill((await loadCatalog('2999-4')).input);
+  const {chart,el,s,controls}=mountMulti(t,m);
+  const size={width:1025,height:481};
+  el.clientWidth=size.width;el.clientHeight=size.height;
+  const savedY=()=>s.view.scrollByChart[m.doc.chart.chartKey].scrollY;
+  const maxY=count=>computeLayout(buildColumns(m.pc,count,m.doc.chart.durationMs),size,{fitMode:true}).maxScrollY;
+  const panUp=()=>el.onwheel({preventDefault(){},deltaX:0,deltaY:-100});
+  chart.draw();assert.equal(savedY(),maxY(4));
+  panUp();assert.equal(savedY(),maxY(4)-100);
+  controls['#fit'].onclick();assert.equal(savedY(),maxY(4));
+  const mpc=controls['#measuresPerCol'];
+  for(const count of [8,4]){
+    panUp();mpc.value=String(count);mpc.onchange();
+    assert.equal(savedY(),maxY(count));
+  }
+});
+
+test('multi: relay labels follow selection and LOD while unselected handles still drag across columns',async t=>{
+  const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\nslide 1056 1-4 -> 1800 9-12 -> 3200 2-5\ntap 3600 5-8'});
+  const n=m.doc.notes[0];label(n,'L','glide',['L2','L3']);
+  const cut=m.pc.tickToMs(1360);
+  assert.ok(splitRelay(n,cut));
+  const {chart,el,s,labels,gold,controls,commits}=mountMulti(t,m);
+  chart.draw();assert.ok(labels.includes('01'));assert.ok(!labels.includes('L滑'));
+  assert.ok(labels.includes('L→R'));
+  s.selected.clear();labels.length=gold.length=0;
+  chart.draw();
+  assert.ok(!labels.includes('L→R'));
+  assert.deepEqual(gold,[['line',1.8],['dot',2.5]]);
+  labels.length=gold.length=0;
+  el.clientHeight=800;chart.draw();
+  assert.ok(!labels.includes('L→R'));
+  assert.deepEqual(gold,[['line',2.5],['dot',3.5]]);
+  labels.length=0;controls['#detail'].onclick();
+  assert.ok(labels.includes('L滑'));assert.ok(labels.includes('✓'));assert.ok(labels.includes('L→R'));
+  el.clientHeight=viewport.height;controls['#fit'].onclick();labels.length=0;
+  const L=computeLayout(buildColumns(m.pc,4,m.doc.chart.durationMs),viewport,fit);
+  const p=L.msToPoint(cut,spanAt(m.activeNotes[0],cut)[0]),q=L.msToPoint(m.pc.tickToMs(1680),10);
+  el.onpointerdown({offsetX:p.x,offsetY:p.y,button:0});el.onpointermove({offsetX:q.x,offsetY:q.y});el.onpointerup();
+  assert.equal(commits.length,1);assert.ok(validRelays(n));assert.ok(Math.abs(n.slideRelays[1].startMs-m.pc.tickToMs(1680))<.01);
+  assert.ok(s.selected.has(0)&&labels.includes('L→R'));
+});
+
+test('view preferences: whitelist, clamp, corrupt JSON, disabled storage and 30-chart LRU',t=>{
+  const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  t.after(()=>{if(original)Object.defineProperty(globalThis,'localStorage',original);else delete globalThis.localStorage});
+  let value=null;
+  const storage={getItem:k=>{assert.equal(k,VIEW_KEY);return value},setItem:(k,v)=>{assert.equal(k,VIEW_KEY);value=v}};
+  const use=v=>Object.defineProperty(globalThis,'localStorage',{value:v,configurable:true});
+  use(storage);assert.deepEqual(loadViewState(),DEFAULT_VIEW_STATE);
+  value=JSON.stringify({viewMode:'single',overlay:true,zoom:9,measuresPerCol:3,fitMode:'no',wristHeight:10,asideWidth:999,doc:'ignore'});
+  const v=loadViewState();
+  assert.equal(v.zoom,4);assert.equal(v.measuresPerCol,4);assert.equal(v.fitMode,true);
+  assert.equal(v.wristHeight,150);assert.equal(v.asideWidth,500);assert.ok(!('doc' in v));
+  for(let i=0;i<30;i++)rememberScroll(v,i+'-2',{scrollX:42,scrollY:0});
+  rememberScroll(v,'0-2',{scrollX:15,scrollY:20});rememberScroll(v,'raw-3-abcd',{scrollX:17,scrollY:30});
+  assert.equal(Object.keys(v.scrollByChart).length,30);assert.ok(!('1-2' in v.scrollByChart));
+  saveViewState(v);assert.deepEqual(loadViewState(),v);
+  value='{';assert.deepEqual(loadViewState(),DEFAULT_VIEW_STATE);
+  use(undefined);saveViewState(v);assert.deepEqual(loadViewState(),v);
+  use({getItem(){throw Error('denied')},setItem(){throw Error('quota')}});
+  saveViewState(v);assert.deepEqual(loadViewState(),v);
+});
+
+import {createStage3DGeometry,hiSpeedToApproachMs,AIR_HEIGHT_Z,stageScene,hitTest3D,selectInMarquee3D,
+  sampleRibbon3D,P_MAX,P_MIN} from '../labeler/core/perspective-3d.mjs';
+import {hiSpeedToLookaheadMs} from '../lookahead/hispeed-physics.mjs';
+import {extractStudioCatalogFromHtml,mergeCatalog,LEVEL_CHIPS,filterAndSortCatalog,
+  matchesLevel,levelRank} from '../labeler/core/catalog-filter.mjs';
+import {stepAudioClock} from '../labeler/ui/audio-controller.mjs';
+import {copyPreset,presetStroke} from '../labeler/ui/chart-canvas.mjs';
+
+test('stage: inverse on both planes, deck camera and calibrated HiSpeed',()=>{
+  const g=createStage3DGeometry(960,640);
+  for(const lane of [0,4.5,8,15.75,16])for(const p of [-.14,-.1,0,.25,.75,.98,1])for(const z of [0,AIR_HEIGHT_Z]){
+    const q=g.project(lane,p,z),u=g.unproject(q.x,q.y,150,600,z);
+    assert.ok(Math.abs(u.lane-lane)<1e-6&&Math.abs(u.p-p)<1e-6&&Math.abs(u.ms-(150+p*600))<1e-6);
+  }
+  const hand=g.projectDeck(5,.5,4);
+  assert.ok(hand.y<hand.groundY&&hand.scale>1);
+  for(const v of [6,8,10]){
+    assert.equal(hiSpeedToApproachMs(v),hiSpeedToLookaheadMs(v,{clamp:false}));
+    assert.ok(hiSpeedToApproachMs(v)>hiSpeedToApproachMs(v+1));
+  }
+  assert.equal(hiSpeedToApproachMs(20),hiSpeedToApproachMs(14));
+  assert.equal(hiSpeedToApproachMs(NaN),hiSpeedToApproachMs(8));
+});
+test('stage: foreground, AIR, ground, cuts, curved body and deck exclusion',async()=>{
+  const m=await fixture(),g=createStage3DGeometry(960,640),slide=m.activeNotes[4],n=m.doc.notes[4];
+  const start=slide.ms,cut=start+130;
+  splitRelay(n,cut);
+  const events=[slide,...['tap','air','tap','tap'].map((kind,i)=>({
+    kind,l:i<2?12:0,r:i<2?14:1,ms:start+(i<2?10:50+i),endMs:start+60
+  }))];
+  const scene=stageScene(g,start,500,events,[n,...events.slice(1).map(()=>({slideRelays:[]}))],[{kind:'mine',ms:start,l:4,r:6}]);
+  const at=(lane,ms,z)=>{const q=g.project(lane,(ms-start)/500,z);return hitTest3D(scene,q.x,q.y)};
+  assert.equal(at(13,start+10,AIR_HEIGHT_Z).i,2);assert.equal(at(13,start+10).i,1);
+  assert.equal(at(.5,start+53).i,3);
+  const center=ms=>spanAt(slide,ms).reduce((a,b)=>a+b)/2;
+  assert.equal(at(center(cut),cut).j,1);
+  assert.equal(at(center(cut+125),cut+125).p,slide);
+  assert.equal(hitTest3D(scene,g.centerX,g.sliderTopY),undefined);
+  assert.equal(scene.hazards.length,1);
+  const pts=sampleRibbon3D(g,slide,start+100,200);
+  assert.equal(pts[0].ms,start+100+P_MIN*200);assert.equal(pts.at(-1).ms,start+100+P_MAX*200);
+  assert.ok(pts.every((v,i)=>!i||v.ms-pts[i-1].ms<=8.000001));
+});
+test('stage: marquee intersects visible heads, unions ordered IDs and ignores jitter',async()=>{
+  const m=await fixture(),g=createStage3DGeometry(960,640);
+  const scene=stageScene(g,m.doc.notes[0].ms,400,m.activeNotes,m.doc.notes);
+  const a=scene.heads.at(-1);
+  const box={x:a.xL,y:a.y,u:a.xR,v:a.bottom,keep:[4,0,4]};
+  assert.deepEqual(selectInMarquee3D(scene,box),[0,4]);
+  assert.deepEqual(selectInMarquee3D(scene,{...box,keep:[],u:box.x+2,v:box.y}),[]);
+  assert.deepEqual(selectInMarquee3D(scene,{x:0,y:0,u:960,v:640}),[0,1,2,3]);
+});
+test('stage: three views preserve playhead, selection, edits, anchor and preferences',async t=>{
+  const m=await fixture(),{chart,s,controls}=mountMulti(t,m);
+  s.synth=synth(m);s.anchor='w';s.playing=true;s.doc.notes[0].comment='保留';
+  const {doc,selected,now}=s;
+  for(const mode of ['multi','single','stage3d','multi']){
+    chart.setMode(mode);chart.draw();
+    assert.equal(s.doc,doc);assert.equal(s.selected,selected);assert.equal(s.now,now);
+    assert.equal(s.anchor,'w');assert.equal(doc.notes[0].comment,'保留');assert.equal(s.playing,true);
+    assert.equal(controls['#hiSpeedBar'].hidden,mode!=='stage3d');
+    assert.equal(controls['#overlayLabel'].hidden,mode==='stage3d');
+  }
+  saveViewState({...s.view,viewMode:'stage3d',hiSpeed:22,volume:-1,muted:true,audioOffsetMs:-900});
+  const v=loadViewState();
+  assert.deepEqual([v.viewMode,v.hiSpeed,v.volume,v.muted,v.audioOffsetMs],['stage3d',14,0,true,-500]);
+  saveViewState(DEFAULT_VIEW_STATE);
+});
+test('presets: cloned labels, preserved metadata and relay times, one undo per paste',async()=>{
+  const m=await fixture(),notes=m.doc.notes;
+  label(notes[0],'R');notes[0].comment='sample';notes[0].crossIntent='R_over_L';
+  notes[0].airAction={motion:'raise',peakCm:15,dir:'up',targetX:4};
+  splitRelay(notes[4],notes[4].ms+50);
+  const before=structuredClone(notes),undo=[];
+  const api={snapshot:ids=>({ids,notes:ids.map(i=>structuredClone(notes[i]))}),commit:a=>undo.push(a),
+    mark:n=>Object.assign(n,{verified:true,source:'human_edited',ambiguous:false})};
+  const preset=copyPreset(notes[0]),stroke=presetStroke(m,api,preset);
+  for(const i of [1,2,4,1])stroke.touch(i);
+  stroke.finish();assert.equal(undo.length,1);
+  assert.deepEqual(undo[0].ids,[1,2,4]);
+  for(const i of [1,2,4]){
+    assert.deepEqual(copyPreset(notes[i]),preset);assert.equal(notes[i].ms,before[i].ms);
+    assert.equal(notes[i].comment,before[i].comment);assert.equal(notes[i].gestureGroupId,before[i].gestureGroupId);
+    assert.notEqual(notes[i].airAction,preset.airAction);assert.notEqual(notes[i].fingers,preset.fingers);
+  }
+  validateLabelDocument(m.doc,m.parsed);
+  for(const n of undo.pop().notes)notes[n.eventIndex]=n;
+  assert.deepEqual(notes,before);
+  presetStroke(m,api,null).finish();assert.equal(undo.length,0);
+});
+for(const mode of ['multi','single','stage3d'])test('Ctrl toggle vs one interpolated brush stroke in '+mode,async t=>{
+  const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 1-2\ntap 96 6-7\ntap 96 11-12\ntap 288 10-11'});
+  const {s,el,commits}=mountMulti(t,m);
+  const api={pause(){},select:ids=>{s.selected=new Set(ids)},mark:n=>{n.verified=true},
+    snapshot:ids=>({ids,notes:ids.map(i=>structuredClone(s.doc.notes[i]))}),commit:v=>commits.push(v)};
+  const chart=chartCanvas(el,s,api);chart.setMode(mode);chart.draw();
+  const L=computeLayout(buildColumns(s.pc,4,s.doc.chart.durationMs),viewport,fit);
+  const point=lane=>{
+    const {x,y}=mode==='multi'?L.msToPoint(s.now,lane):mode==='stage3d'?createStage3DGeometry(el.clientWidth,el.clientHeight).project(lane,0):
+      {x:49+lane*(el.clientWidth-68)/16,y:el.clientHeight*.82};
+    return {button:0,offsetX:x,offsetY:y,ctrlKey:true};
+  };
+  el.onpointerdown(point(7));el.onpointerup();assert.deepEqual([...s.selected],[0,1]);
+  el.onpointerdown(point(7));el.onpointerup();assert.deepEqual([...s.selected],[0]);
+  label(s.doc.notes[3],'R');s.brush=copyPreset(s.doc.notes[3]);
+  el.onpointerdown(point(2));el.onpointermove(point(12));el.onpointerup();
+  assert.equal(commits.length,1);assert.deepEqual(commits[0].ids,[0,1,2]);
+  for(const i of [0,1,2])assert.deepEqual(copyPreset(s.doc.notes[i]),s.brush);
+  assert.deepEqual([...s.selected],[0]);
+});
+
+function studioHtml(){
+  const rows=[{id:6,d:3,t:'カタカナ ["]',ar:'nora2r',ds:'デザイナー',lv:'13+',b:13.4,aliases:['音遊び']},
+    {id:710,d:3,t:'Solstånd',lv:'13',ar:'Rigel',b:13.1,wo:98},{id:90001,d:4,t:'自制谱',b:14.7}];
+  return '<script id="animator-boot-data" type="application/json">{"catalogIndex":'+JSON.stringify(rows)+
+    ',"discarded":invalid}</script>for(const [id,lv,b,c] of [[6,"9+",9.5,444]]){}';
+}
+test('Studio sliced arrays, escaped strings, EXP metadata and exact or legacy saves',()=>{
+  const rows=extractStudioCatalogFromHtml(studioHtml());
+  assert.equal(rows.length,4);
+  assert.equal(rows[0].lv,'13+');assert.equal(rows[2].lv,'14+');
+  assert.equal(rows[3].artist,'nora2r');assert.equal(rows[3].title,rows[0].title);
+  for(const bad of ['',null,studioHtml().split('</script>')[0],studioHtml().replace('[[6','[[xx')])
+    assert.equal(extractStudioCatalogFromHtml(bad),null);
+  const legacy={chartKey:'raw-6-3-abc',songId:6,diff:3,stats:{verifiedRatio:.6}};
+  const items=mergeCatalog(catalog.tracks,rows,[legacy,{...legacy,chartKey:'710-3',songId:710},
+    {...legacy,chartKey:'raw-710-3-old',songId:710}]);
+  assert.equal(items.length,20);
+  const builtin=items.find(t=>t.id===710);
+  assert.equal(builtin.catalogSource,'builtin');assert.equal(builtin.artist,'Rigel');assert.equal(builtin.weOrigin,98);
+  assert.equal(builtin.base,13.1);assert.equal(builtin.savedChartKey,'710-3');assert.ok(builtin.geometry&&builtin.n);
+  assert.equal(items.find(t=>t.chartKey==='6-3').savedChartKey,legacy.chartKey);
+  assert.equal(filterAndSortCatalog(items,{source:'builtin'}).length,17);
+  for(const query of ['６ かたかな','nora2r 13','音遊び','でざいなー','6-3']){
+    assert.deepEqual(filterAndSortCatalog(items,{source:'saved',query,diff:3,level:'13+'}).map(t=>t.chartKey),['6-3']);
+  }
+});
+test('catalog: every level chip, exact plus ranks, multi-key sorts and missing constants',()=>{
+  const levels=['7','7+','8','8+','9','9+',...LEVEL_CHIPS.slice(2)];
+  assert.equal(levelRank('bad'),-1);assert.equal(levelRank('15+'),155);
+  for(const chip of LEVEL_CHIPS){
+    const matches=levels.filter(lv=>matchesLevel(lv,chip));
+    assert.deepEqual(matches,!chip?levels:chip==='<=9+'?levels.slice(0,6):[chip]);
+  }
+  const items=[{id:4,lv:'13+',base:13.4},{id:3,lv:'13',base:13.5,saved:{verifiedRatio:.8}},
+    {id:1,lv:'13+',base:13.6,saved:{verifiedRatio:.4}},{id:2,lv:'13',base:null}];
+  for(const [sort,ids] of Object.entries({id_asc:[1,2,3,4],lv_desc:[1,4,3,2],lv_asc:[3,2,4,1],
+    base_desc:[1,3,4,2],base_asc:[4,3,1,2],saved_first:[3,1,2,4]}))
+    assert.deepEqual(filterAndSortCatalog(items,{sort}).map(t=>t.id),ids);
+});
+test('audio: damped tracking, hard re-lock, silent fallback and signed offsets',()=>{
+  const audio={duration:10,readyState:4,paused:false,seeking:false,currentTime:1};
+  const step=(time,opts={},media={})=>stepAudioClock({currentMs:1000,durationMs:3000},
+    {elapsedMs:30,hasSource:true,audio:{...audio,currentTime:time,...media},...opts});
+  assert.ok(Math.abs(step(1.025)-(1025+5*Math.exp(-30/48)))<1e-6);
+  assert.ok(Math.abs(step(1.005)-1017)<1e-6);assert.equal(step(1.2),1200);assert.equal(step(.8),800);
+  assert.equal(step(1.13,{offsetMs:100}),1030);assert.equal(step(.93,{offsetMs:-100}),1030);
+  for(const flags of [{paused:true},{seeking:true},{readyState:1},{duration:.85}])assert.equal(step(2,{},flags),1030);
+  assert.equal(step(2,{muted:true,rate:.75}),1022.5);assert.equal(step(2,{hasSource:false,rate:.5}),1015);
+  assert.equal(step(2,{offsetMs:-1200}),1030);assert.equal(step(2,{elapsedMs:5000,muted:true}),3000);
+});
+test('Studio integration: single flight, raw prefill round trip, probes, HEAD, partial and offline',async t=>{
+  let pulls=0,heads=0;
+  const upstream=createServer((req,res)=>{
+    if(req.url==='/'){pulls++;return res.end(studioHtml())}
+    if(req.url==='/api/raw/6')return res.end('&title=Test\n&artist=nora2r\n&we_origin=710\n&chart_2=\ntap 0 0-3\n&chart_3=\n'+tiny);
+    if(req.url==='/api/music/710'){
+      if(req.method==='HEAD')heads++;
+      const range=req.headers.range;
+      if(range&&range!=='bytes=0-3'){res.writeHead(416,{'Content-Range':'bytes */8'});return res.end()}
+      res.writeHead(range?206:200,{'Accept-Ranges':'bytes','Content-Length':range?4:8,
+        'Content-Type':'audio/mpeg',...(range?{'Content-Range':'bytes 0-3/8'}:{})});
+      return res.end(range?'abcd':'abcdefgh');
+    }
+    res.writeHead(404);res.end();
+  });
+  upstream.listen(0,'127.0.0.1');await once(upstream,'listening');
+  const dir=mkdtempSync(join(tmpdir(),'label-studio-'));
+  const child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,'--studio-origin','http://127.0.0.1:'+upstream.address().port],
+    {silent:true,windowsHide:true});
+  t.after(async()=>{
+    if(upstream.listening)upstream.close();
+    if(child.connected){const exit=once(child,'exit');child.send('close');await exit}
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const [{port}]=await once(child,'message'),get=(p,opts)=>fetch('http://127.0.0.1:'+port+'/api/'+p,opts);
+  async function json(p,opts){
+    const r=await get(p,opts),data=await r.json();assert.equal(r.status,200,JSON.stringify(data.error));return data;
+  }
+  const [a,b]=await Promise.all([json('catalog'),json('catalog')]);
+  assert.equal(pulls,1);assert.equal(a.studioCatalog.available,true);assert.equal(b.tracks.length,20);
+  const input=await json('chart/studio/6/3');
+  assert.equal(input.sourceKind,'studio');assert.equal(input.chartKey,'6-3');assert.equal(input.weOrigin,710);
+  assert.equal(input.chartText,tiny);assert.equal(input.lv,'13+');
+  const {doc}=await prefill(input);label(doc.notes[0]);
+  await json('labels/6-3',{method:'PUT',body:JSON.stringify(doc)});
+  assert.equal((await json('labels/6-3')).chartText,tiny);
+  assert.equal((await json('labels/6-3/export-jsonl',{method:'POST'})).lines,doc.notes.length+1);
+  assert.equal((await json('catalog')).tracks.find(t=>t.chartKey==='6-3').saved.verifiedCount,1);
+  for(const path of ['chart/studio/7/3','chart/studio/6/5','studio/music-info/1234567'])assert.equal((await get(path)).status,404);
+  for(let i=0;i<2;i++)assert.equal((await json('studio/music-info/710')).available,true);
+  assert.equal(heads,1);assert.equal((await json('studio/music-info/7')).reason,'not_found');
+  const h=await get('studio/music/710',{method:'HEAD'});
+  assert.equal(h.status,200);assert.equal(await h.text(),'');assert.equal(h.headers.get('content-type'),'audio/mpeg');
+  assert.equal(h.headers.get('content-length'),'8');assert.equal(h.headers.get('accept-ranges'),'bytes');
+  const r=await get('studio/music/710',{headers:{Range:'bytes=0-3'}});
+  assert.equal(r.status,206);assert.equal(r.headers.get('content-range'),'bytes 0-3/8');assert.equal(await r.text(),'abcd');
+  assert.equal((await get('studio/music/710',{headers:{Range:'bytes=9-10'}})).status,416);
+  assert.equal((await get('studio/music/7')).status,404);
+  await new Promise(resolve=>upstream.close(resolve));
+  const offline=await json('catalog');assert.equal(offline.studioCatalog.available,false);assert.equal(offline.tracks.length,17);
+  assert.equal((await json('studio/music-info/8')).reason,'offline');
+  assert.equal((await get('chart/studio/6/3')).status,503);
+});

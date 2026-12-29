@@ -1,0 +1,205 @@
+import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified} from '../core/schema.mjs';
+import {airDefaults} from '../core/prefill.mjs';
+
+export function setHand(n,h){
+  const old=n.fingers;
+  n.hand=h;
+  n.fingers=sortFingers(sides(h).flatMap(side=>{
+    const own=old.filter(f=>f[0]===side);
+    return own.length?own:old.map(f=>side+f[1]);
+  }));
+  delete n.primaryFinger;
+}
+export function flip(n){
+  n.hand=n.hand==='BOTH'?'BOTH':n.hand==='L'?'R':'L';
+  n.fingers=sortFingers(n.fingers.map(f=>(f[0]==='L'?'R':'L')+f[1]));
+  if(n.crossIntent?.includes('over'))n.crossIntent=n.crossIntent==='L_over_R'?'R_over_L':'L_over_R';
+  delete n.primaryFinger;
+  n.slideRelays?.forEach(flip);
+}
+function finger(n,f,multiple){
+  let a=multiple?[...n.fingers]:[];
+  if(a.includes(f))a=a.filter(x=>x!==f);else a.push(f);
+  if(!a.length)return;
+  n.fingers=sortFingers(a);
+  n.hand=new Set(a.map(x=>x[0])).size===2?'BOTH':a[0][0];
+  delete n.primaryFinger;
+}
+export function chooseTechnique(n,key){
+  const sub=({j:'join',p:'palm',s:n.kind==='flick'?'flick':sustained(n)?'glide':'sweep',
+    r:n.isEx?'rub_ex':'rub_protect',f:'press',a:airborne(n)?n.kind==='air'?'air_wave':'air_hold':'cloth'})[key]??key;
+  n.primitive=primitives.find(k=>Object.hasOwn(gestures[k],sub));n.subPrimitive=sub;
+  const ids=({join:'23',palm:'2345',beat:'234',flick:'23',glide:'23',sweep:'23',brush:'23',
+    rub_ex:'23',rub_protect:'23',rub_sustain:'2345',cloth:'2345'})[sub];
+  if(ids)n.fingers=sides(n.hand).flatMap(h=>[...ids].map(i=>h+i));
+  if(sub==='press')n.fingers=sides(n.hand).map(h=>n.fingers.find(f=>f[0]===h)??h+'2');
+  delete n.primaryFinger;
+  if(n.primitive==='CLOTH_AIR'){
+    n.airAction??=airDefaults(n);
+    n.airAction.motion=({air_wave:n.airDir?.startsWith('down')?'lower':'raise',air_hold:'hold',air_dip:'dip',cloth:'raise'})[sub];
+  }else if(!airborne(n))n.airAction=null;
+}
+export function syncFirst(n){
+  if(n.slideRelays.length)for(const k of ['hand','fingers','row','primitive','subPrimitive'])n.slideRelays[0][k]=structuredClone(n[k]);
+}
+export function command(s,api,key,shift=false){
+  const list=[...s.selected].map(i=>s.doc.notes[i]);
+  if(!list.length)return;
+  const all=list.every(verified),amb=list.every(n=>n.ambiguous),group=shift?null:'g_'+crypto.randomUUID();
+  api.edit(n=>{
+    if(key==='reset'){
+      for(const k of fields)n[k]=structuredClone(n.solverBaseline[k]??(k==='slideRelays'?[]:null));
+      Object.assign(n,{verified:false,ambiguous:false,source:'solver_prefill',comment:''});delete n.primaryFinger;
+    }else if(key==='v')api.confirmNote(n,!all);
+    else if(key==='m'){n.ambiguous=!amb;if(n.ambiguous)n.verified=false}
+    else if(key==='g')n.gestureGroupId=group;
+    else if(key==='x')flip(n);
+    else if(['q','w','b'].includes(key)){
+      const h=({q:'L',w:'R',b:'BOTH'})[key];setHand(n,h);
+      for(const seg of n.slideRelays)setHand(seg,h);
+    }else if(['u','d'].includes(key)){
+      const row=key==='u'?'upper':'lower';n.row=n.row===row?'auto':row;
+      n.slideRelays.forEach(a=>a.row=n.row);
+    }else if(/^[1-5]$/.test(key)){
+      const h=n.hand==='R'?'R':'L';
+      if(!shift&&n.hand==='BOTH'){n.fingers=['L'+key,'R'+key];delete n.primaryFinger}
+      else finger(n,h+key,shift);
+    }else{
+      chooseTechnique(n,key);
+      for(const a of n.slideRelays){
+        const temp={...n,hand:a.hand,fingers:a.fingers,airAction:null};
+        chooseTechnique(temp,n.subPrimitive);
+        Object.assign(a,{primitive:n.primitive,subPrimitive:n.subPrimitive,fingers:temp.fingers});
+      }
+    }
+  },!['v','m','reset'].includes(key));
+}
+function node(tag,parent,text,cls){
+  const n=document.createElement(tag);if(cls)n.className=cls;
+  if(text!=null)n.textContent=text;parent.append(n);return n;
+}
+function button(parent,text,fn,active=false,cls=''){
+  const b=node('button',parent,text,cls);b.classList.toggle('active',active);b.onclick=fn;return b;
+}
+function select(parent,options,value,fn,title){
+  const el=node('select',parent);
+  for(const [v,label] of Object.entries(options))el.add(new Option(label,v));
+  el.value=value;el.title=title;el.onchange=()=>{fn(el.value);el.blur()};return el;
+}
+function input(parent,title,value,fn,lo,hi,step=.01){
+  const el=node('input',parent);el.title=el.placeholder=title;
+  el.type=lo==null?'text':'number';
+  if(lo!=null){el.min=lo;el.max=hi;el.step=step}
+  el.value=value??'';
+  el.onchange=()=>{
+    if(lo==null)fn(el.value);
+    else if(!el.value)fn(null);
+    else fn(Math.max(lo,Math.min(hi,Number(el.value))));
+  };
+  return el;
+}
+export function inspector(el,s,api){
+  const run=(key,shift=false)=>command(s,api,key,shift);
+  return ()=>{
+    if(!s.doc)return;
+    const scroll=el.scrollTop;el.replaceChildren();
+    const row=label=>{const r=node('div',el,null,'row');if(label)node('small',r,label);return r};
+    const anchor=[...s.doc.wristAnchors.L,...s.doc.wristAnchors.R].find(a=>a.id===s.anchor);
+    if(anchor){
+      const h=s.doc.wristAnchors.L.includes(anchor)?'L':'R';
+      let r=row();node('strong',r,h+' 手腕锚点 · '+anchor.ms.toFixed(1)+' ms','grow '+h);
+      button(r,'删除 Delete',()=>api.remove());button(r,'返回音符',()=>{s.anchor=null;api.inspect()});
+      for(const [key,label,limit] of [['ms','时间 ms',s.doc.chart.durationMs],['x','横向 x',16],['zCm','掌高 cm',40],['deckV','深度 V',1]]){
+        r=row(label);input(r,label,+anchor[key].toFixed(4),v=>api.editAnchors(()=>{
+          if(v!=null&&(key!=='ms'||!s.doc.wristAnchors[h].some(b=>b!==anchor&&b.ms===v)))anchor[key]=v;
+          anchor.verified=true;s.doc.wristAnchors[h].sort((a,b)=>a.ms-b.ms);
+        }),0,limit);
+      }
+      r=row('插值');select(r,{pchip:'PCHIP',linear:'线性',hold:'保持'},anchor.interp,v=>api.editAnchors(()=>anchor.interp=v),'插值方式');
+      input(r,'路径组 ID',anchor.groupId,v=>api.editAnchors(()=>anchor.groupId=v||null));
+      input(row('备注'),'锚点备注',anchor.comment,v=>api.editAnchors(()=>anchor.comment=v));
+      button(row(),anchor.verified?'✓ 已核验':'核验锚点',()=>api.editAnchors(()=>anchor.verified=!anchor.verified),anchor.verified);
+      node('small',el,'拖动锚点编辑 · Shift 锁时间 · Alt 锁数值 · 右键删除');return;
+    }
+    const list=[...s.selected].map(i=>s.doc.notes[i]),n=list[0];
+    let r=row();
+    const title=node('strong',r,!n?'选择谱面上的音符':list.length>1?'批量编辑 · 已选 '+list.length+' 音符':
+      n.kind.toUpperCase()+'  #'+n.eventIndex+'  ·  '+n.ms.toFixed(1)+' ms  ·  M'+(n.measureIndex+1),'grow');
+    title.title=title.textContent;
+    if(!n){node('small',el,'单击选中，Ctrl 加减选，Shift 连选，拖动空白处框选。按 N 定位下个未核验音符。');return}
+    const same=k=>list.every(a=>JSON.stringify(a[k])===JSON.stringify(n[k]));
+    if(!['hand','subPrimitive','row','fingers','crossIntent','contactX'].every(same))node('span',r,'混合','mixed');
+    node('small',r,n.ambiguous?'？模糊':verified(n)?'✓ 已核验':'待核验');
+    r=row('手别');
+    for(const [h,k,t] of [['L','q','L 左手 Q'],['R','w','R 右手 W'],['BOTH','b','双手 B']])
+      button(r,t,()=>run(k),same('hand')&&n.hand===h,h);
+    button(r,'互换 X',()=>run('x'));
+    r=row('原语');
+    ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
+    r=row('细分');
+    for(const [sub,label] of Object.entries(gestures[n.primitive]))button(r,label+(sub==='palm'?' P':''),()=>run(sub),same('subPrimitive')&&n.subPrimitive===sub);
+    for(const h of ['L','R']){
+      r=row(h==='L'?'左指':'右指');r.classList.add('fingers');
+      for(let i=1;i<=5;i++){
+        const f=h+i,all=list.every(a=>a.fingers.includes(f));
+        const b=button(r,f+' '+ '拇食中无小'[i-1],e=>api.edit(a=>{
+          if(e.shiftKey||a.primitive!=='INDEP_PRESS'||a.fingers.length>1||a.fingers.includes(f)){
+            if(all===a.fingers.includes(f))finger(a,f,true);
+          }else finger(a,f,false);
+        }),all,h);
+        b.title='独立指压单选 · Shift 多选或切换指号';
+      }
+    }
+    r=row('触板');
+    for(const [k,t] of Object.entries({auto:'自动',upper:'上排 U',lower:'下排 D',both:'双排'}))
+      button(r,t,()=>api.edit(a=>{a.row=k;a.slideRelays.forEach(q=>q.row=k)}),same('row')&&n.row===k);
+    node('small',r,'落点 X');input(r,'自动',same('contactX')?n.contactX:'',v=>api.edit(a=>a.contactX=v),0,16);
+    r=row('出张');
+    for(const [k,t] of Object.entries({auto:'自动',none:'正常',L_over_R:'左压右',R_over_L:'右压左'}))
+      button(r,t,()=>api.edit(a=>a.crossIntent=k),same('crossIntent')&&n.crossIntent===k);
+    r=row('动作组');button(r,'合并为一笔 G',()=>run('g'));button(r,'解绑 ⇧G',()=>run('g',true));
+    node('small',r,same('gestureGroupId')?n.gestureGroupId?.slice(0,10)??'未分组':'混合');
+    if(list.some(sustained)){
+      r=row('接力');button(r,'＋ 当前时刻切分换手 H',()=>api.split(s.now));
+      if(list.length===1)n.slideRelays.forEach((seg,j)=>{
+        const r=row();r.classList.add('fine');
+        node('small',r,Math.round(seg.startMs)+'–'+Math.round(seg.endMs)+' ms');
+        const change=fn=>api.edit(a=>{
+          fn(a.slideRelays[j],a.slideRelays);
+          a.hand=a.slideRelays[0].hand;a.fingers=[...a.slideRelays[0].fingers];delete a.primaryFinger;
+          if(a.slideRelays.length===1)a.slideRelays=[];
+        });
+        select(r,{L:'L',R:'R',BOTH:'双'},seg.hand,h=>change(q=>setHand(q,h)),'接力手');
+        input(r,'指号 L2 L3',seg.fingers.join(' '),v=>{
+          const f=sortFingers(v.toUpperCase().match(/[LR][1-5]/g)??[]);
+          if(!f.length)return api.inspect();
+          change(q=>{q.fingers=f;q.hand=new Set(f.map(x=>x[0])).size===2?'BOTH':f[0][0]});
+        });
+        if(j)select(r,{overlap_relay:'重叠',jump_relay:'跳换',both_hold:'双按'},seg.handoffMode,v=>change(q=>q.handoffMode=v),'交接方式');
+        else node('small',r,'首段');
+        button(r,'×',()=>change((q,a)=>{
+          if(j)a[j-1].endMs=q.endMs;else if(a[1]){a[1].startMs=q.startMs;a[1].handoffMode=null}
+          if(a.length>1)a.splice(j,1);
+        }));
+      });
+    }
+    if(list.some(a=>a.airAction)){
+      const a=list.find(a=>a.airAction).airAction;
+      const change=(k,v)=>api.edit(n=>{
+        if(!n.airAction)return false;
+        n.airAction[k]=v;
+        if(k==='motion'&&n.primitive==='CLOTH_AIR')n.subPrimitive=v==='dip'?'air_dip':v==='hold'?'air_hold':airborne(n)?'air_wave':'cloth';
+      });
+      r=row('AIR');
+      select(r,{raise:'上抬',hold:'滞空',lower:'下落',wave:'挥击',dip:'短落弹回'},a.motion==='air_dip'?'dip':a.motion,v=>change('motion',v),'动作');
+      select(r,{up:'↑',down:'↓',upleft:'↖',upright:'↗',downleft:'↙',downright:'↘'},a.dir,v=>change('dir',v),'方向');
+      node('small',r,'峰 cm');input(r,'峰值',a.peakCm,v=>change('peakCm',v??17.25),0,40);
+      node('small',r,'目标 X');input(r,'自动',a.targetX,v=>change('targetX',v),0,16);
+    }
+    r=row();button(r,list.every(verified)?'取消核验 V':'✓ 已核验 V',()=>run('v'),list.every(verified));
+    button(r,'? 模糊跳过 M',()=>run('m'),list.every(a=>a.ambiguous));button(r,'重置为预填',()=>run('reset'));
+    r=row();input(r,'备注',same('comment')?n.comment:'',v=>api.edit(a=>a.comment=v));
+    const b=n.solverBaseline;node('small',r,'预填 '+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));
+    el.scrollTop=scroll;
+  };
+}
