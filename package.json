@@ -1,0 +1,14 @@
+{
+  "name": "deepchuni-motion",
+  "version": "3.18.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild web/entry.mjs --bundle --format=iife --target=es2022 --outfile=motion.js --charset=utf8",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

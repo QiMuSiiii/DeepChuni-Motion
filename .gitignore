@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+*.log
+.env*
+*.pt
+*.bin
+*.onnx
+*.zip
+output/
+.DS_Store
+Thumbs.db

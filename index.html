@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>DeepChuni · 双手动作分析</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="data/catalog.js"></script>
+  <script defer src="motion.js"></script>
+  <script defer src="visual.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap row">
+      <svg class="logo" viewBox="0 0 38 38" fill="none" stroke-width="3.5" stroke-linecap="round" aria-hidden="true">
+        <path stroke="#53e3d4" d="M4 26V12Q4 6 10 6H23Q34 6 34 17"/>
+        <path stroke="#a99aff" d="M4 32H22Q34 32 34 21"/>
+        <path stroke="#eef6ff" d="M11 23L16 14L21 23L26 14"/>
+      </svg>
+      <b class="brand">DeepChuni</b><span class="subtitle">双手动作分析</span>
+      <span class="spacer"></span><span class="offline">本地分析</span>
+      <button id="guide" class="quiet">读图说明</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <form id="library" class="panel">
+      <label>检索曲名<input type="search" id="query" placeholder="输入曲名或编号" autocomplete="off"></label>
+      <label>难度<select id="diff"><option value="">全部</option><option value="2">EXP</option><option value="3">MAS</option><option value="4">ULT</option></select></label>
+      <label>谱面目录 <span id="count"></span><select id="catalog" required></select></label>
+      <label>规划视野<select id="mode"><option value="full">完整谱面</option><option value="lookahead">有限 · 650 ms</option></select></label>
+      <button id="load" class="primary" disabled>载入动作</button>
+    </form>
+    <div class="row title">
+      <div class="heading">
+        <h1 id="title">选择谱面以查看动作</h1>
+        <div id="status" role="status">正在检查本地目录…</div>
+      </div>
+      <button id="source" disabled title="在新窗口打开落雪查分器，音乐由原站提供">落雪谱面预览 <span aria-hidden="true">↗</span></button>
+    </div>
+    <fieldset id="analysis" disabled>
+      <legend class="sr">动作数据与时间控制</legend>
+      <section class="panel transport" aria-label="时间导航">
+        <div class="row controls">
+          <button id="prev" title="上一组音符" aria-label="上一组音符">Ⅰ‹</button>
+          <button id="back" title="上一帧" aria-label="上一帧">−1 帧</button>
+          <button id="play" class="primary">播放</button>
+          <button id="forward" title="下一帧" aria-label="下一帧">+1 帧</button>
+          <button id="next" title="下一组音符" aria-label="下一组音符">›Ⅰ</button>
+          <select id="speed" aria-label="查看速度"><option>0.1×</option><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>2×</option></select>
+          <span class="time"><strong id="clock">00:00.000</strong> / <span id="duration">--:--.---</span></span>
+          <label class="jump"><input id="ms" type="number" min="0" step="any" placeholder="毫秒" aria-label="定位到毫秒"> ms</label>
+          <button id="go">定位</button>
+        </div>
+        <div class="overview">
+          <canvas id="density" aria-hidden="true"></canvas>
+          <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="全曲时间轴，背景为音符起点密度">
+        </div>
+      </section>
+      <div class="grid">
+        <section class="panel chart">
+          <div class="row">
+            <h2>双手轨迹</h2>
+            <span class="spacer"></span>
+            <label class="toggle"><input type="checkbox" checked id="tips"> 指尖</label>
+            <select id="span" aria-label="时间窗宽度"><option value="500">0.5 s</option><option value="1000">1 s</option><option value="2000" selected>2 s</option><option value="4000">4 s</option></select>
+          </div>
+          <canvas id="tracks" role="img" aria-label="双腕和十指横向坐标、双掌高度、左右手六束红外遮挡随时间的变化。点击曲线区域定位。"></canvas>
+          <div class="legend row"><span class="left">● 左手</span><span class="right">● 右手</span><span>粗线为腕位，细线为指尖</span><span class="spacer"></span><span>点击定位</span></div>
+        </section>
+        <section class="panel snapshot">
+          <div class="row"><h2>当前姿态</h2><span id="cross">—</span></div>
+          <div id="hands"></div>
+          <div class="legend">点指名可单独查看该指轨迹，再点恢复。实心表示触板，下划线表示保持。光束从左到右由低到高，箭头表示 AIR 方向。</div>
+        </section>
+      </div>
+      <section class="panel deck">
+        <div class="row"><h2>触板分区</h2><span id="zones">— / 32</span><span class="spacer"></span><span class="legend">俯视投影 · 下排靠近身体</span></div>
+        <canvas id="board" role="img" aria-label="两排各十六列，显示手腕、指节和触板指尖的俯视投影"></canvas>
+      </section>
+    </fieldset>
+    <footer class="row"><span>DeepChuni　/　独立动作研究</span><span class="spacer"></span><span>本地数据 · 静音 · 无计分</span></footer>
+  </main>
+  <dialog id="help" aria-labelledby="helpTitle">
+    <form method="dialog"><button>关闭</button></form>
+    <h2 id="helpTitle">读图说明</h2>
+    <p>选择谱面和规划视野后点击「载入动作」。有限视野指规划时能预见的时长，图表窗口只改变观察范围。切换视野并重新载入同一张谱时保留时间位置。</p>
+    <p>时间轴柱高表示每个时间段内的音符起点数。左右两端的按钮跳到上一组或下一组起点。空格播放或暂停，方向键每次移动 1/120 秒。输入毫秒后按回车可精确定位。</p>
+    <p>上图纵轴为触板横坐标，从左端 0 到右端 16。下图显示掌高，单位为厘米。竖线标记当前时刻，点击图表可定位。双腕交叉只描述左右腕的横向顺序。</p>
+    <p>掌高下方的 L、R 色带分别记录左右手遮挡的光束，每组由下到上对应第 1 至 6 束。箭头来自姿态数据的 AIR 方向，实际升降看掌高曲线。遮挡不代表得分。</p>
+    <p>触板以指尖实际接触状态着色。圆环是离板指尖，实心点是触板指尖，方块是手腕。两手同区时各占半格。触板列号从 1 开始，第 1 列对应横坐标 0 到 1。</p>
+    <p>仅点击原站按钮会打开外部页面，谱面和音乐均由原站提供。</p>
+  </dialog>
+</body>
+</html>
