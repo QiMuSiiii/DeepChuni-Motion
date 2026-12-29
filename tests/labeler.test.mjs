@@ -338,6 +338,8 @@ test('HTTP integration: isolated IPC server, static whitelist, save and dataset'
   doc.chart.geometrySha256='0'.repeat(64);
   await call(url,'PUT',doc,400);
   assert.equal((await call(url)).chart.geometrySha256,input.geometrySha256);
+  assert.deepEqual(await call('/api/studio/lxns/manifest'),{available:false,source:'none',reason:'disabled'});
+  await call('/api/studio/lxns/assets/chunithm.bin','GET',null,503);
   await call('/api/studio/raw/3','GET',null,503);
   for(const p of ['/api/labels/..%2Fpackage.json','/labeler/../../package.json','/labeler/%2e%2e%5cpackage.json','/data/catalog.js','/web/entry.js']){
     assert.ok([400,403,404].includes((await fetch(base+p)).status));
@@ -656,22 +658,41 @@ test('view preferences: whitelist, clamp, corrupt JSON, disabled storage and 30-
   saveViewState(v);assert.deepEqual(loadViewState(),v);
 });
 
-import {createStage3DGeometry,hiSpeedToApproachMs,AIR_HEIGHT_Z,stageScene,hitTest3D,selectInMarquee3D,
-  sampleRibbon3D,P_MAX,P_MIN} from '../labeler/core/perspective-3d.mjs';
+import {createLxnsStageGeometry as createStage3DGeometry,hiSpeedToApproachMs,AIR_ARROW_Y as AIR_HEIGHT_Z,
+  stageScene,hitTest3D,selectInMarquee3D,sampleRibbon3D,buildScrollModel,hiSpeedToSpeedRow,speedRowToHiSpeed,
+  SPEED_ROWS,hiSpeedToInternalSpeed,heightToWorldY,AIR_HOLD_Y,Z_NEAR,Z_HORIZON,DEPTH_ORIGIN} from '../labeler/core/perspective-3d.mjs';
+import {isEditingText} from '../labeler/ui/view-state.mjs';
+import {adaptPoseForLxnsDeck} from '../labeler/ui/stage3d-canvas.mjs';
+import {buildLxchuContainer} from '../labeler/ui/lxns-runtime.mjs';
+import {extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml} from '../labeler/core/lxns-extract.mjs';
+import {gzipSync} from 'node:zlib';
+import {createHash} from 'node:crypto';
 import {hiSpeedToLookaheadMs} from '../lookahead/hispeed-physics.mjs';
 import {extractStudioCatalogFromHtml,mergeCatalog,LEVEL_CHIPS,filterAndSortCatalog,
   matchesLevel,levelRank} from '../labeler/core/catalog-filter.mjs';
 import {stepAudioClock} from '../labeler/ui/audio-controller.mjs';
 import {copyPreset,presetStroke} from '../labeler/ui/chart-canvas.mjs';
 
-test('stage: inverse on both planes, deck camera and calibrated HiSpeed',()=>{
-  const g=createStage3DGeometry(960,640);
-  for(const lane of [0,4.5,8,15.75,16])for(const p of [-.14,-.1,0,.25,.75,.98,1])for(const z of [0,AIR_HEIGHT_Z]){
-    const q=g.project(lane,p,z),u=g.unproject(q.x,q.y,150,600,z);
-    assert.ok(Math.abs(u.lane-lane)<1e-6&&Math.abs(u.p-p)<1e-6&&Math.abs(u.ms-(150+p*600))<1e-6);
+test('stage: official camera, inverse on all planes and calibrated HiSpeed',()=>{
+  const g=createStage3DGeometry(960,540);
+  const {left,right,y}=g.judgeLine();
+  assert.ok(Math.abs(left-.19454)<1e-5&&Math.abs(right-.80546)<1e-5&&Math.abs(y-.92617)<1e-5);
+  for(const lane of [0,4.5,8,15.75,16])for(const z of [Z_NEAR,-65,-110,-220,-386,Z_HORIZON]){
+    for(const h of [0,AIR_HEIGHT_Z,AIR_HOLD_Y]){
+      const q=g.projectLane(lane,z,h),u=g.unprojectPlane(q.x,q.y,h);
+      assert.ok(Math.abs(u.lane-lane)<1e-12&&Math.abs(u.z-z)<1e-12);
+    }
   }
-  const hand=g.projectDeck(5,.5,4);
-  assert.ok(hand.y<hand.groundY&&hand.scale>1);
+  assert.equal(heightToWorldY({kind:'airhold'}),AIR_HOLD_Y);
+  assert.equal(heightToWorldY({kind:'tap'}),0);
+  assert.equal(SPEED_ROWS.length,62);
+  assert.deepEqual(SPEED_ROWS.slice(-6),[12,14,16,18,20,60]);
+  for(let i=0;i<=56;i++){
+    const h=speedRowToHiSpeed(i);
+    assert.equal(hiSpeedToSpeedRow(h),Math.max(12,Math.min(52,i)));
+    assert.ok(Math.abs(SPEED_ROWS[i]-.8*h)<1e-12);
+  }
+  assert.equal(hiSpeedToInternalSpeed(8),6.4);
   for(const v of [6,8,10]){
     assert.equal(hiSpeedToApproachMs(v),hiSpeedToLookaheadMs(v,{clamp:false}));
     assert.ok(hiSpeedToApproachMs(v)>hiSpeedToApproachMs(v+1));
@@ -687,16 +708,18 @@ test('stage: foreground, AIR, ground, cuts, curved body and deck exclusion',asyn
     kind,l:i<2?12:0,r:i<2?14:1,ms:start+(i<2?10:50+i),endMs:start+60
   }))];
   const scene=stageScene(g,start,500,events,[n,...events.slice(1).map(()=>({slideRelays:[]}))],[{kind:'mine',ms:start,l:4,r:6}]);
-  const at=(lane,ms,z)=>{const q=g.project(lane,(ms-start)/500,z);return hitTest3D(scene,q.x,q.y)};
+  const at=(lane,ms,z)=>{const q=g.projectLane(lane,scene.zAt(ms),z);return hitTest3D(scene,q.x,q.y)};
   assert.equal(at(13,start+10,AIR_HEIGHT_Z).i,2);assert.equal(at(13,start+10).i,1);
   assert.equal(at(.5,start+53).i,3);
   const center=ms=>spanAt(slide,ms).reduce((a,b)=>a+b)/2;
   assert.equal(at(center(cut),cut).j,1);
   assert.equal(at(center(cut+125),cut+125).p,slide);
-  assert.equal(hitTest3D(scene,g.centerX,g.sliderTopY),undefined);
+  assert.equal(hitTest3D(scene,g.width/2,g.height+1),undefined);
   assert.equal(scene.hazards.length,1);
   const pts=sampleRibbon3D(g,slide,start+100,200);
-  assert.equal(pts[0].ms,start+100+P_MIN*200);assert.equal(pts.at(-1).ms,start+100+P_MAX*200);
+  assert.ok(Math.abs(pts[0].z-Z_NEAR)<1e-9&&Math.abs(pts.at(-1).z-Z_HORIZON)<1e-9);
+  const handle=scene.cuts[0],target=g.projectLane(8,scene.zAt(cut+50));
+  assert.ok(Math.abs(scene.unproject(target.x,target.y,handle.worldY).ms-cut-50)<1e-9);
   assert.ok(pts.every((v,i)=>!i||v.ms-pts[i-1].ms<=8.000001));
 });
 test('stage: marquee intersects visible heads, unions ordered IDs and ignores jitter',async()=>{
@@ -707,6 +730,31 @@ test('stage: marquee intersects visible heads, unions ordered IDs and ignores ji
   assert.deepEqual(selectInMarquee3D(scene,box),[0,4]);
   assert.deepEqual(selectInMarquee3D(scene,{...box,keep:[],u:box.x+2,v:box.y}),[]);
   assert.deepEqual(selectInMarquee3D(scene,{x:0,y:0,u:960,v:640}),[0,1,2,3]);
+});
+test('stage: hidden marks retain relay and note hits, drag commits once and speed persists at quarter steps',async t=>{
+  const m=await fixture(),{s,chart,el,controls,commits}=mountMulti(t,m);
+  const n=s.doc.notes[4];
+  s.now=n.ms;
+  splitRelay(n,s.now+130);
+  chart.setMode('stage3d');
+  controls['#stageMarks'].onchange({target:{checked:false}});
+  controls['#hiSpeed'].oninput({target:{value:'8.25'}});
+  assert.equal(loadViewState().stageMarks,false);
+  assert.equal(loadViewState().hiSpeed,8.25);
+  assert.equal(controls['#hiSpeedVal'].textContent,'8.25');
+  const g=createStage3DGeometry(el.clientWidth,el.clientHeight);
+  function point(dt){
+    const [a,b]=spanAt(m.activeNotes[4],s.now+dt);
+    const {x,y}=g.projectLane((a+b)/2,DEPTH_ORIGIN-.09*hiSpeedToInternalSpeed(8.25)*dt);
+    return {button:0,offsetX:x,offsetY:y};
+  }
+  el.onpointerdown(point(130));el.onpointermove(point(180));el.onpointermove(point(210));el.onpointerup();
+  assert.deepEqual([...s.selected],[4]);assert.equal(commits.length,1);
+  assert.ok(Math.abs(n.slideRelays[1].startMs-s.now-210)<1e-8);
+  assert.equal(n.slideRelays[0].endMs,n.slideRelays[1].startMs);
+  el.onpointerdown(point(0));el.onpointerup();
+  assert.deepEqual([...s.selected],[4]);
+  saveViewState(DEFAULT_VIEW_STATE);
 });
 test('stage: three views preserve playhead, selection, edits, anchor and preferences',async t=>{
   const m=await fixture(),{chart,s,controls}=mountMulti(t,m);
@@ -754,7 +802,7 @@ for(const mode of ['multi','single','stage3d'])test('Ctrl toggle vs one interpol
   const chart=chartCanvas(el,s,api);chart.setMode(mode);chart.draw();
   const L=computeLayout(buildColumns(s.pc,4,s.doc.chart.durationMs),viewport,fit);
   const point=lane=>{
-    const {x,y}=mode==='multi'?L.msToPoint(s.now,lane):mode==='stage3d'?createStage3DGeometry(el.clientWidth,el.clientHeight).project(lane,0):
+    const {x,y}=mode==='multi'?L.msToPoint(s.now,lane):mode==='stage3d'?createStage3DGeometry(el.clientWidth,el.clientHeight).projectLane(lane,DEPTH_ORIGIN):
       {x:49+lane*(el.clientWidth-68)/16,y:el.clientHeight*.82};
     return {button:0,offsetX:x,offsetY:y,ctrlKey:true};
   };
@@ -821,7 +869,8 @@ test('Studio integration: single flight, raw prefill round trip, probes, HEAD, p
   let pulls=0,heads=0;
   const upstream=createServer((req,res)=>{
     if(req.url==='/'){pulls++;return res.end(studioHtml())}
-    if(req.url==='/api/raw/6')return res.end('&title=Test\n&artist=nora2r\n&we_origin=710\n&chart_2=\ntap 0 0-3\n&chart_3=\n'+tiny);
+    if(req.url==='/api/jacket/710')return res.end('image');
+    if(req.url==='/api/raw/6')return res.end('&stage=52\n&title=Test\n&artist=nora2r\n&we_origin=710\n&chart_2=\ntap 0 0-3\n&chart_3=\n'+tiny);
     if(req.url==='/api/music/710'){
       if(req.method==='HEAD')heads++;
       const range=req.headers.range;
@@ -848,6 +897,10 @@ test('Studio integration: single flight, raw prefill round trip, probes, HEAD, p
   const [a,b]=await Promise.all([json('catalog'),json('catalog')]);
   assert.equal(pulls,1);assert.equal(a.studioCatalog.available,true);assert.equal(b.tracks.length,20);
   const input=await json('chart/studio/6/3');
+  assert.equal(input.stage,52);
+  const music=await json('studio/music-info/710');
+  assert.equal(music.jacketAvailable,true);assert.equal(music.jacketUrl,'/api/studio/jacket/710');
+  assert.equal((await json('studio/music-info/7')).jacketUrl,null);
   assert.equal(input.sourceKind,'studio');assert.equal(input.chartKey,'6-3');assert.equal(input.weOrigin,710);
   assert.equal(input.chartText,tiny);assert.equal(input.lv,'13+');
   const {doc}=await prefill(input);label(doc.notes[0]);
@@ -869,4 +922,114 @@ test('Studio integration: single flight, raw prefill round trip, probes, HEAD, p
   const offline=await json('catalog');assert.equal(offline.studioCatalog.available,false);assert.equal(offline.tracks.length,17);
   assert.equal((await json('studio/music-info/8')).reason,'offline');
   assert.equal((await get('chart/studio/6/3')).status,503);
+});
+
+test('stage: additive SFL, freeze, layer filtering and DCM inverse',()=>{
+  const speedEvents=[{startMs:20,endMs:80,ratio:2,layer:0},{startMs:40,endMs:60,ratio:.5},
+    {startMs:90,endMs:110,ratio:0},{startMs:0,endMs:1000,ratio:8,layer:1},
+    {startMs:60,endMs:80,ratio:10,isReset:true}];
+  const m=buildScrollModel({speedEvents,scrollEvents:[{startMs:171,endMs:250,ratio:.5}]});
+  assert.equal(m.integrateMs(0,80),130);
+  assert.equal(m.integrateMs(80,0),-130);
+  assert.equal(m.integrateMs(90,109),0);
+  assert.equal(m.dcmAt(171),.5);
+  assert.ok(Math.abs(m.worldZ(0,140,6.4)-(-65-.09*6.4*170*.5))<1e-10);
+  for(const ms of [-30,10,35,40,55,89,90,120,136]){
+    assert.ok(Math.abs(m.msForWorldZ(0,m.worldZ(0,ms,6.4),6.4)-ms)<1e-9);
+  }
+  const fast=buildScrollModel({scrollEvents:[{startMs:51,endMs:1000,ratio:2}]});
+  assert.ok(Math.abs(fast.msForWorldZ(0,fast.worldZ(0,90,5),5)-90)<1e-12);
+});
+test('stage: pose adaptation is immutable, container carries stage, level and original jacket',async()=>{
+  const hand={control:'sweep',fingers:[{control:'fixed_brace',noteId:9},{control:'rub_protect',unit:0}]};
+  const adapted=adaptPoseForLxnsDeck({L:hand,R:hand});
+  assert.equal(adapted.R.control,'stair');
+  assert.deepEqual(adapted.L.fingers.map(f=>[f.control,f.unit]),[['spread',9],['rub',0]]);
+  assert.equal(hand.fingers[0].unit,undefined);
+  const input=await parseRaw({songId:7,chartText:'&stage=52\n&we_origin=4\n&lv_3=15+\n&chart_3=\n'+tiny});
+  const {doc}=await prefill(input);
+  const raw=buildLxchuContainer(doc,input,{music:{7:55}});
+  assert.match(raw,/&stage=52\n&we_origin=4\n&lv_3=15\+\n&chart_3=/);
+  assert.ok(raw.includes(tiny));
+  assert.match(buildLxchuContainer(doc,null,{music:{7:55}}),/&stage=55\n/);
+});
+test('native copy and paste guard includes collapsed text selections, numbers and descendants',()=>{
+  for(const tag of ['input[type=text]','input[type=number]','textarea','select','[contenteditable]']){
+    const target={selectionStart:0,selectionEnd:0,closest:q=>q.split(',').includes(tag.startsWith('input')?'input':tag)};
+    assert.ok(isEditingText(target));
+  }
+  assert.ok(isEditingText({isContentEditable:true}));
+  assert.equal(isEditingText({closest:()=>null}),false);
+  assert.equal(isEditingText(null),false);
+});
+
+const sources={lxnsEngine:'const x="a{b}\\\"";',lxnsStage:'stage\\path',lxnsPreview:'预览',handRenderer:'hands'};
+const handUi='export function studioHandSource(raw){return raw+"-joined"}';
+const packHtml=(modules=sources,base64=gzipSync('timing').toString('base64'))=>studioHtml().replace(
+  '"discarded":invalid',JSON.stringify({moduleSources:modules,embeddedLxnsAssets:{
+    'judge-timing.bin':{mime:'application/octet-stream',gzip:true,base64},
+    'effects/resources.json':{mime:'application/json',base64:'e30='}
+  }}).slice(1,-1));
+test('LXNS slice extraction confines keys to BOOT maps and decodes only the requested entry',()=>{
+  const html=packHtml();
+  assert.deepEqual(extractStudioModulesFromHtml(html),sources);
+  assert.equal(extractEmbeddedAssetFromHtml(html,'judge-timing.bin').buffer.toString(),'timing');
+  assert.equal(extractEmbeddedAssetFromHtml(html,'effects/resources.json').buffer.toString(),'{}');
+  assert.equal(extractEmbeddedAssetFromHtml(packHtml(sources,'YWJj'),'judge-timing.bin'),null);
+  assert.equal(extractEmbeddedAssetFromHtml(html,'nope'),null);
+  for(const bad of [null,'',html.split('</script>')[0],packHtml({...sources,lxnsStage:null}),
+    packHtml({lxnsEngine:'only'}),html.replace('"hands"','"unterminated')]){
+    assert.equal(extractStudioModulesFromHtml(bad),null);
+  }
+});
+test('LXNS proxy: single boot, module identity, patch, asset fallback and disk-only restart',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'label-lxns-'));
+  let pulls=0,child;
+  const upstream=createServer((req,res)=>{
+    assert.ok(['GET','HEAD'].includes(req.method));
+    if(req.url==='/'){pulls++;return res.end(packHtml())}
+    if(req.url==='/studio-v2/hand-ui.mjs')return res.end(handUi);
+    if(req.url==='/lxns-assets/stages/stages.json')return res.end('{}');
+    if(req.url==='/lxns-assets/chunithm.bin'){res.setHeader('Content-Length',5);return res.end('notes')}
+    res.writeHead(404);res.end();
+  });
+  upstream.listen(0,'127.0.0.1');await once(upstream,'listening');
+  const stop=async()=>{if(child?.connected){const done=once(child,'exit');child.send('close');await done}};
+  t.after(async()=>{if(upstream.listening)upstream.close();await stop();rmSync(dir,{recursive:true,force:true})});
+  async function start(...flags){
+    child=fork('tools/labeler-server.mjs',['--port',testPort,'--out-dir',dir,...flags],{silent:true,windowsHide:true});
+    const [{port}]=await once(child,'message');
+    return 'http://127.0.0.1:'+port+'/api/studio/lxns/';
+  }
+  let base=await start('--studio-origin','http://127.0.0.1:'+upstream.address().port);
+  const get=(rel,opts)=>fetch(base+rel,opts),hash=s=>createHash('sha256').update(s).digest('hex');
+  const [r,cat]=await Promise.all([get('manifest'),get('../../catalog')]);
+  assert.equal(cat.status,200);assert.equal(r.status,200);assert.equal(pulls,1);
+  const info=await r.json();
+  assert.equal(info.available,true);assert.equal(info.stagesAvailable,true);
+  assert.equal(info.source,'studio');
+  for(const [key,value] of Object.entries({...sources,handUi})){
+    const mod=await get('module/'+key+'.mjs?raw=1');
+    assert.equal(await mod.text(),value);assert.equal(mod.headers.get('x-lxns-sha256'),hash(value));
+    const m=info.modules[key];assert.equal(m.rawSha256??m.sha256,hash(value));assert.equal(m.bytes,Buffer.byteLength(value));
+  }
+  assert.equal(await (await get('module/handRenderer.mjs')).text(),'hands-joined');
+  assert.equal(info.modules.handRenderer.patchedSha256,hash('hands-joined'));
+  assert.equal((await get('module/unknown.mjs')).status,404);
+  const head=await get('assets/chunithm.bin',{method:'HEAD'});
+  assert.equal(head.headers.get('content-length'),'5');assert.equal(await head.text(),'');
+  const notes=await get('assets/chunithm.bin');
+  assert.equal(notes.headers.get('x-lxns-source'),'studio');assert.equal(await notes.text(),'notes');
+  assert.equal(await (await get('assets/judge-timing.bin')).text(),'timing');
+  assert.equal(pulls,1);
+  for(const rel of ['.secret','a//b','a%5cb','%2e%2e%2fsecret','file%3Aname','file%00','bad%23']){
+    assert.equal((await get('assets/'+rel)).status,403);
+  }
+  await new Promise(resolve=>upstream.close(resolve));
+  assert.equal((await get('assets/chunithm.bin')).headers.get('x-lxns-source'),'cache');
+  await stop();base=await start('--no-studio-proxy');
+  assert.equal((await (await get('manifest')).json()).source,'cache');
+  assert.equal(await (await get('module/handRenderer.mjs')).text(),'hands-joined');
+  assert.equal(await (await get('assets/chunithm.bin')).text(),'notes');
+  assert.equal((await get('assets/absent.bin')).status,503);
 });

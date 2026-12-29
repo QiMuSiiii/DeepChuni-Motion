@@ -1,3 +1,5 @@
+import {runInNewContext} from 'node:vm';
+import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules} from '../labeler/core/lxns-extract.mjs';
 import {Readable} from 'node:stream';
 import {extractStudioCatalogFromHtml,mergeCatalog} from '../labeler/core/catalog-filter.mjs';
 import http from 'node:http';
@@ -61,6 +63,7 @@ export async function parseRaw(data){
   if(songId!=null&&(!Number.isSafeInteger(songId)||songId<0||songId>999999))fail('曲号无效');
   const chartKey='raw-'+(songId==null?'':songId+'-')+diff+'-'+chartTextSha256.slice(0,16);
   return {chartKey,songId,diff,title:String(data.title||fields.get('title')||'自定义谱面'),chartText,
+    stage:fields.has('stage')&&/^\d+$/.test(fields.get('stage'))?Number(fields.get('stage')):null,
     lv:fields.get('lv_'+diff)??'',artist:fields.get('artist')??'',weOrigin:+fields.get('we_origin')||null,
     base:Number(fields.get('base_'+diff))||null,chartTextSha256,geometrySha256,count:notes.length,durationMs,sourceKind:data.sourceKind==='studio'?'studio':'raw'};
 }
@@ -94,12 +97,12 @@ async function training(doc,key,verifiedOnly){
     [...doc.wristAnchors.L,...doc.wristAnchors.R].filter(a=>a.verified).length:s.wristAnchorCount};
 }
 function options(){
-  const args=process.argv.slice(2),opt={port:process.env.LABELER_PORT??4401,'out-dir':path.join(root,'output/labels'),
+  const args=process.argv.slice(2),opt={port:process.env.LABELER_PORT??4401,
     'studio-origin':'http://127.0.0.1:4399'};
   let enabled=true;
   for(let i=0;i<args.length;i++){
     if(args[i]==='--no-studio-proxy'){enabled=false;continue}
-    const m=/^--(port|out-dir|studio-origin)(?:=(.*))?$/.exec(args[i]);
+    const m=/^--(port|out-dir|studio-origin|lxns-cache-dir)(?:=(.*))?$/.exec(args[i]);
     if(!m)fail('未知参数 '+args[i]);
     const value=m[2]??args[++i];
     if(!value)fail('缺少参数值');
@@ -110,16 +113,20 @@ function options(){
   if(!/^\d+$/.test(opt.port)||port>65535)fail('端口无效');
   const origin=new URL(opt['studio-origin']);
   if(!['127.0.0.1','localhost','[::1]'].includes(origin.hostname)||origin.protocol!=='http:')fail('只允许本地 Studio');
-  const outDir=path.resolve(opt['out-dir']);
+  const outDir=path.resolve(opt['out-dir']??path.join(root,'output/labels'));
+  const cacheDir=path.resolve(opt['lxns-cache-dir']??(opt['out-dir']?path.join(outDir,'.lxns-cache'):path.join(root,'output/lxns-cache')));
   const guard=p=>{
     if(inside(path.resolve(root,'data').toLowerCase(),p.toLowerCase()))fail('禁止写入 data');
   };
-  guard(outDir);
-  let ancestor=outDir;
-  while(!fs.existsSync(ancestor))ancestor=path.dirname(ancestor);
-  guard(fs.realpathSync(ancestor));
+  for(const dir of [outDir,cacheDir]){
+    guard(dir);
+    for(let p=dir;path.dirname(p)!==p;p=path.dirname(p)){
+      if(fs.lstatSync(p,{throwIfNoEntry:false})?.isSymbolicLink())fail('拒绝符号链接目录');
+    }
+  }
   fs.mkdirSync(outDir,{recursive:true});guard(fs.realpathSync(outDir));
-  return {port,outDir,origin:origin.origin,enabled};
+  fs.mkdirSync(cacheDir,{recursive:true});guard(fs.realpathSync(cacheDir));
+  return {port,outDir,cacheDir,origin:origin.origin,enabled};
 }
 async function body(req,max=64*1024*1024,allowText=false){
   const parts=[];let bytes=0;
@@ -131,35 +138,141 @@ async function body(req,max=64*1024*1024,allowText=false){
   if(allowText&&!text.trimStart().startsWith('{'))return {chartText:text};
   return text?JSON.parse(text):null;
 }
-function start({port,outDir,origin,enabled}){
+function start({port,outDir,cacheDir,origin,enabled}){
   let index,expires=0,loading;
   const probes=new Map();
   const studio=(url,timeout,method='GET',headers={})=>fetch(origin+url,{
     signal:AbortSignal.timeout(timeout),method,headers,redirect:'error'
   });
+  const moduleNames=[...studioModules,'handUi'],prefix='/api/studio/lxns/';
+  const license={enginePackage:'@lxns-network/chunithm-chart-engine',copyright:'Copyright (c) 2026 Lxns-Network',
+    licenses:['PolyForm-Noncommercial-1.0.0','MIT'],noticeUrl:'https://polyformproject.org/licenses/noncommercial/1.0.0'};
+  let bundle,bootHtml,online=false,stagesAvailable=false;
+  function cacheFile(rel,write=false){
+    const parts=rel.split('/');
+    if(parts.some(v=>!/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(v)||v.endsWith('.')||
+      /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(v)))fail('非法缓存路径',403);
+    let file=cacheDir;
+    for(const part of parts){
+      const st=fs.lstatSync(file,{throwIfNoEntry:false});
+      if(st&&!st.isDirectory())fail('缓存目录不可用',403);
+      if(!st&&write)fs.mkdirSync(file);
+      file=path.join(file,part);
+    }
+    const st=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(st&&!st.isFile())fail('非法缓存文件',403);
+    return file;
+  }
+  function cached(rel){
+    const p=cacheFile(rel);
+    return fs.existsSync(p)?fs.readFileSync(p):null;
+  }
+  const put=(rel,data)=>atomic(cacheFile(rel,true),data);
+  function prepareModules(raw,source){
+    if(!studioModules.every(k=>raw[k]?.length))return null;
+    const bytes={},modules={};
+    for(const k of moduleNames){
+      if(!raw[k])continue;
+      const b=bytes[k]=Buffer.from(raw[k]);
+      modules[k]={url:prefix+'module/'+k+'.mjs',sha256:sha(b),bytes:b.length};
+    }
+    const hand=modules.handRenderer,original=bytes.handRenderer;
+    hand.rawSha256=hand.sha256;
+    // The Studio patch only needs the source string. Give it no Node APIs or host objects.
+    if(bytes.handUi)try{
+      const patch=bytes.handUi.toString().replace(/\bexport\s+(?=function |const )/g,'');
+      const result=runInNewContext('"use strict";\n'+patch+'\nstudioHandSource(rawSource)',
+        {__proto__:null,rawSource:original.toString()},{timeout:300,microtaskMode:'afterEvaluate',contextCodeGeneration:{strings:false,wasm:false}});
+      if(typeof result==='string'&&result.length)bytes.handRenderer=Buffer.from(result);
+    }catch{/* Keep the original renderer on a Studio version mismatch. */}
+    hand.patchedSha256=hand.sha256=sha(bytes.handRenderer);
+    return {source,modules,bytes,original};
+  }
+  async function loadStudio(){
+    const r=await studio('/',15000);
+    if(!r.ok){await r.body?.cancel();throw Error('offline')}
+    const html=await r.text();
+    online=true;
+    index=extractStudioCatalogFromHtml(html);
+    expires=Date.now()+300000;
+    bootHtml=embeddedAssetSlice(html);
+    const sources=extractStudioModulesFromHtml(html);
+    if(!sources)return index;
+    try{
+      const ui=await studio('/studio-v2/hand-ui.mjs',5000);
+      if(ui.ok)sources.handUi=Buffer.from(await ui.arrayBuffer());
+      else await ui.body?.cancel();
+    }catch{/* The raw hands also work without the badge patch. */}
+    bundle=prepareModules(sources,'studio');
+    try{
+      for(const [k,value] of Object.entries(sources))put('modules/'+k+'.mjs',value);
+    }catch{/* A read-only cache must not block catalog access. */}
+    try{
+      const r=await studio('/lxns-assets/stages/stages.json',3000,'HEAD');
+      stagesAvailable=r.ok;
+    }catch{stagesAvailable=false}
+    return index;
+  }
   async function readIndex(){
     try{
       if(index&&Date.now()<expires){
-        // Verify reachability without pulling another copy of Studio's large HTML.
         await studio('/api/health',800,'HEAD');
+        online=true;
         return index;
       }
-      const r=await studio('/',5000);
-      if(!r.ok){await r.body?.cancel();return null}
-      index=extractStudioCatalogFromHtml(await r.text());
-      expires=Date.now()+300000;
-      return index;
-    }catch{return null}
+      return await loadStudio();
+    }catch{online=false;return null}
   }
   function studioIndex(){
     if(!enabled)return null;
     return loading??=readIndex().finally(()=>{loading=null});
   }
+  async function manifest(){
+    try{
+      if(enabled&&(loading||Date.now()>=expires))await studioIndex();
+      if(!bundle){
+        const raw=Object.fromEntries(moduleNames.map(k=>[k,cached('modules/'+k+'.mjs')]));
+        bundle=prepareModules(raw,'cache');
+      }
+      if(bundle){
+        const source=online?bundle.source:'cache';
+        return {available:true,source,assetsBase:prefix+'assets/',license,modules:bundle.modules,
+          stagesAvailable:(online&&stagesAvailable)||fs.existsSync(cacheFile('assets/stages/stages.json'))};
+      }
+    }catch{/* Always provide an availability result, including for an unsafe cache. */}
+    return {available:false,source:'none',reason:!enabled?'disabled':online?'missing_modules':'offline'};
+  }
+  async function asset(rel,method,res){
+    const file='assets/'+rel;
+    let data=cached(file),size=data?.length,source='cache';
+    if(!data&&enabled){
+      try{
+        const r=await studio('/lxns-assets/'+rel,15000,method,{'Accept-Encoding':'identity'});
+        if(r.status===200){
+          if(method==='GET')data=Buffer.from(await r.arrayBuffer());
+          else size=r.headers.get('content-length');
+          source='studio';
+        }else await r.body?.cancel();
+      }catch{/* Try the embedded core pack. */}
+      if(source!=='studio'&&/^(?:effects\/resources\.json|(?:chunithm(?:-hud)?|judge-timing)\.bin|(?:textures\/notes\.rgba8\.|effects\/bundles\/)[\w.-]+\.bin)$/.test(rel)){
+        if(!bootHtml)await studioIndex();
+        data=bootHtml&&extractEmbeddedAssetFromHtml(bootHtml.toString(),rel)?.buffer;
+        if(data)source='studio';
+      }
+      if(data)put(file,data);
+    }
+    if(!data&&source!=='studio')fail('落雪资源不可用',enabled?404:503);
+    const type=rel.endsWith('.json')?'application/json; charset=utf-8':rel.endsWith('.png')?'image/png':'application/octet-stream';
+    if(data||size!=null)res.setHeader('Content-Length',data?.length??size);
+    res.writeHead(200,{'Content-Type':type,'Cache-Control':'public, max-age=86400','X-LXNS-Source':source});
+    res.end(method==='HEAD'?undefined:data);
+  }
   async function musicInfo(id){
-    const missing=reason=>({available:false,id,reason});
+    const missing=reason=>({available:false,id,reason,jacketAvailable:false,jacketUrl:null});
     if(!enabled)return missing('disabled');
     const cached=probes.get(id);
     if(cached?.until>Date.now())return cached.value;
+    const jacket=studio('/api/jacket/'+id,1000,'HEAD').then(r=>r.status===200,()=>false);
     let value;
     try{
       const r=await studio('/api/music/'+id,1000,'HEAD');
@@ -167,6 +280,8 @@ function start({port,outDir,origin,enabled}){
         contentType:r.headers.get('content-type')||'audio/mpeg',contentLength:+r.headers.get('content-length')||null}:
         missing(r.status===404?'not_found':'offline');
     }catch{value=missing('offline')}
+    value.jacketAvailable=await jacket;
+    value.jacketUrl=value.jacketAvailable?'/api/studio/jacket/'+id:null;
     probes.set(id,{value,until:Date.now()+60000});
     return value;
   }
@@ -209,7 +324,7 @@ function start({port,outDir,origin,enabled}){
   const server=http.createServer(async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     res.setHeader('X-Content-Type-Options','nosniff');
-    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self'; script-src 'self'; frame-ancestors 'none'");
+    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:; style-src 'self'; script-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'");
     function send(data,type='application/json; charset=utf-8',status=200){
       res.writeHead(status,{'Content-Type':type});
       res.end(typeof data==='string'||Buffer.isBuffer(data)?data:JSON.stringify(data));
@@ -221,6 +336,22 @@ function start({port,outDir,origin,enabled}){
       const p=decodeURIComponent(req.url.split('?')[0]);
       if(p.includes('..')||/[\\:\0%]/.test(p)||!p.startsWith('/'))fail('非法路径',403);
       const query=new URL(req.url,'http://'+host).searchParams,only=query.get('verifiedOnly')==='1';
+      if(p.startsWith(prefix)&&(get||method==='HEAD')){
+        if(req.headers['sec-fetch-site']==='cross-site')fail('仅限本机同源请求',403);
+        const route=p.slice(prefix.length);
+        if(route==='manifest')return send(await manifest());
+        if(route.startsWith('assets/'))return await asset(route.slice(7),method,res);
+        const name=/^module\/(\w+)\.mjs$/.exec(route)?.[1];
+        if(!moduleNames.includes(name))fail('未知落雪模块',404);
+        const info=await manifest();
+        if(!info.available||!bundle.bytes[name])fail('落雪模块不可用',503);
+        const raw=name==='handRenderer'&&query.get('raw')==='1';
+        const data=raw?bundle.original:bundle.bytes[name];
+        res.setHeader('X-LXNS-Source',info.source);
+        res.setHeader('X-LXNS-Sha256',raw?info.modules[name].rawSha256:info.modules[name].sha256);
+        res.setHeader('Content-Length',data.length);
+        return send(data,'text/javascript; charset=utf-8');
+      }
       if(get&&p==='/api/health'){
         let reachable=false;
         if(enabled)try{

@@ -4,128 +4,228 @@ import {airborne} from './schema.mjs';
 import {clamp} from './interp.mjs';
 
 export const HISPEED_MIN=4,HISPEED_MAX=14,HISPEED_DEFAULT=8,HISPEED_PRESETS=[6,8,10];
-export const DEPTH_AT_HORIZON=Math.pow(.12,1.65),DEPTH_RANGE_INV=1/(1-DEPTH_AT_HORIZON);
-export const AIR_HEIGHT_Z=2.6,P_MIN=-.14,P_MAX=1.02;
-export function hiSpeedToApproachMs(h=HISPEED_DEFAULT){
-  return hiSpeedToLookaheadMs(clamp(Number.isFinite(h)?h:HISPEED_DEFAULT,HISPEED_MIN,HISPEED_MAX),{clamp:false});
-}
-export function createStage3DGeometry(width,height){
-  const centerX=width*.5,botHalfW=Math.min(width*.425,455),laneW=botHalfW/8,topHalfW=botHalfW*.215;
-  const topY=Math.max(16,Math.round(height*.038)),judgeY=Math.round(height*.565);
-  const highwayH=Math.max(40,judgeY-topY),airTopY=judgeY-Math.min(112,Math.round(height*.165));
-  const airZoneH=Math.max(20,judgeY-airTopY),screenBottomY=Math.round(judgeY+Math.max(12,height*.025));
-  const bezelH=clamp(Math.round(height*.018),8,13),deckTopY=screenBottomY+bezelH;
-  const lowerH=Math.max(96,height-deckTopY),sliderTopY=deckTopY+Math.max(15,Math.round(lowerH*.1));
-  const sliderRowH=clamp(Math.round(Math.min(laneW*1.15,lowerH*.245)),18,54);
-  const sliderMidY=sliderTopY+sliderRowH,sliderBotY=sliderMidY+sliderRowH,span=botHalfW-topHalfW;
-  function project(lane,p,z=0){
-    const u=p>=0?(Math.pow(Math.max(.04,1-Math.min(1.06,p)*.88),1.65)-DEPTH_AT_HORIZON)*DEPTH_RANGE_INV:
-      1+Math.min(-p,.25)*1.4974+Math.max(0,-p-.25)*.92;
-    const groundY=topY+highwayH*u,halfW=topHalfW+span*u,scale=Math.max(.01,halfW/botHalfW);
-    return {x:centerX+(lane-8)*halfW/8,y:groundY-z/6*airZoneH*scale,groundY,scale,halfW,u};
-  }
-  function unproject(x,y,nowMs=0,approachMs=1,z=0){
-    const k=z/6*airZoneH/botHalfW,u=(y-topY+k*topHalfW)/(highwayH-k*span);
-    const lane=8+(x-centerX)/Math.max(1e-6,topHalfW+span*u)*8,du=u-1;
-    const depth=clamp(DEPTH_AT_HORIZON+u/DEPTH_RANGE_INV,.04**1.65,1);
-    const p=u<=1?(1-depth**(1/1.65))/.88:du<=.25*1.4974?-du/1.4974:-.25-(du-.25*1.4974)/.92;
-    return {lane,p,ms:nowMs+p*approachMs,u,inHighway:y>=topY-10&&y<=screenBottomY+6&&lane>=-.35&&lane<=16.35};
-  }
-  function projectDeck(lane,v,z=0){
-    const flare=1+clamp((v-.5)*.022,-.015,.055),camY=sliderMidY+sliderRowH*.65;
-    const groundX=centerX+(lane-8)*laneW*flare,groundY=sliderTopY+v*sliderRowH*2;
-    const zoom=1+Math.min(.26,Math.max(0,z)*.042),scale=flare*zoom;
-    return {x:centerX+(groundX-centerX)*zoom,y:Math.max(deckTopY+3,camY+(groundY-camY)*zoom-Math.max(0,z)*sliderRowH*.26),
-      groundX,groundY,scale,laneW:laneW*scale};
-  }
-  return {width,height,centerX,botHalfW,topHalfW,laneW,topY,judgeY,highwayH,airTopY,airZoneH,screenBottomY,
-    bezelH,deckTopY,lowerH,sliderTopY,sliderRowH,sliderMidY,sliderBotY,project,unproject,projectDeck};
+export const DEFAULT_LXNS_VIEW_PROJECTION=Object.freeze([
+  2.298853635787964,0,0,0,
+  0,3.9319334030151367,-1.1145637035369873,-175.0793914794922,
+  0,-0.27290138602256775,-0.9627354741096497,56.915069580078125,
+  0,-0.27271944284439087,-0.9620936512947083,57.87712860107422
+]);
+export const SPEED_ROWS=Object.freeze([...Array.from({length:57},(_,i)=>(i+4)/5),14,16,18,20,60]);
+export const DEPTH_ORIGIN=-65,DEPTH_SCALE=1.5,FRAMES_PER_MS=.06,LANE_CENTRE=8,LANE_SCALE=4;
+export const Z_HORIZON=-460,Z_NEAR=-50,AIR_ARROW_Y=8.5,AIR_HOLD_Y=15.723999977111816;
+export const HEIGHT_BASE=1,HEIGHT_SCALE=3.8934998512268066,HEIGHT_OFFSET=.14999961853027344;
+const depthRate=DEPTH_SCALE*FRAMES_PER_MS;
+const speed=h=>clamp(Number.isFinite(h)?h:HISPEED_DEFAULT,HISPEED_MIN,HISPEED_MAX);
+export const hiSpeedToSpeedRow=h=>Math.round((speed(h)-1)*4);
+export const speedRowToHiSpeed=row=>1+clamp(row,0,56)/4;
+export const hiSpeedToInternalSpeed=h=>SPEED_ROWS[hiSpeedToSpeedRow(h)];
+export const hiSpeedToApproachMs=h=>hiSpeedToLookaheadMs(speed(h),{clamp:false});
+export function heightToWorldY(note,h=note.height??5){
+  if(note.kind==='air')return AIR_ARROW_Y;
+  if(!airborne(note))return 0;
+  return h===5?AIR_HOLD_Y:(h-HEIGHT_BASE)*HEIGHT_SCALE+HEIGHT_OFFSET;
 }
 
-function section(g,p,z,l,r){
-  const q=g.project(clamp(l,0,16),p,z),xR=g.project(clamp(r,0,16),p,z).x;
-  return {...q,xL:q.x,xR};
+// Add overlapping SFL intervals, then integrate each constant-rate piece once.
+export function buildScrollModel(timeline={}){
+  const changes=new Map(),scroll=(timeline?.scrollEvents??[]).filter(e=>!e.isReset&&(e.ratio??e.value));
+  function change(ms,delta){if(Number.isFinite(ms))changes.set(ms,(changes.get(ms)??0)+delta)}
+  for(const e of timeline?.speedEvents??[]){
+    if(e.isReset||(e.layer??0)!==0)continue;
+    const delta=(e.ratio??e.value)-1;
+    change(e.startMs,delta);change(e.endMs,-delta);
+  }
+  const pieces=[];
+  let prev=0,sum=0,rate=1;
+  for(const [ms,delta] of [...changes].sort(([a],[b])=>a-b)){
+    sum+=(ms-prev)*rate;rate+=delta;prev=ms;
+    pieces.push({ms,sum,rate});
+  }
+  function integral(t){
+    let lo=0,hi=pieces.length;
+    while(lo<hi){
+      const i=(lo+hi)>>1;
+      if(pieces[i].ms<=t)lo=i+1;else hi=i;
+    }
+    const p=pieces[lo-1];
+    return p?p.sum+(t-p.ms)*p.rate:t;
+  }
+  const integrateMs=(now,t)=>pieces.length?integral(t)-integral(now):t-now;
+  function dcmAt(t){
+    const row=scroll.find(e=>e.startMs<=t&&t<(e.endMs??Infinity));
+    return row?.ratio??row?.value??1;
+  }
+  function worldZ(now,t,internalSpeed,multiplier=1){
+    const dt=integrateMs(now,t);
+    return DEPTH_ORIGIN-depthRate*internalSpeed*multiplier*dt*(dt>0&&scroll.length?dcmAt(now+dt+1):1);
+  }
+  // At a freeze, multiple chart times have the same depth. Prefer the one nearest NOW.
+  function invert(now,dt){
+    if(!pieces.length||!dt)return now+dt;
+    const target=integral(now)+dt;
+    let best,dist=Infinity;
+    for(let i=-1;i<pieces.length;i++){
+      const p=pieces[i]??{ms:0,sum:0,rate:1},a=i<0?-Infinity:p.ms,b=pieces[i+1]?.ms??Infinity;
+      if(!p.rate&&Math.abs(target-p.sum)>1e-8)continue;
+      const t=p.rate?p.ms+(target-p.sum)/p.rate:clamp(now,a,b);
+      if(t<a-1e-8||t>b+1e-8||(t-now)*dt<0)continue;
+      if(Math.abs(now-t)<dist){best=t;dist=Math.abs(now-t)}
+    }
+    return best??pieces.at(-1).ms;
+  }
+  const factors=[...new Set([1,...scroll.map(e=>e.ratio??e.value)])];
+  function msForWorldZ(now,z,internalSpeed,multiplier=1){
+    const delta=(DEPTH_ORIGIN-z)/(depthRate*internalSpeed*multiplier);
+    if(delta<=0||!scroll.length)return invert(now,delta);
+    let best=Infinity;
+    for(const f of factors){
+      const dt=delta/f;
+      if(dcmAt(now+dt+1)===f)best=Math.min(best,dt);
+    }
+    return invert(now,Number.isFinite(best)?best:delta);
+  }
+  return {worldZ,integrateMs,dcmAt,msForWorldZ,pieces,
+    horizon:(now,approach)=>invert(now,approach/Math.min(...factors.filter(f=>f>0)))};
 }
-export function sampleRibbon3D(g,note,nowMs,approachMs,z=0,relays=[]){
-  const start=Math.max(note.ms,nowMs+P_MIN*approachMs),end=Math.min(note.endMs,nowMs+P_MAX*approachMs);
+
+export function projectWorld(m,width,height,x,y,z){
+  const w=m[12]*x+m[13]*y+m[14]*z+m[15];
+  if(!(w>1e-4))return null;
+  const nx=(1+(m[0]*x+m[1]*y+m[2]*z+m[3])/w)/2;
+  const ny=(1-(m[4]*x+m[5]*y+m[6]*z+m[7])/w)/2;
+  return {x:nx*width,y:ny*height,nx,ny,w,scale:(m[14]*DEPTH_ORIGIN+m[15])/w};
+}
+export function unprojectScreen(m,width,height,sx,sy,y=0){
+  const u=2*sx/width-1,v=1-2*sy/height;
+  const a=m[0]-u*m[12],b=m[2]-u*m[14],p=u*(m[13]*y+m[15])-(m[1]*y+m[3]);
+  const c=m[4]-v*m[12],d=m[6]-v*m[14],q=v*(m[13]*y+m[15])-(m[5]*y+m[7]);
+  const det=a*d-b*c;
+  if(Math.abs(det)<1e-10)return null;
+  const x=(p*d-q*b)/det,z=(a*q-c*p)/det,lane=x/LANE_SCALE+LANE_CENTRE;
+  return {x,z,lane,inHighway:z<=Z_NEAR&&z>=Z_HORIZON-20&&lane>=-.35&&lane<=16.35};
+}
+export function createLxnsStageGeometry(width,height,m=DEFAULT_LXNS_VIEW_PROJECTION){
+  const projectLane=(lane,z,y=0)=>projectWorld(m,width,height,(lane-LANE_CENTRE)*LANE_SCALE,y,z);
+  const unprojectPlane=(x,y,h=0)=>unprojectScreen(m,width,height,x,y,h);
+  function judgeLine(){
+    const l=projectLane(0,DEPTH_ORIGIN),r=projectLane(16,DEPTH_ORIGIN);
+    return {left:l.nx,right:r.nx,y:l.ny};
+  }
+  return {width,height,screenBottomY:height,projectLane,unprojectPlane,judgeLine};
+}
+
+const normal=buildScrollModel();
+function section(g,z,worldY,l,r){
+  const q=g.projectLane(l,z,worldY),right=g.projectLane(r,z,worldY);
+  if(!q||!right)return null;
+  return {...q,xL:q.x,xR:right.x,z,worldY,groundY:g.projectLane(l,z).y};
+}
+function windowAt(now,approach,scroll){
+  const speed=(DEPTH_ORIGIN-Z_HORIZON)/(depthRate*approach);
+  return {start:scroll.msForWorldZ(now,Z_NEAR,speed),end:scroll.horizon(now,approach),speed};
+}
+export function sampleRibbon3D(g,note,now,approach,scroll=normal,relays=[],range=windowAt(now,approach,scroll)){
+  const start=Math.max(note.ms,range.start),end=Math.min(note.endMs,range.end);
   if(end<=start)return [];
   const stops=new Set([start,end]);
-  for(const {ms} of note.nodes??[])if(ms>start&&ms<end)stops.add(ms);
+  for(const {ms} of [...(note.nodes??[]),...scroll.pieces])if(ms>start&&ms<end)stops.add(ms);
   for(const {startMs:t} of relays)if(t>start&&t<end)stops.add(t);
   const points=[];
   function sample(ms){
-    points.push({...section(g,(ms-nowMs)/approachMs,z,...spanAt(note,ms)),ms});
+    const depth=scroll.worldZ(now,ms,range.speed);
+    if(depth<Z_HORIZON-1e-7||depth>Z_NEAR+1e-7)return;
+    let h=note.height;
+    if(airborne(note)&&note.nodes?.length){
+      const j=note.nodes.findIndex(n=>n.ms>=ms);
+      if(j>0){
+        const a=note.nodes[j-1],b=note.nodes[j];
+        h=a.h+(b.h-a.h)*(ms-a.ms)/(b.ms-a.ms);
+      }
+    }
+    const q=section(g,depth,heightToWorldY(note,h),...spanAt(note,ms));
+    if(q)points.push({...q,ms});
   }
   let prev=start;
   for(const t of [...stops].sort((a,b)=>a-b)){
-    const count=Math.ceil((t-prev)/(.04*approachMs));
+    const count=Math.ceil(Math.abs(scroll.integrateMs(prev,t))/(.04*approach));
     for(let j=1;j<count;j++)sample(prev+(t-prev)*j/count);
     sample(t);prev=t;
   }
   return points;
 }
-const farFirst=(a,b)=>b.p.ms-a.p.ms||a.i-b.i;
-export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[]){
+
+const farFirst=(a,b)=>a.z-b.z||a.i-b.i;
+export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[],scroll=normal){
   const heads=[],bodies=[],cuts=[],hazards=[];
-  const min=nowMs+P_MIN*approachMs,max=nowMs+P_MAX*approachMs;
+  const range=windowAt(nowMs,approachMs,scroll);
+  const zAt=ms=>scroll.worldZ(nowMs,ms,range.speed);
+  function unproject(x,y,worldY=0){
+    const p=g.unprojectPlane(x,y,worldY);
+    if(!p)return null;
+    return {...p,ms:scroll.msForWorldZ(nowMs,clamp(p.z,Z_HORIZON,Z_NEAR),range.speed)};
+  }
   function collect(p,i){
-    if(p.ms>max||(p.endMs??p.ms)<min)return;
-    const n=labels[i],z=airborne(p)?AIR_HEIGHT_Z:0,layer=z?'air':'ground';
-    const item={p,n,i,z,layer};
+    if(p.ms>range.end||(p.endMs??p.ms)<range.start)return;
+    const n=labels[i],worldY=heightToWorldY(p),layer=airborne(p)?'air':'ground';
+    const item={p,n,i,worldY,layer};
     if(n&&p.endMs>p.ms){
-      const points=sampleRibbon3D(g,p,nowMs,approachMs,z,n.slideRelays);
-      if(points.length)bodies.push({...item,points});
+      const points=sampleRibbon3D(g,p,nowMs,approachMs,scroll,n.slideRelays,range);
+      if(points.length)bodies.push({...item,points,z:points[0].z});
       for(const [j,part] of n.slideRelays.entries()){
-        if(!j||part.startMs<min||part.startMs>max)continue;
-        const q=section(g,(part.startMs-nowMs)/approachMs,z,...spanAt(p,part.startMs));
-        if(q.y>=0&&q.y<=g.screenBottomY)cuts.push({...item,...q,j,text:n.slideRelays[j-1].hand+'→'+part.hand});
+        if(!j)continue;
+        const q=points.find(v=>v.ms===part.startMs);
+        if(q&&q.y>=0&&q.y<=g.height)cuts.push({...item,...q,j,text:n.slideRelays[j-1].hand+'→'+part.hand});
       }
     }
-    if(p.ms<min)return;
-    const q=section(g,(p.ms-nowMs)/approachMs,z,p.l,p.r+1);
-    if(q.xL===q.xR){
-      if(!n)return;
-      if(p.r<0)q.xR+=4;else q.xL-=4;
-    }
-    const h=clamp(18*q.scale,5,22),top=q.y-h/2,bottom=q.y+h/2;
-    if(top>g.screenBottomY||bottom<0)return;
+    const z=zAt(p.ms);
+    if(z<Z_HORIZON||z>Z_NEAR)return;
+    const q=section(g,z,worldY,p.l,p.r+1);
+    if(!q)return;
+    const h=clamp(22*q.scale,6,26),top=q.y-h/2,bottom=q.y+h/2;
+    if(top>g.height||bottom<0)return;
     (n?heads:hazards).push({...item,...q,top,bottom});
   }
   activeNotes.forEach(collect);
   for(const p of mines)collect(p,-1);
   for(const list of [heads,bodies,cuts,hazards])list.sort(farFirst);
-  return {g,nowMs,approachMs,heads,bodies,cuts,hazards};
+  return {g,nowMs,approachMs,heads,bodies,cuts,hazards,unproject,zAt};
 }
 export function cutAt3D(scene,x,y){
-  if(y<0||y>scene.g.screenBottomY)return;
-  return scene.cuts.findLast(q=>Math.abs(y-q.y)<=7&&x>=q.xL-6&&x<=q.xR+6);
+  if(y<0||y>scene.g.height)return;
+  return scene.cuts.findLast(q=>Math.abs(y-q.y)<=8&&x>=q.xL-8&&x<=q.xR+8);
 }
 export function hitTest3D(scene,x,y){
-  const {g,nowMs,approachMs,heads,bodies}=scene;
-  if(y<0||y>g.screenBottomY)return;
+  if(y<0||y>scene.g.height)return;
   const cut=cutAt3D(scene,x,y);
   if(cut)return cut;
   for(const layer of ['air','ground']){
-    const head=heads.findLast(q=>{
-      const pad=Math.max(3,(14-(q.bottom-q.top))/2);
-      return q.layer===layer&&x>=q.xL-2&&x<=q.xR+2&&y>=q.top-pad&&y<=q.bottom+pad;
-    });
+    const head=scene.heads.findLast(q=>q.layer===layer&&x>=q.xL-2&&x<=q.xR+2&&
+      Math.abs(y-q.y)<=Math.max(8,(q.bottom-q.top)/2+3));
     if(head)return head;
   }
   for(const layer of ['air','ground']){
-    const u=g.unproject(x,y,nowMs,approachMs,layer==='air'?AIR_HEIGHT_Z:0);
-    if(u.p<P_MIN||u.p>P_MAX||u.lane<-.18||u.lane>16.18)continue;
-    const body=bodies.findLast(({p,layer:l})=>{
-      if(l!==layer||u.ms<=p.ms||u.ms>=p.endMs)return false;
+    for(let i=scene.bodies.length-1;i>=0;i--){
+      const body=scene.bodies[i];
+      if(layer!==body.layer)continue;
+      const {p,points}=body;
+      let h=body.worldY;
+      if(layer==='air'){
+        const j=points.findIndex(q=>q.y<=y);
+        if(j>0){
+          const a=points[j-1],b=points[j];
+          h=a.worldY+(b.worldY-a.worldY)*(y-a.y)/(b.y-a.y);
+        }
+      }
+      const u=scene.unproject(x,y,h);
+      if(!u?.inHighway||u.ms<=p.ms||u.ms>=p.endMs)continue;
       const [a,b]=spanAt(p,u.ms);
-      return u.lane>=a-.18&&u.lane<=b+.18;
-    });
-    if(body)return body;
+      if(u.lane>=a-.2&&u.lane<=b+.2)return {...body,worldY:h};
+    }
   }
 }
 export function selectInMarquee3D(scene,{x,y,u,v,keep=[]}){
   const ids=new Set(keep);
-  if(y<=scene.g.screenBottomY&&Math.hypot(x-u,y-v)>=3){
+  if(y<=scene.g.height&&Math.hypot(x-u,y-v)>=3){
     for(const q of scene.heads)if(q.xR>=Math.min(x,u)&&q.xL<=Math.max(x,u)&&
       q.bottom>=Math.min(y,v)&&q.top<=Math.max(y,v))ids.add(q.i);
   }

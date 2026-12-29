@@ -1,4 +1,4 @@
-import {drawStage3D} from './stage3d-canvas.mjs';
+import {stage3DCanvas} from './stage3d-canvas.mjs';
 import {hitTest3D,cutAt3D,selectInMarquee3D,HISPEED_PRESETS,HISPEED_MAX,HISPEED_MIN} from '../core/perspective-3d.mjs';
 import {syncFirst} from './inspector.mjs';
 import {buildColumns, computeLayout, columnRange, clipSustainedToColumns, computeLod, headBounds,
@@ -238,6 +238,10 @@ export function chartCanvas(el,s,api){
   const $=id=>document.querySelector('#'+id);
   const context=$('context'),bar=$('chartScroll'),mpc=$('measuresPerCol');
   const stage=()=>view.viewMode==='stage3d';
+  const cabinet=stage3DCanvas(el,s,view,draw,api.rate);
+  cabinet.show(stage());
+  $('stageMarks').checked=view.stageMarks;
+  $('stageMarks').onchange=e=>{view.stageMarks=e.target.checked;draw();save()};
   const multi=()=>view.viewMode==='multi';
   const state=()=>({...view,...scroll});
   const save=debounce=>{if(s.view)saveViewState(view,debounce)};
@@ -249,7 +253,7 @@ export function chartCanvas(el,s,api){
   for(const v of HISPEED_PRESETS)$('speed'+v).onclick=()=>speed(v);
   function syncControls(){
     $('hiSpeedBar').hidden=!stage();$('overlayLabel').hidden=stage();
-    $('hiSpeed').value=view.hiSpeed;$('hiSpeedVal').textContent=view.hiSpeed.toFixed(1);
+    $('hiSpeed').value=view.hiSpeed;$('hiSpeedVal').textContent=view.hiSpeed.toFixed(view.hiSpeed*2%1?2:1);
     for(const v of HISPEED_PRESETS)$('speed'+v).classList?.toggle('active',v===view.hiSpeed);
     for(const id of ['single','multi','stage3d']){
       const active=view.viewMode===id;
@@ -275,7 +279,7 @@ export function chartCanvas(el,s,api){
     if(drag)finishDrag();
     scene=null;context.hidden=true;el.style.cursor='crosshair';
     view.viewMode=mode;hover=drag=area=null;cache=null;
-    reveal=multi();syncControls();draw();save();
+    cabinet.show(stage());reveal=multi();syncControls();draw();save();
   }
   $('stage3d').onclick=()=>setMode('stage3d');
   $('single').onclick=()=>setMode('single');$('multi').onclick=()=>setMode('multi');
@@ -352,10 +356,10 @@ export function chartCanvas(el,s,api){
     scroll={scrollX:x,scrollY:y};
   }
   function draw(){
-    if(!s.doc||!el.clientHeight)return;
+    if(!s.doc||!(stage()?cabinet.overlay:el).clientHeight)return;
     prepare();
     if(stage()){
-      scene=drawStage3D(el,s,view,hover,drag);shapes=scene.heads;return;
+      scene=cabinet.render(hover,drag);shapes=scene?.heads??[];return;
     }
     if(!multi())return drawSingle();
     const {c,w:width,h:height}=surface(el),viewport={width,height},prev=L;
@@ -561,7 +565,7 @@ export function chartCanvas(el,s,api){
       const [l,r]=spanAt(q.p,ms).map(area.X);return l<=x&&x<=r;
     });
   }
-  const timeAt=(x,y,q)=>stage()?scene.g.unproject(x,y,s.now,scene.approachMs,q?.z).ms:
+  const timeAt=(x,y,q)=>stage()?(scene.unproject(x,y,q?.worldY)?.ms??s.now):
     multi()?L.pointToTime(x,y).ms:area.T(y);
   const ready=()=>stage()?scene:multi()?L:area;
   const handle=(x,y)=>stage()?cutAt3D(scene,x,y):cutAt(cuts,x,y);
@@ -576,16 +580,17 @@ export function chartCanvas(el,s,api){
     drag.x=x;drag.y=y;
     if(changed){draw();api.previewStroke?.()}
   }
-  el.onpointerdown=e=>{
+  function pointerDown(e){
+    const target=e.currentTarget??(stage()?cabinet.overlay:el);
     if(!ready()||e.button>1)return;
     const x=e.offsetX,y=e.offsetY;
     if(stage()&&y>scene.g.screenBottomY)return;
     if(multi()&&(e.button===1||e.altKey)){
-      e.preventDefault();api.pause();el.setPointerCapture(e.pointerId);
+      e.preventDefault();api.pause();target.setPointerCapture(e.pointerId);
       drag={pan:true,x,y,...scroll};el.style.cursor='grabbing';hover=null;return;
     }
     if(e.button)return;
-    el.setPointerCapture(e.pointerId);api.pause();
+    target.setPointerCapture(e.pointerId);api.pause();
     if(s.brush&&e.ctrlKey){
       drag={stroke:presetStroke(s,api,s.brush),x,y};hover=null;brushTo(x,y);return;
     }
@@ -609,8 +614,9 @@ export function chartCanvas(el,s,api){
         }
       }
     }else drag={box:true,x,y,u:x,v:y,keep:e.ctrlKey?[...s.selected]:[]};
-  };
-  el.onpointermove=e=>{
+  }
+  function pointerMove(e){
+    const target=e.currentTarget??(stage()?cabinet.overlay:el);
     if(!ready())return;
     const x=e.offsetX,y=e.offsetY;
     if(drag?.stroke){
@@ -628,17 +634,16 @@ export function chartCanvas(el,s,api){
       const t=multi()?L.pointToTime(x,y,{clampCol:columnRange(n,L)}).ms:timeAt(x,y,drag);
       const ms=clamp(t,a[j-1].startMs+gap,a[j].endMs-gap);
       if(a[j].startMs!==ms){
-        drag.moved=true;a[j-1].endMs=a[j].startMs=ms;api.mark(n);draw();
+        drag.moved=true;a[j-1].endMs=a[j].startMs=ms;api.mark(n);draw();if(stage())api.previewStroke?.();
       }
       return;
     }
     const q=hit(x,y),ms=timeAt(x,y,q),last=hover;
-    hover=q&&s.selected.has(q.n.eventIndex)&&sustained(q.n)&&ms>q.n.ms&&ms<q.n.endMs?{ms,i:q.n.eventIndex,z:q.z}:null;
-    el.style.cursor=s.brush&&e.ctrlKey?'copy':handle(x,y)?'ns-resize':q?'pointer':'crosshair';
+    hover=q&&s.selected.has(q.n.eventIndex)&&sustained(q.n)&&ms>q.n.ms&&ms<q.n.endMs?{ms,i:q.n.eventIndex,worldY:q.worldY}:
+      stage()&&q?.layer==='air'?{i:q.i}:null;
+    target.style.cursor=s.brush&&e.ctrlKey?'copy':handle(x,y)?'ns-resize':q?'pointer':'crosshair';
     if(hover||last)draw();
-  };
-  el.onpointerleave=()=>{if(hover){hover=null;draw()}};
-  el.onpointerup=el.onpointercancel=el.onlostpointercapture=finishDrag;
+  }
   function finishDrag(e){
     if(!drag)return;
     if(drag.stroke&&e?.type==='pointerup'&&e.ctrlKey)brushTo(e.offsetX,e.offsetY);
@@ -660,22 +665,21 @@ export function chartCanvas(el,s,api){
       }
     }else if(d.moved)api.commit(d.before);
     draw();
-  };
-  el.ondblclick=e=>{
+  }
+  function doubleClick(e){
     if(e.ctrlKey&&s.brush)return;
     const {offsetX:x,offsetY:y}=e;
     if(stage()&&scene&&y<=scene.g.screenBottomY)api.seek(hit(x,y)?.p.ms??timeAt(x,y));
     else if(multi()&&L)api.seek(timeAt(x,y));
-  };
-  el.oncontextmenu=e=>{
+  }
+  function contextMenu(e){
     e.preventDefault();if(!ready())return;
     const q=hit(e.offsetX,e.offsetY),ms=timeAt(e.offsetX,e.offsetY,q);
     if(!q||!sustained(q.n)||ms<=q.n.ms||ms>=q.n.endMs)return;
     api.select([q.n.eventIndex]);context.hidden=false;context.style.left=Math.min(innerWidth-174,e.clientX)+'px';context.style.top=e.clientY+'px';
     context.onclick=()=>{api.split(ms);context.hidden=true};
-  };
-  document.addEventListener('pointerdown',e=>{if(e.target!==context)context.hidden=true});
-  el.addEventListener('wheel',e=>{
+  }
+  function wheel(e){
     e.preventDefault();if(!ready())return;
     hover=null;
     if(stage()){
@@ -697,7 +701,21 @@ export function chartCanvas(el,s,api){
       pan(L.scrollX+(dy-(y-L.scrollY)),y);
     }
     draw();
-  },{passive:false});
-  return {draw,setMode,revealTime:()=>{reveal=true;hover=null},
-    visible:()=>stage()?[...new Set([...scene.heads,...scene.bodies].map(q=>q.i))].sort((a,b)=>a-b):shapes.map(q=>q.n.eventIndex),splitTime:()=>hover&&s.selected.has(hover.i)?hover.ms:s.now};
+  }
+  for(const canvas of new Set([el,cabinet.overlay])){
+    canvas.onpointerdown=pointerDown;
+    canvas.onpointermove=pointerMove;
+    canvas.onpointerleave=()=>{if(hover){hover=null;draw()}};
+    canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=finishDrag;
+    canvas.ondblclick=doubleClick;
+    canvas.oncontextmenu=contextMenu;
+    canvas.addEventListener('wheel',wheel,{passive:false});
+  }
+  document.addEventListener('pointerdown',e=>{if(e.target!==context)context.hidden=true});
+  function visible(){
+    if(!stage())return shapes.map(q=>q.n.eventIndex);
+    return scene?[...new Set([...scene.heads,...scene.bodies].map(q=>q.i))].sort((a,b)=>a-b):[];
+  }
+  return {draw,setMode,visible,onChartChanged(){scene=null;cabinet.onChartChanged()},revealTime:()=>{reveal=true;hover=null},
+    splitTime:()=>hover?.ms!=null&&s.selected.has(hover.i)?hover.ms:s.now};
 }

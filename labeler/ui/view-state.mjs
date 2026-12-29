@@ -1,10 +1,13 @@
 import {MEASURES_PER_COL_OPTIONS, LAYOUT_CONST} from '../core/multicolumn-layout.mjs';
 import {clamp} from '../core/interp.mjs';
 
+export function isEditingText(target){
+  return !!(target?.isContentEditable||target?.closest?.('input,textarea,select,[contenteditable]'));
+}
 export const VIEW_KEY='deepchuni-labeler-view-v1';
 export const DEFAULT_VIEW_STATE=Object.freeze({
   viewMode:'multi',measuresPerCol:4,zoom:1,fitMode:true,singleScale:.19,
-  hiSpeed:8,volume:.8,muted:false,audioOffsetMs:0,
+  hiSpeed:8,stageMarks:true,volume:.8,muted:false,audioOffsetMs:0,
   wristCollapsed:false,wristHeight:224,asideWidth:388,overlay:false,scrollByChart:Object.freeze({})
 });
 
@@ -13,11 +16,12 @@ function sanitize(data){
   if(!data||typeof data!=='object')return v;
   if(['single','stage3d'].includes(data.viewMode))v.viewMode=data.viewMode;
   if(MEASURES_PER_COL_OPTIONS.includes(data.measuresPerCol))v.measuresPerCol=data.measuresPerCol;
-  for(const k of ['fitMode','wristCollapsed','overlay','muted'])if(typeof data[k]==='boolean')v[k]=data[k];
+  for(const k of ['fitMode','wristCollapsed','overlay','muted','stageMarks'])if(typeof data[k]==='boolean')v[k]=data[k];
   for(const [k,min,max] of [['zoom',LAYOUT_CONST.MIN_ZOOM,LAYOUT_CONST.MAX_ZOOM],['singleScale',.045,1.5],
     ['hiSpeed',4,14],['volume',0,1],['audioOffsetMs',-500,500],['wristHeight',150,480],['asideWidth',310,500]]){
     if(Number.isFinite(data[k]))v[k]=clamp(data[k],min,max);
   }
+  v.hiSpeed=Math.round(v.hiSpeed*4)/4;
   if(data.scrollByChart&&typeof data.scrollByChart==='object'){
     for(const [key,pos] of Object.entries(data.scrollByChart)){
       if(!/^[a-zA-Z0-9_-]{1,80}$/.test(key)||key==='__proto__'||!Number.isFinite(pos?.scrollX)||!Number.isFinite(pos?.scrollY))continue;

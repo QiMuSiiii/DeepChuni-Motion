@@ -37,8 +37,9 @@
         <div id="hiSpeedBar" hidden>
           <small>HiSpeed</small>
           <button id="speed6">6.0</button><button id="speed8">8.0</button><button id="speed10">10.0</button>
-          <input id="hiSpeed" type="range" min="4" max="14" step="0.5" value="8" aria-label="HiSpeed">
+          <input id="hiSpeed" type="range" min="4" max="14" step="0.25" value="8" aria-label="HiSpeed">
           <output id="hiSpeedVal" for="hiSpeed">8.0</output>
+          <label id="stageMarksLabel"><input type="checkbox" id="stageMarks" checked>叠层</label>
         </div>
         <select id="measuresPerCol" aria-label="每列小节数">
           <option value="2">2 小节 / 列</option><option value="4" selected>4 小节 / 列</option>
@@ -48,6 +49,16 @@
       </div>
       <div class="chart-stage">
         <canvas id="chart" aria-label="16 轨谱面"></canvas>
+        <div id="lxnsWrap" class="lxns-stage-wrap stage-wrap" hidden>
+          <div id="lxnsCabinet" class="cabinet">
+            <div class="official-screen-wrap">
+              <canvas id="official-screen" width="1920" height="1080" aria-label="落雪查分器 3D 谱面动画"></canvas>
+              <canvas id="lxnsOverlay" aria-label="3D 直标交互叠加层"></canvas>
+            </div>
+            <canvas id="official-deck" width="1920" height="480" aria-label="32 格触控手元与双手"></canvas>
+          </div>
+          <div id="lxnsStatus" class="lxns-status" role="status" hidden></div>
+        </div>
         <div id="chartScroll" role="scrollbar" aria-controls="chart" aria-orientation="horizontal" aria-label="横向浏览谱面" tabindex="0" hidden><span></span></div>
         <div id="zoomBar" role="group" aria-label="多列缩放">
           <button id="zoomOut" aria-label="缩小">−</button><output id="zoomPct"></output><button id="zoomIn" aria-label="放大">+</button>

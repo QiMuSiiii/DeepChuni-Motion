@@ -13,7 +13,7 @@ import {handPreview} from './ui/hand-preview.mjs';
 import {inspector,command,syncFirst} from './ui/inspector.mjs';
 import {progressPanel,timecode} from './ui/progress-panel.mjs';
 
-import {loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
+import {isEditingText,loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
 
 const view=loadViewState();
 const $=id=>document.getElementById(id);
@@ -42,7 +42,7 @@ function previewStroke(){
     inspect();draw();
   });
 }
-const api={previewStroke,select,seek,draw,edit,commit,snapshot,mark,confirmNote,split,verifyRange,pause,gotoIssue,
+const api={rate:()=>parseFloat($('rate').value),previewStroke,select,seek,draw,edit,commit,snapshot,mark,confirmNote,split,verifyRange,pause,gotoIssue,
   inspect:()=>inspect(),remove:()=>wrist.remove(),editAnchors:fn=>{if(!s.doc)return;const before=snapshot([]);fn();commit(before)}};
 const chart=chartCanvas($('chart'),s,api),wrist=wristCanvas($('wrist'),s,api);
 const hands=handPreview($('hands'),s),inspect=inspector($('inspector'),s,api),panel=progressPanel(s,api);
@@ -200,7 +200,7 @@ for(const splitter of [$('splitter'),$('hSplitter')]){
 applyPanels();
 window.addEventListener('resize',applyPanels);
 window.addEventListener('pagehide',()=>saveViewState(view));
-new ResizeObserver(()=>{draw();panel.heat()}).observe($('chart'));
+new ResizeObserver(()=>{draw();panel.heat()}).observe($('chart').parentElement);
 window.addEventListener('beforeunload',e=>{if(revision!==saved){e.preventDefault();e.returnValue=''}});
 function download(text,name,type){
   const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');
@@ -281,6 +281,7 @@ async function openChart(spec){
     }
     Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),anchor:null,issues:[],
       index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
+    chart.onChartChanged();
     undo.length=redo.length=0;revision=++serial;saved=(spec.restore||spec.savedKey||!doc&&!spec.reset)?revision:-1;
     onDisk=!!(spec.restore||spec.savedKey);
     const c=s.doc.chart;
@@ -390,9 +391,7 @@ for(const [keys,desc] of [
 }
 document.addEventListener('keydown',e=>{
   if(e.isComposing)return;
-  const presetKey=(e.ctrlKey||e.metaKey)&&/^[cv]$/i.test(e.key);
-  if(e.target.matches('input,textarea,select,[contenteditable]')&&
-     (!presetKey||e.target.isContentEditable||e.target.selectionStart!==e.target.selectionEnd))return;
+  if(isEditingText(e.target))return;
   if(e.key==='?'&&!$('library').open){e.preventDefault();help();return}
   if(document.querySelector('dialog[open]')||!s.doc||busy)return;
   const key=e.key.toLowerCase(),shift=e.shiftKey;
