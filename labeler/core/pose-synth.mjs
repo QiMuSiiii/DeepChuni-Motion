@@ -7,6 +7,29 @@ import {sides,airborne,gestures,sustained} from './schema.mjs';
 
 const floor=.30*IR.zScale;
 export {floor as deckHeightCm};
+const POSTURES={
+  rest:{flat:.22,off:REST_OFF,upperV:STRIKE_ROW,lowerV:[.77,.68,.68,.68,.68],liftCm:0},
+  press:{flat:.24,off:REST_OFF,upperV:[.77,.36,.36,.36,.36],lowerV:[.77,.68,.68,.68,.68],liftCm:0},
+  // 并指: 4 main fingers tightly joined, slightly arched/cupped, shallow vertical lift.
+  join:{flat:.38,off:[-1.24,-.54,-.18,.18,.54],upperV:[.74,.44,.39,.46,.64],lowerV:[.78,.66,.64,.67,.72],liftCm:.62},
+  // 普通掌拍 (span <= 4): 4 main fingers naturally open (~1-2 cm gap), flatter than join, higher lift.
+  palm:{flat:.75,off:[-1.78,-1.05,-.35,.35,1.05],upperV:[.66,.33,.25,.35,.56],lowerV:[.76,.58,.54,.60,.66],liftCm:1.45},
+  // 张大巴掌拍 (span > 4): all 5 fingers including thumb splayed wide, maximally flat/straight.
+  wide_palm:{flat:.98,off:[-2.38,-1.56,-.52,.52,1.56],upperV:[.56,.23,.16,.24,.42],lowerV:[.72,.54,.52,.56,.62],liftCm:1.70}
+};
+const SHAPE_RANK={press:1,join:2,palm:3,wide_palm:4};
+const classifyShape=(s,spanWidth)=>s.primitive==='INDEP_PRESS'?'press':s.subPrimitive==='palm'?(spanWidth>4?'wide_palm':'palm'):'join';
+const pickShape=(a,b)=>!a?b:!b?a:(SHAPE_RANK[b]>=SHAPE_RANK[a]?b:a);
+const rowDepth=(shape,row,i)=>{
+  if(shape==='press')return row==='upper'?.36:row==='lower'?.68:STRIKE_ROW[i];
+  const p=POSTURES[shape];
+  return row==='lower'?p.lowerV[i]:p.upperV[i];
+};
+const IDLE_TIMEOUT=Math.round(450/dt);
+const IDLE_HOLD=Math.round(420/dt);
+const RELAX_FRAMES=Math.round(200/dt);
+const PREP_FRAMES=Math.round(150/dt);
+const RELEASE_FRAMES=16;
 const isDip=n=>n.subPrimitive==='air_dip'||['dip','air_dip'].includes(n.airAction?.motion);
 const flightFrames=peak=>{
   const {rise,fall}=flightTime(floor,peak,floor);
@@ -92,6 +115,7 @@ function targets(h,count,notes,active,mask){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
+  const frameShape=new Array(count);
   const air=[],dips=[],pendingDips=[],groups=new Map(),lastPress=Array(5).fill(-100);
   const claims=Array.from({length:count},()=>[]);
   const direction=sign(h);
@@ -150,9 +174,16 @@ function targets(h,count,notes,active,mask){
     const plan=flick?flickPlans.get(n.noteId):null;
     const stop=Math.min(count-1,plan?plan.stop:n.slideRelays.length?end:Math.max(end,start+(flick?5:press?1:2)));
     const claim={n,s,ids,flick:!!flick,plan,start};
+    const [l0,r0]=chord??spanAt(p,start*dt);
+    const strokeShape=classifyShape(s,r0-l0);
+    const baseOff=POSTURES[strokeShape].off;
+    let meanOff=0;
+    if(ids.length){
+      for(const i of ids)meanOff+=baseOff[i];
+      meanOff/=ids.length;
+    }
     for(let j=0;j<ids.length;j++){
       const i=ids[j],tip=tips[i],row=s.row==='both'?(j%2?'lower':'upper'):s.row;
-      const depth=row==='upper'?.36:row==='lower'?.68:STRIKE_ROW[i];
       if(press){
         for(let k=Math.max(lastPress[i],start-2,0);k<start;k++)if(tip.note[k]?.primitive==='INDEP_PRESS')tip.note[k]=null;
         lastPress[i]=start+1;
@@ -160,24 +191,26 @@ function targets(h,count,notes,active,mask){
       const from=prev&&prev.end<start?prev.end+1:start;
       for(let k=Math.max(0,from);k<=stop;k++){
         const [l,r]=chord??spanAt(p,k*dt);
+        const shape=palm?classifyShape(s,r-l):strokeShape;
+        const off=POSTURES[shape].off;
+        let curMean=meanOff;
+        if(shape!==strokeShape&&ids.length){
+          curMean=0;for(const id of ids)curMean+=off[id];curMean/=ids.length;
+        }
+        const depth=rowDepth(shape,row,i);
         let tx=n.contactX==null?(l+r)/2:n.contactX+(l+r)/2-mid(p);
         if(k<start){
           const u=(k-prev.end)/(start-prev.end);
           tx=mix(prev.x,center,u)+(rub&&Math.abs(prev.x-center)<1?.26*Math.sin(2*Math.PI*u):0);
           if(n.verified||prev.n.verified||n.source==='human_edited')mask[k]=1;
         }
-        if(palm&&ids.length>1){
-          // Keep a wide chord inside a reachable palm so IK abduction cannot yank the wrist.
-          const width=Math.min(r-l,3.4);
-          tx+=width*direction*((j+.5)/ids.length-.5);
-        }
-        else if(!press)tx+=direction*(j-(ids.length-1)/2)*.52;
+        if(!press&&ids.length>1)tx+=direction*(off[i]-curMean);
         if(flick){
           const u=clamp((k-start)/(plan?.frames??5),0,1);
           if(plan?.chain&&plan.prev){
             const prevPlan=plan.prev,prevNote=prevPlan.cur.n,prevP=active[prevNote.eventIndex];
             const prevCenter=prevNote.contactX??mid(prevP);
-            const spread=direction*(j-(ids.length-1)/2)*.52;
+            const spread=ids.length>1?direction*(off[i]-curMean):0;
             const prevU=clamp((start-1-prevPlan.cur.start)/prevPlan.frames,0,1);
             const fromX=prevCenter+spread+prevPlan.dir*prevPlan.amp*prevU;
             const toX=tx+plan.dir*plan.amp;
@@ -185,6 +218,7 @@ function targets(h,count,notes,active,mask){
           }else tx+=(plan?.dir??direction)*(plan?.amp??2)*u;
         }
         tip.x[k]=clamp(tx,.04,15.96);tip.v[k]=depth;tip.note[k]=n;
+        frameShape[k]=pickShape(frameShape[k],shape);
       }
     }
     if(ids.length)for(let k=Math.max(0,start);k<=stop;k++)claims[k].push(claim);
@@ -267,21 +301,30 @@ function targets(h,count,notes,active,mask){
       if(c.flick){flickPlan=c.plan;flickStart=c.start}
     }
     const palm=uniq.some(c=>c.s.subPrimitive==='palm');
+    const shape=palm?(r-l>4?'wide_palm':'palm'):'join';
+    const off=POSTURES[shape].off;
+    let meanOff=0;
+    for(const i of ids)meanOff+=off[i];
+    meanOff/=ids.length;
+    frameShape[k]=shape;
     for(let j=0;j<ids.length;j++){
       const i=ids[j],tip=tips[i];
       let tx=(l+r)/2;
-      if(palm&&ids.length>1)tx+=Math.min(r-l,3.4)*direction*((j+.5)/ids.length-.5);
-      else tx+=direction*(j-(ids.length-1)/2)*.52;
+      if(ids.length>1)tx+=direction*(off[i]-meanOff);
       if(flickPlan){
         const u=clamp((k-flickStart)/flickPlan.frames,0,1);
         tx+=flickPlan.dir*flickPlan.amp*u;
       }
       const row=uniq.find(c=>c.ids.includes(i))?.s.row;
-      const vDepth=row==='upper'?.36:row==='lower'?.68:STRIKE_ROW[i];
+      const vDepth=rowDepth(shape,row,i);
       tip.x[k]=clamp(tx,.04,15.96);tip.v[k]=vDepth;tip.note[k]=lead;
     }
     for(let i=0;i<5;i++)if(!ids.includes(i)&&uniq.some(c=>c.ids.includes(i)))tips[i].note[k]=null;
   }
+  const refOffAt=(k,i)=>{
+    const sh=frameShape[k];
+    return !sh||sh==='press'?U_ROOT[i]:POSTURES[sh].off[i];
+  };
   // Cut the touch into the completed envelope, including any overlapping
   // hold. A higher surrounding flight needs longer ramps on its own side.
   for(const {n,start,up,down} of dips){
@@ -289,7 +332,7 @@ function targets(h,count,notes,active,mask){
     const fall=flightFrames(before).down,rise=flightFrames(after).up;
     let sum=0,num=0;
     for(let i=0;i<5;i++)if(tips[i].note[start]){
-      sum+=tips[i].x[start]-direction*U_ROOT[i];num++;
+      sum+=tips[i].x[start]-direction*refOffAt(start,i);num++;
     }
     const touchX=num?clamp(sum/num,0,16):x[start];
     for(let k=Math.max(0,start-fall);k<=Math.min(count-1,start+rise);k++){
@@ -302,7 +345,7 @@ function targets(h,count,notes,active,mask){
   let last=-1,prevGround=NaN,catchUp=0;
   for(let k=0;k<count;k++){
     let sum=0,num=0;
-    for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*U_ROOT[i];num++}
+    for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*refOffAt(k,i);num++}
     if(num&&z[k]<=floor+.01){
       const raw=clamp(sum/num,0,16);
       const merged=claims[k].length>1;
@@ -334,19 +377,144 @@ function targets(h,count,notes,active,mask){
     if(Math.abs(shift)<1e-4)continue;
     for(let j=k;j<count&&z[j]>floor+.01;j++)if(Number.isFinite(x[j]))x[j]+=shift;
   }
-  return {x,z,v,tips,air};
+  // Build continuous per-frame hand posture tracks so consecutive strikes lock
+  // hand spread/flatness and only morph on real posture changes or long idle.
+  const flat=array().fill(POSTURES.rest.flat);
+  const off=Array.from({length:5},(_,i)=>array().fill(POSTURES.rest.off[i]));
+  const rowV=Array.from({length:5},(_,i)=>array().fill(POSTURES.rest.upperV[i]));
+  const press=Array.from({length:5},()=>array());
+  const segs=[];
+  for(let k=0;k<count;k++){
+    let activeCount=0,lowerVotes=0;
+    for(let i=0;i<5;i++)if(tips[i].note[k]){
+      activeCount++;
+      if(tips[i].v[k]>=.55&&i>0&&i<4)lowerVotes++;
+    }
+    if(activeCount&&z[k]<=floor+.01){
+      const sh=frameShape[k]??'join',P=POSTURES[sh];
+      const lower=lowerVotes*2>activeCount;
+      flat[k]=P.flat;
+      for(let i=0;i<5;i++){
+        if(tips[i].note[k]){
+          off[i][k]=(tips[i].x[k]-x[k])*direction;
+          rowV[i][k]=tips[i].v[k];
+          press[i][k]=1;
+        }else{
+          off[i][k]=P.off[i];
+          rowV[i][k]=lower?P.lowerV[i]:P.upperV[i];
+          press[i][k]=0;
+        }
+      }
+      const prevSeg=segs.at(-1);
+      if(prevSeg&&prevSeg.end===k-1)prevSeg.end=k;
+      else segs.push({start:k,end:k});
+    }
+  }
+  if(segs.length){
+    const first=segs[0].start;
+    for(let k=0;k<first;k++){
+      const u=first-k>=PREP_FRAMES?0:cosine(1-(first-k)/PREP_FRAMES);
+      flat[k]=mix(POSTURES.rest.flat,flat[first],u);
+      for(let i=0;i<5;i++){
+        off[i][k]=mix(POSTURES.rest.off[i],off[i][first],u);
+        rowV[i][k]=mix(POSTURES.rest.upperV[i],rowV[i][first],u);
+      }
+    }
+    const applyRelease=(kA,g1,shapeA,hasAir)=>{
+      if(shapeA==='press'||hasAir)return;
+      const amp=Math.min(POSTURES[shapeA].liftCm,.85);
+      const len=Math.min(RELEASE_FRAMES,g1-kA);
+      if(len<=0)return;
+      const fade=Math.max(1,Math.min(8,Math.ceil(len/2)));
+      for(let d=1;d<=len;d++){
+        const k=kA+d;
+        if(z[k]>floor+.01)break;
+        z[k]=floor+amp*Math.pow(Math.sin(Math.PI*d/(len+1)),.85);
+        const pScale=d<=fade?1-cosine(d/fade):0;
+        for(let i=0;i<5;i++)press[i][k]=press[i][kA]*pScale;
+      }
+    };
+    for(let s=0;s<segs.length-1;s++){
+      const kA=segs[s].end,kB=segs[s+1].start,g0=kA+1,g1=kB-1,G=g1-g0+1;
+      if(G<=0)continue;
+      const shapeA=frameShape[kA]??'join',shapeB=frameShape[kB]??'join';
+      let hasAir=false;
+      for(let k=g0;k<=g1;k++)if(z[k]>floor+.01){hasAir=true;break}
+      if(G<=IDLE_TIMEOUT){
+        const lockedA=shapeA!=='press',lockedB=shapeB!=='press';
+        const ampA=POSTURES[shapeA].liftCm,ampB=POSTURES[shapeB].liftCm;
+        const liftScale=clamp((G*dt)/160,.18,1);
+        for(let k=g0;k<=g1;k++){
+          const lin=(k-kA)/(kB-kA),u=cosine(lin);
+          flat[k]=mix(flat[kA],flat[kB],u);
+          for(let i=0;i<5;i++){
+            off[i][k]=mix(off[i][kA],off[i][kB],u);
+            rowV[i][k]=mix(rowV[i][kA],rowV[i][kB],u);
+          }
+          if(lockedA&&lockedB){
+            if(!hasAir){
+              const amp=mix(ampA,ampB,u)*liftScale;
+              z[k]=floor+amp*Math.pow(Math.sin(Math.PI*lin),.85);
+              for(let i=0;i<5;i++){
+                if(press[i][kA]&&press[i][kB])press[i][k]=1;
+                else if(press[i][kA]||press[i][kB])press[i][k]=mix(press[i][kA],press[i][kB],u);
+              }
+            }
+          }else if((lockedA||lockedB)&&!hasAir){
+            const amp=mix(ampA,ampB,u)*liftScale;
+            if(amp>0)z[k]=floor+amp*Math.pow(Math.sin(Math.PI*lin),.85);
+            if(lockedA){
+              const pScale=lin<.5?1-cosine(lin*2):0;
+              for(let i=0;i<5;i++)press[i][k]=press[i][kA]*pScale;
+            }
+          }
+        }
+      }else{
+        applyRelease(kA,g1,shapeA,hasAir);
+        for(let k=g0;k<=g1;k++){
+          const uRest=cosine(clamp((k-(kA+IDLE_HOLD))/RELAX_FRAMES,0,1));
+          const uPrep=k<=kB-PREP_FRAMES?0:cosine(1-(kB-k)/PREP_FRAMES);
+          const curFlat=mix(flat[kA],POSTURES.rest.flat,uRest);
+          flat[k]=mix(curFlat,flat[kB],uPrep);
+          for(let i=0;i<5;i++){
+            const curOff=mix(off[i][kA],POSTURES.rest.off[i],uRest);
+            const curV=mix(rowV[i][kA],POSTURES.rest.upperV[i],uRest);
+            off[i][k]=mix(curOff,off[i][kB],uPrep);
+            rowV[i][k]=mix(curV,rowV[i][kB],uPrep);
+          }
+        }
+      }
+    }
+    const kLast=segs.at(-1).end;
+    if(kLast<count-1){
+      const shapeLast=frameShape[kLast]??'join';
+      let hasAir=false;
+      for(let k=kLast+1;k<Math.min(count,kLast+RELEASE_FRAMES+1);k++)if(z[k]>floor+.01){hasAir=true;break}
+      applyRelease(kLast,count-1,shapeLast,hasAir);
+      for(let k=kLast+1;k<count;k++){
+        const uRest=cosine(clamp((k-(kLast+IDLE_HOLD))/RELAX_FRAMES,0,1));
+        flat[k]=mix(flat[kLast],POSTURES.rest.flat,uRest);
+        for(let i=0;i<5;i++){
+          off[i][k]=mix(off[i][kLast],POSTURES.rest.off[i],uRest);
+          rowV[i][k]=mix(rowV[i][kLast],POSTURES.rest.upperV[i],uRest);
+        }
+      }
+    }
+  }
+  return {x,z,v,tips,air,flat,off,rowV,press,shape:frameShape};
 }
 
 // Evaluate one chain for collision candidates without building an entire pose.
-function digit(dir,i,tip,k,x,rock,lift){
-  const n=tip.note[k];
+function digit(dir,i,track,k,x,rock,lift){
+  const tip=track.tips[i],n=tip.note[k];
   // Solve at a fixed origin to avoid the IK module's absolute 6-lane height cap.
   const root={x:dir*U_ROOT[i],deckV:1.04+V_ROOT[i]/3,z:1.82+(i ? .33 : .28),p:-.075};
-  const target={x:n?tip.x[k]-x:dir*REST_OFF[i],v:n?tip.v[k]:STRIKE_ROW[i],
-    pressure:n?1:0,isAir:lift>.8,overhang:true,rebound:0};
-  const chain=solveRigidDigitChain(i,root,target,n?.primitive==='PALM_JOIN' ? .85 : .22,1.82,0);
+  const p=n?1:(lift>.014?track.press[i][k]:0);
+  const target={x:n?tip.x[k]-x:dir*track.off[i][k],v:n?tip.v[k]:track.rowV[i][k],
+    pressure:p,isAir:lift>.8,overhang:true,rebound:0};
+  const chain=solveRigidDigitChain(i,root,target,track.flat[k],1.82,0);
   for(const name of ['mcp','pip','dip','tip']){
-    const p=chain[name];p.x+=x;p.deckV+=rock;p.z+=lift-1.82;
+    const q=chain[name];q.x+=x;q.deckV+=rock;q.z+=lift-1.82;
   }
   // Remove sub-ulp IK roundoff at a fully pressed fingertip.
   chain.tip.z=Math.max(0,chain.tip.z);
@@ -361,7 +529,7 @@ function rigid(h,b,t,k,xBody){
   const fingers=t.tips.map((tip,i)=>{
     const n=tip.note[k],pressure=n?1:0;
     if(n&&!isAir)current=n;
-    const chain=digit(dir,i,tip,k,x,rock,lift);
+    const chain=digit(dir,i,t,k,x,rock,lift);
     const pressed=onDeck(chain);
     return {...chain,id:h+(i+1),num:i+1,nameCn:'拇食中无小'[i],fullCn:(h==='L'?'左':'右')+'拇食中无小'[i],
       pressure,pressed,holding:!!(pressed&&n?.endMs>n?.ms),role:n?.kind.toUpperCase()??(isAir?'AIR':'IDLE'),
@@ -378,38 +546,85 @@ function rigid(h,b,t,k,xBody){
   hand.airPhase=hand.contact?'触板':hand.irMask?'滞空':isAir?(t.z[k]>t.z[k-1]?'上升':'回落'):'悬停';
   return hand;
 }
+function blendJoint(a,b,u,floorZ=false){
+  const z=mix(a.z,b.z,u);
+  return {x:mix(a.x,b.x,u),deckV:mix(a.deckV,b.deckV,u),z:floorZ?Math.max(0,z):z,p:mix(a.p??0,b.p??0,u)};
+}
+function blendHand(raw,syn,u,t,k){
+  const pick=u>=.5?syn:raw;
+  const rawDeckV=raw.deckV??(raw.wrist.deckV-1.08);
+  const deckV=mix(rawDeckV,syn.deckV,u);
+  const palm=blendJoint(raw.palm,syn.palm,u);
+  const wrist=blendJoint(raw.wrist,syn.wrist,u);
+  const elbow=blendJoint(raw.elbow,syn.elbow,u);
+  const shoulder=blendJoint(raw.shoulder,syn.shoulder,u);
+  const fingers=syn.fingers.map((sf,i)=>{
+    const rf=raw.fingers[i],pf=u>=.5?sf:rf;
+    const mcp=blendJoint(rf.mcp,sf.mcp,u),pip=blendJoint(rf.pip,sf.pip,u);
+    const dip=blendJoint(rf.dip,sf.dip,u),tip=blendJoint(rf.tip,sf.tip,u,true);
+    const pressure=mix(rf.pressure??0,sf.pressure??0,u);
+    const f={...pf,mcp,pip,dip,tip,pressure,
+      targetLane:rf.targetLane!=null&&sf.targetLane!=null?mix(rf.targetLane,sf.targetLane,u):pf.targetLane};
+    f.pressed=onDeck(f);
+    f.holding=!!(f.pressed&&pf.holding);
+    return f;
+  });
+  const isAir=palm.z-.30>.8;
+  const hand={...pick,palm,wrist,elbow,shoulder,deckV,anchored:false,
+    yawRad:mix(raw.yawRad??0,syn.yawRad??0,u),isAir,
+    isMultiFingerActive:fingers.filter(f=>f.pressed).length>1,fingers};
+  Object.assign(hand,sampleHand(hand,IR));
+  hand.airPhase=hand.contact?'触板':hand.irMask?'滞空':isAir?(t.z[k]>t.z[k-1]?'上升':'回落'):'悬停';
+  return hand;
+}
 
 export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
-  const count=Math.ceil(doc.chart.durationMs/dt)+1,mask=new Float32Array(count);
+  const count=Math.ceil(doc.chart.durationMs/dt)+1;
+  const masks={L:new Float32Array(count),R:new Float32Array(count)};
+  const mask=new Float32Array(count);
   const pure=mode==='annotations_only',original=mode==='solver_only';
-  if(pure)mask.fill(1);
-  else if(!original)for(const n of doc.notes){
-    if(!n.verified&&n.source!=='human_edited')continue;
-    const air=airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
-    const dip=isDip(n),{up,down}=dip?flightFrames(n.airAction?.peakCm??IR.peak):{};
-    const start=frame(n.ms)-(dip?up+down:n.airAction?.motion==='lower'?24:0);
-    let end=frame(n.endMs)+(dip?up+2+down:air?24:5);
-    // A verified palm with simultaneous AIR must keep the edited center through
-    // takeoff; otherwise hybrid blend snaps back to the unedited solver x.
-    if(!air)for(const o of doc.notes){
-      if(frame(o.ms)!==frame(n.ms)||!sides(o.hand).some(side=>sides(n.hand).includes(side)))continue;
-      if(!(airborne(o)||o.airAction||o.primitive==='CLOTH_AIR'))continue;
-      const odip=isDip(o),flight=odip?flightFrames(o.airAction?.peakCm??IR.peak):null;
-      end=Math.max(end,frame(o.endMs)+(odip?flight.up+2+flight.down:24));
+  if(pure){masks.L.fill(1);masks.R.fill(1)}
+  else if(!original){
+    const markRange=(h,start,end)=>{
+      const m=masks[h];
+      for(let k=Math.max(0,start-16);k<=Math.min(count-1,end+16);k++)
+        m[k]=Math.max(m[k],cosine(1-Math.max(start-k,k-end,0)/16));
+    };
+    for(const n of doc.notes){
+      if(!n.verified&&n.source!=='human_edited')continue;
+      const air=airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
+      const dip=isDip(n),{up,down}=dip?flightFrames(n.airAction?.peakCm??IR.peak):{};
+      if(n.slideRelays.length&&!air){
+        for(const seg of n.slideRelays){
+          const start=frame(seg.startMs),end=frame(seg.endMs)+5;
+          for(const h of sides(seg.hand))markRange(h,start,end);
+        }
+        continue;
+      }
+      const start=frame(n.ms)-(dip?up+down:n.airAction?.motion==='lower'?24:0);
+      let end=frame(n.endMs)+(dip?up+2+down:air?24:5);
+      // A verified palm with simultaneous AIR must keep the edited center through
+      // takeoff; otherwise hybrid blend snaps back to the unedited solver x.
+      if(!air)for(const o of doc.notes){
+        if(frame(o.ms)!==frame(n.ms)||!sides(o.hand).some(side=>sides(n.hand).includes(side)))continue;
+        if(!(airborne(o)||o.airAction||o.primitive==='CLOTH_AIR'))continue;
+        const odip=isDip(o),flight=odip?flightFrames(o.airAction?.peakCm??IR.peak):null;
+        end=Math.max(end,frame(o.endMs)+(odip?flight.up+2+flight.down:24));
+      }
+      for(const h of sides(n.hand))markRange(h,start,end);
     }
-    for(let k=Math.max(0,start-16);k<=Math.min(count-1,end+16);k++)
-      mask[k]=Math.max(mask[k],cosine(1-Math.max(start-k,k-end,0)/16));
   }
   const tracks={},curves={};
   function updateAnchors(){
     for(const h of ['L','R'])curves[h]=wristCurve(original?[]:doc.wristAnchors[h]);
   }
   updateAnchors();
-  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,mask);
-  if(original)mask.fill(0);
+  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h]);
+  if(original){masks.L.fill(0);masks.R.fill(0)}
+  for(let k=0;k<count;k++)mask[k]=Math.max(masks.L[k],masks.R[k]);
   const index=ms=>clamp(frame(ms),0,count-1);
   function sample(h,ms,k=index(ms)){
-    const a=tracks[h],u=mask[k];
+    const a=tracks[h],u=masks[h][k];
     let x=a.x[k],zCm=a.z[k],deckV=a.v[k];
     if(u<1){
       const t=solver.tracks?.[h];
@@ -425,17 +640,26 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   }
   function evalPoseAt(ms){
     const k=index(ms),a=sample('L',ms,k),b=sample('R',ms,k);
-    if(!mask[k]&&!a.anchored&&!b.anchored)return solver.evalPoseAt(ms);
-    const raw=mask[k]?null:solver.evalPoseAt(ms);
-    const xBody=raw?.xBody??clamp((a.x+b.x)/2,5.8,10.2);
-    const L=raw&&!a.anchored?raw.L:rigid('L',a,tracks.L,k,xBody);
-    const R=raw&&!b.anchored?raw.R:rigid('R',b,tracks.R,k,xBody);
+    const uL=masks.L[k],uR=masks.R[k];
+    if(!uL&&!uR&&!a.anchored&&!b.anchored)return solver.evalPoseAt(ms);
+    const needRaw=(!a.anchored&&uL<1)||(!b.anchored&&uR<1);
+    const raw=needRaw?solver.evalPoseAt(ms):null;
+    const synXBody=clamp((a.x+b.x)/2,5.8,10.2);
+    const uBody=a.anchored||b.anchored?1:Math.max(uL,uR);
+    const xBody=raw?mix(raw.xBody,synXBody,uBody):synXBody;
+    const evalSide=(h,w,u)=>{
+      if(w.anchored||u>=1)return rigid(h,w,tracks[h],k,xBody);
+      if(u<=0)return {...raw[h]};
+      const tr=tracks[h],synW={x:tr.x[k],zCm:tr.z[k],deckV:tr.v[k],anchored:false};
+      return blendHand(raw[h],rigid(h,synW,tr,k,synXBody),u,tr,k);
+    };
+    const L=evalSide('L',a,uL),R=evalSide('R',b,uR);
     const wristCrossed=L.wrist.x>R.wrist.x;
     L.isCross=R.isCross=wristCrossed;
     return {ms,xBody,L,R,wristCrossed,irMask:L.irMask|R.irMask};
   }
   function evalDigit(h,k,i,w){
-    return digit(sign(h),i,tracks[h].tips[i],k,w.x,w.deckV-.62,Math.max(0,w.zCm/IR.zScale-.30));
+    return digit(sign(h),i,tracks[h],k,w.x,w.deckV-.62,Math.max(0,w.zCm/IR.zScale-.30));
   }
-  return {mode,count,mask,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors};
+  return {mode,count,mask,masks,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors};
 }

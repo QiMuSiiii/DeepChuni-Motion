@@ -93,7 +93,7 @@ export function diagnose(pc,activeNotes,doc,synth){
         if(relay&&!sides(relay.hand).includes(h))continue;
         // Solver ownership comes from the pads, not the prefilled labels.
         const k=Math.round(n.ms/dt);
-        if(!synth.mask[k]&&synth.solver.tracks?.[h]&&!synth.sample(h,n.ms,k).anchored)continue;
+        if(!(synth.masks?.[h]?.[k]??synth.mask[k])&&synth.solver.tracks?.[h]&&!synth.sample(h,n.ms,k).anchored)continue;
         if(gap(contactRange(q,activeNotes[q.eventIndex],n.ms),contactRange(n,activeNotes[n.eventIndex],n.ms))>maxSpan)
           add('FINGER_SPAN_OVERFLOW',n.ms,h,[q.noteId,n.noteId]);
       }
@@ -144,7 +144,7 @@ export function diagnose(pc,activeNotes,doc,synth){
       }
       state.prev=w;
       let size=0,min=Infinity,max=-Infinity,leftId,rightId;
-      const raw=!synth.mask[k]&&!w.anchored?synth.solver.tracks?.[h]:null;
+      const raw=!(synth.masks?.[h]?.[k]??synth.mask[k])&&!w.anchored?synth.solver.tracks?.[h]:null;
       const bits=raw?state.bits[k]:0;
       for(let i=0;i<5;i++){
         if(raw){

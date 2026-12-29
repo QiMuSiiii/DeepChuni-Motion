@@ -1220,3 +1220,174 @@ test('dense same-hand flick stream oscillates without teleports',async()=>{
     assert.deepEqual(issues(m,mode).filter(i=>i.severity==='error'&&['OVERSPEED_X','OVERSPEED_ARM'].includes(i.code)),[]);
   }
 });
+
+test('three palm postures distinguish join, ordinary palm, and wide splayed palm geometry',async()=>{
+  const build=async(chart,sub,fingers)=>{
+    const m=await prefill({chartText:chart});
+    for(const n of m.doc.notes){
+      Object.assign(n,{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+        subPrimitive:sub,fingers,slideRelays:[],airAction:null,row:'upper'});
+    }
+    const t=synth(m,'annotations_only'),hitMs=m.doc.notes[0].ms;
+    const nextMs=m.doc.notes.find(n=>n.ms>hitMs).ms;
+    const hit=t.evalPoseAt(hitMs).L,gap=t.evalPoseAt((hitMs+nextMs)/2).L;
+    const xs=hit.fingers.map(f=>f.tip.x),xs4=xs.slice(1);
+    const span4=Math.max(...xs4)-Math.min(...xs4),span5=Math.max(...xs)-Math.min(...xs);
+    const pipArch=hit.fingers.slice(1).reduce((s,f)=>s+(f.pip.z-f.mcp.z),0)/4;
+    const thumbOut=Math.abs(hit.fingers[0].tip.x-hit.palm.x);
+    for(const [i,f] of hit.fingers.entries()){
+      let len=0,prev;
+      for(const j of [f.mcp,f.pip,f.dip,f.tip]){
+        if(prev)len+=Math.hypot(j.x-prev.x,3*(j.deckV-prev.deckV),j.z-prev.z);
+        prev=j;
+      }
+      assert.ok(Math.abs(len-FREE_LEN[i])<1e-5);
+    }
+    assert.deepEqual(motionErrors(m,'annotations_only'),[]);
+    return {hit,gap,span4,span5,pipArch,thumbOut};
+  };
+  const join=await build('bpm 0 200\nbeat 0 4/4\ntap 96 4-7\ntap 144 4-7\ntap 192 4-7','join',['L2','L3','L4','L5']);
+  const palm=await build('bpm 0 200\nbeat 0 4/4\ntap 96 4-7\ntap 144 4-7\ntap 192 4-7','palm',['L2','L3','L4','L5']);
+  const wide=await build('bpm 0 200\nbeat 0 4/4\ntap 96 2-8\ntap 144 2-8\ntap 192 2-8','palm',['L1','L2','L3','L4','L5']);
+  const wideChord=await build('bpm 0 200\nbeat 0 4/4\ntap 96 2-4\ntap 96 6-8\ntap 144 2-4\ntap 144 6-8','palm',['L2','L3','L4','L5']);
+  // Lateral finger spread strictly widens: join < ordinary palm < wide splayed palm.
+  assert.ok(join.span4<1.25,'join tightly joined: '+join.span4);
+  assert.ok(join.span4+0.7<palm.span4&&palm.span4+0.7<wide.span4,
+    `spans: join=${join.span4} palm=${palm.span4} wide=${wide.span4}`);
+  assert.ok(wideChord.span4>palm.span4+0.7,'wide chord derives wide palm spread');
+  // Thumb splays forcefully outward in wide palm (even when only 4 fingers are marked on a wide chord).
+  assert.ok(join.thumbOut<palm.thumbOut&&palm.thumbOut<wide.thumbOut);
+  assert.ok(wideChord.thumbOut>palm.thumbOut+0.4);
+  assert.ok(join.span5<palm.span5&&palm.span5<wide.span5);
+  // Finger arch/cupping monotonically flattens: join (cupped) > palm (flatter) > wide_palm (flat/straight).
+  assert.ok(join.pipArch>palm.pipArch+0.10&&palm.pipArch>wide.pipArch+0.08,
+    `pipArch: join=${join.pipArch} palm=${palm.pipArch} wide=${wide.pipArch}`);
+  // Between-strike vertical lift: join is shallow/low, palm & wide_palm lift higher without triggering IR.
+  assert.equal(join.gap.contact,false);assert.equal(palm.gap.contact,false);assert.equal(wide.gap.contact,false);
+  assert.ok(join.gap.palmHeightCm>join.hit.palmHeightCm+0.25);
+  assert.ok(palm.gap.palmHeightCm>join.gap.palmHeightCm+0.40);
+  assert.ok(wide.gap.palmHeightCm>=palm.gap.palmHeightCm);
+  assert.ok(wide.gap.palmHeightCm<IR.beams[0].z);
+});
+
+test('between-strike posture lock eliminates join stream jitter and morphs on shape change or long idle',async()=>{
+  const chart=[
+    'bpm 0 200','beat 0 4/4',
+    // 4 consecutive join hits (150ms apart)
+    'tap 96 4-7','tap 144 4-7','tap 192 4-7','tap 240 4-7',
+    // transitions: palm (<=4), wide palm (>4), INDEP_PRESS
+    'tap 288 4-7','tap 336 2-8','tap 384 5-6',
+    // long idle (> 700ms) followed by a join tap
+    'tap 672 4-7'
+  ].join('\n');
+  const m=await prefill({chartText:chart}),ns=m.doc.notes;
+  for(let i=0;i<4;i++)Object.assign(ns[i],{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['L2','L3','L4','L5'],slideRelays:[],airAction:null,row:'upper'});
+  Object.assign(ns[4],{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'palm',fingers:['L2','L3','L4','L5'],slideRelays:[],airAction:null,row:'upper'});
+  Object.assign(ns[5],{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'palm',fingers:['L1','L2','L3','L4','L5'],slideRelays:[],airAction:null,row:'upper'});
+  label(ns[6],'L','press',['L3']);
+  Object.assign(ns[7],{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['L2','L3','L4','L5'],slideRelays:[],airAction:null,row:'upper'});
+  const t=synth(m,'annotations_only');
+  const ref=t.evalPoseAt(ns[0].ms).L;
+  const refOff=ref.fingers.map(f=>f.tip.x-ref.palm.x);
+  const refArch=ref.fingers.slice(1).map(f=>f.pip.z-f.mcp.z);
+  let maxOffDrift=0,maxArchDrift=0,maxWristXDrift=0,maxStepZ=0,gapMinZ=Infinity,gapMaxZ=0;
+  let prevZ=ref.palmHeightCm;
+  for(let ms=ns[0].ms;ms<=ns[3].ms+16;ms+=dt){
+    const h=t.evalPoseAt(ms).L;
+    maxWristXDrift=Math.max(maxWristXDrift,Math.abs(h.wrist.x-ref.wrist.x));
+    maxStepZ=Math.max(maxStepZ,Math.abs(h.palmHeightCm-prevZ));
+    prevZ=h.palmHeightCm;
+    for(let i=0;i<5;i++)maxOffDrift=Math.max(maxOffDrift,Math.abs((h.fingers[i].tip.x-h.palm.x)-refOff[i]));
+    for(let i=1;i<5;i++)maxArchDrift=Math.max(maxArchDrift,Math.abs((h.fingers[i].pip.z-h.fingers[i].mcp.z)-refArch[i-1]));
+    if(!h.contact){gapMinZ=Math.min(gapMinZ,h.palmHeightCm);gapMaxZ=Math.max(gapMaxZ,h.palmHeightCm)}
+  }
+  // Across the entire join stream, finger spread and curl stay rigidly locked with zero REST_OFF snap.
+  assert.ok(maxOffDrift<1e-4,'finger lateral offset drifted in join stream: '+maxOffDrift);
+  assert.ok(maxArchDrift<1e-4,'finger arch/curl jittered in join stream: '+maxArchDrift);
+  assert.ok(maxWristXDrift<1e-4,'wrist drifted laterally in stationary join stream: '+maxWristXDrift);
+  assert.ok(maxStepZ<0.25,'vertical hinge lift must be smooth: '+maxStepZ);
+  assert.ok(gapMaxZ>ref.palmHeightCm+0.25&&gapMaxZ<ref.palmHeightCm+1.0,'shallow join lift: '+gapMaxZ);
+  // Smooth morphing across different hand shapes (join -> palm -> wide_palm -> press).
+  const span4=ms=>{const xs=t.evalPoseAt(ms).L.fingers.slice(1).map(f=>f.tip.x);return Math.max(...xs)-Math.min(...xs)};
+  const midJP=span4((ns[3].ms+ns[4].ms)/2),midPW=span4((ns[4].ms+ns[5].ms)/2);
+  assert.ok(midJP>span4(ns[3].ms)+0.15&&midJP<span4(ns[4].ms)-0.15);
+  assert.ok(midPW>span4(ns[4].ms)+0.15&&midPW<span4(ns[5].ms)-0.15);
+  // Long idle relaxation: holds join posture shortly after a join hit, relaxes to rest after > 600ms.
+  const idleChart=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 4-7\ntap 480 4-7'});
+  for(const n of idleChart.doc.notes)Object.assign(n,{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['L2','L3','L4','L5'],slideRelays:[],airAction:null,row:'upper'});
+  const it=synth(idleChart,'annotations_only'),t0=idleChart.doc.notes[0].ms;
+  const spanAtMs=ms=>{const xs=it.evalPoseAt(ms).L.fingers.slice(1).map(f=>f.tip.x);return Math.max(...xs)-Math.min(...xs)};
+  assert.ok(Math.abs(spanAtMs(t0+200)-spanAtMs(t0))<0.02,'short pause holds join posture');
+  assert.ok(spanAtMs(t0+700)>1.95,'long idle relaxes back toward REST_OFF');
+  assert.ok(it.tracks.L.flat[Math.round((t0+700)/dt)]<0.25,'long idle relaxes flatness to rest');
+});
+
+test('hybrid mode smoothly blends joints across mask 0 -> 0.05 -> 0.5 -> 1 -> 0 and isolates unedited hand',async()=>{
+  const {input}=await loadCatalog('3-2'),m=await prefill(input);
+  const rn=m.doc.notes.find(n=>n.hand==='R'&&n.kind==='tap'&&n.ms>3000);
+  assert.ok(rn);
+  const targetX=rn.r+0.5<=15?rn.r+0.5:Math.max(8,rn.l-0.5);
+  Object.assign(rn,{verified:true,source:'human_edited',hand:'R',primitive:'PALM_JOIN',
+    subPrimitive:'palm',fingers:['R2','R3','R4','R5'],slideRelays:[],airAction:null,row:'upper',contactX:targetX});
+  const t=synth(m,'hybrid'),pure=synth(m,'annotations_only'),start=Math.round(rn.ms/dt);
+  // Per-hand masks: editing only a right-hand note leaves masks.L at 0 everywhere.
+  assert.equal(t.masks.L[start],0);
+  assert.equal(t.masks.R[start],1);
+  assert.equal(t.masks.R[start-16],0);
+  assert.ok(t.masks.R[start-14]>0.02&&t.masks.R[start-14]<0.08,'near 0.05 entry blend');
+  assert.ok(Math.abs(t.masks.R[start-8]-0.5)<0.02,'0.5 midpoint entry blend');
+  const exitMid=start+5+8;
+  assert.ok(Math.abs(t.masks.R[exitMid]-0.5)<0.02,'0.5 midpoint exit blend');
+  assert.equal(t.masks.R[start+5+16],0);
+  // Check exact joint interpolation at intermediate mask points (~0.05 and ~0.5) on both entry and exit.
+  for(const k of [start-14,start-8,start+5+8,start+5+14]){
+    const ms=k*dt,u=t.masks.R[k],hyb=t.evalPoseAt(ms),raw=m.timeline.evalPoseAt(ms),syn=pure.evalPoseAt(ms);
+    assert.ok(u>0&&u<1);
+    for(const j of ['palm','wrist']){
+      for(const c of ['x','deckV','z']){
+        const exp=raw.R[j][c]+(syn.R[j][c]-raw.R[j][c])*u;
+        assert.ok(Math.abs(hyb.R[j][c]-exp)<1e-4,`${j}.${c} at k=${k} u=${u}`);
+      }
+    }
+    const rawDeckV=raw.R.deckV??(raw.R.wrist.deckV-1.08);
+    assert.ok(Math.abs(hyb.R.deckV-(rawDeckV+(syn.R.deckV-rawDeckV)*u))<1e-4);
+    for(let i=0;i<5;i++){
+      for(const j of ['mcp','pip','dip','tip']){
+        for(const c of ['x','deckV','z']){
+          const exp=raw.R.fingers[i][j][c]+(syn.R.fingers[i][j][c]-raw.R.fingers[i][j][c])*u;
+          assert.ok(Math.abs(hyb.R.fingers[i][j][c]-exp)<1e-4,`finger ${i} ${j}.${c} at k=${k}`);
+        }
+      }
+      const expP=(raw.R.fingers[i].pressure??0)+((syn.R.fingers[i].pressure??0)-(raw.R.fingers[i].pressure??0))*u;
+      assert.ok(Math.abs(hyb.R.fingers[i].pressure-expP)<1e-4);
+    }
+  }
+  // Check continuity across the entire 0 -> 1 -> 0 window: no 1-frame snap at mask boundaries,
+  // and unedited left hand remains bit-for-bit identical to solver.evalPoseAt(ms).L.
+  let prev=null;
+  for(let k=start-18;k<=start+5+18;k++){
+    const ms=k*dt,hyb=t.evalPoseAt(ms),raw=m.timeline.evalPoseAt(ms);
+    assert.equal(hyb.L.wrist.x,raw.L.wrist.x);
+    assert.equal(hyb.L.palm.z,raw.L.palm.z);
+    for(let i=0;i<5;i++){
+      assert.equal(hyb.L.fingers[i].tip.x,raw.L.fingers[i].tip.x);
+      assert.equal(hyb.L.fingers[i].tip.z,raw.L.fingers[i].tip.z);
+    }
+    if(prev&&(k===start-15||k===start+5+16)){
+      // Boundary frames where mask transitions 0 -> 0.01 and 0.01 -> 0 must never hard-switch.
+      const dw=Math.hypot(hyb.R.wrist.x-prev.R.wrist.x,hyb.R.wrist.deckV-prev.R.wrist.deckV,hyb.R.wrist.z-prev.R.wrist.z);
+      assert.ok(dw<0.15,'boundary wrist snap at k='+k+': '+dw);
+      for(let i=0;i<5;i++){
+        const a=hyb.R.fingers[i].tip,b=prev.R.fingers[i].tip;
+        const df=Math.hypot(a.x-b.x,a.deckV-b.deckV,a.z-b.z);
+        assert.ok(df<0.15,`boundary tip ${i} snap at k=${k}: ${df}`);
+      }
+    }
+    prev=hyb;
+  }
+});
