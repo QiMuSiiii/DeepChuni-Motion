@@ -80,7 +80,12 @@ export function diagnose(pc,activeNotes,doc,synth){
         continue;
       }
       const a=up[h];
-      if(a&&n.ms>a.ms&&n.ms-a.ms<cooldown&&n.subPrimitive!=='air_dip'&&!['dip','air_dip'].includes(n.airAction?.motion))
+      // A same-hand AIR attached to this tap, or a still-active AIR-HOLD,
+      // belongs to one continuous airborne action rather than a landing.
+      const mergedAir=doc.notes.some(o=>sides(o.hand).includes(h)&&airborne(o)&&o.subPrimitive!=='air_dip'&&
+        !['dip','air_dip'].includes(o.airAction?.motion)&&(Math.abs(o.ms-n.ms)<2||
+        ((o.kind==='airhold'||o.kind==='airslide')&&o.ms<=n.ms&&n.ms<=o.endMs)));
+      if(a&&n.ms>a.ms&&n.ms-a.ms<cooldown&&!mergedAir&&n.subPrimitive!=='air_dip'&&!['dip','air_dip'].includes(n.airAction?.motion))
         add('AIR_FLIGHT_SHORT',n.ms,h,[a.noteId,n.noteId],'warn');
       held[h]=held[h].filter(q=>q.endMs>=n.ms-2);
       for(const q of held[h]){

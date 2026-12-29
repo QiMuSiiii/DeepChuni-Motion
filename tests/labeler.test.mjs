@@ -1130,3 +1130,93 @@ test('LXNS CDN fallback serves music and jacket with Range and local cache',asyn
   assert.equal(cdnHits,hits);
   assert.equal((await fetch(base+'music/8')).status,404);
 });
+
+const wristPath=(t,h,from,to)=>{
+  const xs=[],zs=[];
+  for(let ms=from;ms<=to+1e-6;ms+=dt){
+    const p=t.evalPoseAt(ms)[h];
+    xs.push(p.wrist.x);zs.push(p.palmHeightCm);
+  }
+  let maxDx=0;for(let i=1;i<xs.length;i++)maxDx=Math.max(maxDx,Math.abs(xs[i]-xs[i-1]));
+  return {xs,zs,maxDx};
+};
+const motionErrors=(m,mode='annotations_only')=>issues(m,mode).filter(i=>
+  ['OVERSPEED_X','OVERSPEED_ARM','AIR_FLIGHT_SHORT'].includes(i.code));
+
+test('overlapping same-hand AIR notes merge into one continuous flight',async()=>{
+  const labelAir=(n,sub)=>Object.assign(n,{verified:true,source:'human_edited',hand:'L',primitive:'CLOTH_AIR',
+    subPrimitive:sub,fingers:['L2','L3'],slideRelays:[],
+    airAction:{motion:n.endMs>n.ms?'hold':'raise',dir:n.airDir??'up',peakCm:IR.peak,targetX:(n.l+n.r+1)/2},row:'upper'});
+  const staggered=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 4-6\n  air upleft\ntap 120 4-6\n  air up\ntap 384 8-10'});
+  for(const n of staggered.doc.notes){
+    if(n.kind==='air')labelAir(n,'air_wave');
+    else if(n.l<=6)label(n,'L','press',['L3']);
+    else label(n,'R','press',['R3']);
+  }
+  const airs=staggered.doc.notes.filter(n=>n.kind==='air');
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(staggered,mode),path=wristPath(t,'L',airs[0].ms,airs[1].ms+180);
+    assert.ok(path.maxDx<0.45,mode+' staggered AIR max|dx|='+path.maxDx);
+    for(let ms=airs[0].ms+80;ms<=airs[1].ms+40;ms+=dt)
+      assert.ok(t.evalPoseAt(ms).L.palmHeightCm>IR.beams[0].z,mode+' landed between merged AIR notes at '+ms);
+    assert.deepEqual(motionErrors(staggered,mode),[]);
+  }
+  const holds=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-6\n  airhold -> 576\ntap 288 5-7\n  airhold -> 576\ntap 768 8-10'});
+  for(const n of holds.doc.notes){
+    if(n.kind==='airhold')labelAir(n,'air_hold');
+    else if(n.kind==='tap'&&n.l<8)label(n,'L','press',['L3']);
+    else label(n,'R','press',['R3']);
+  }
+  const holdNotes=holds.doc.notes.filter(n=>n.kind==='airhold');
+  const holdPath=wristPath(synth(holds,'annotations_only'),'L',holdNotes[0].ms,holdNotes[0].endMs);
+  assert.ok(holdPath.maxDx<0.45,'overlapping AIR-HOLD max|dx|='+holdPath.maxDx);
+  assert.ok(holdPath.zs.every((z,i)=>i===0||holdPath.zs[i-1]<IR.peak-1||z>IR.beams[0].z));
+  assert.deepEqual(motionErrors(holds),[]);
+  const dipChart=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 6-8\n  airhold -> 576\ntap 384 4-6\n  air up\ntap 768 4-6'});
+  const hold=dipChart.doc.notes.find(n=>n.kind==='airhold'),dip=dipChart.doc.notes.find(n=>n.kind==='air');
+  for(const n of dipChart.doc.notes){
+    if(n.kind==='tap')label(n,'R','press',['R3']);
+    else Object.assign(n,{hand:'L',fingers:['L2','L3'],verified:true,source:'human_edited',slideRelays:[]});
+  }
+  dip.subPrimitive='air_dip';dip.airAction.motion='air_dip';
+  const dipSynth=synth(dipChart,'annotations_only');
+  assert.ok(dipSynth.evalPoseAt(dip.ms).L.contact);
+  assert.equal(dipSynth.evalPoseAt(dip.ms-200).L.palmHeightCm,hold.airAction.peakCm);
+  assert.deepEqual(issues(dipChart,'annotations_only').filter(i=>i.code==='OVERSPEED_ARM'),[]);
+});
+
+test('parallel overlapping same-hand slides and end flick keep a smooth wrist',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nslide 192 2-4 -> 576 8-10\nslide 288 3-5 -> 576 9-11\nflick 576 9-11\ntap 768 4-6'});
+  for(const n of m.doc.notes){
+    if(n.kind==='slide')label(n,'L','glide',['L2','L3']);
+    else if(n.kind==='flick')label(n,'L','flick',['L2','L3']);
+    else label(n,'R','press',['R3']);
+  }
+  const slides=m.doc.notes.filter(n=>n.kind==='slide'),flick=m.doc.notes.find(n=>n.kind==='flick');
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(m,mode),path=wristPath(t,'L',slides[0].ms,flick.ms+80);
+    assert.ok(path.maxDx<0.45,mode+' slide max|dx|='+path.maxDx);
+    const join=Math.round((slides[1].ms-slides[0].ms)/dt);
+    assert.ok(Math.abs(path.xs[join]-path.xs[join-1])<0.25,mode+' slide join snap');
+    const end=Math.round((flick.ms-slides[0].ms)/dt);
+    assert.ok(Math.abs(path.xs[end]-path.xs[end-1])<0.25,mode+' slide/flick handoff snap');
+    assert.deepEqual(motionErrors(m,mode).filter(i=>i.code!=='AIR_FLIGHT_SHORT'),[]);
+  }
+});
+
+test('dense same-hand flick stream oscillates without teleports',async()=>{
+  const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\nflick 96 8-15\nflick 112 8-15\nflick 128 8-15\nflick 144 8-15\nflick 160 8-15\nflick 176 8-15\nflick 192 8-15\nflick 208 8-15\ntap 320 4-6'});
+  for(const n of m.doc.notes){
+    if(n.kind==='flick')label(n,'R','flick',['R2','R3']);
+    else label(n,'L','press',['L3']);
+  }
+  const flicks=m.doc.notes.filter(n=>n.kind==='flick');
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(m,mode),path=wristPath(t,'R',flicks[0].ms,flicks.at(-1).ms+60);
+    assert.ok(path.maxDx<0.85,mode+' flick max|dx|='+path.maxDx);
+    for(let i=1;i<path.xs.length;i++)assert.ok(Math.abs(path.xs[i]-path.xs[i-1])<1.2,mode+' 1-frame flick teleport');
+    const turns=path.xs.slice(1).map((x,i)=>Math.sign(x-path.xs[i])).filter(Boolean);
+    assert.ok(turns.some((s,i)=>i&&s!==turns[i-1]),mode+' flick stream did not oscillate');
+    assert.deepEqual(issues(m,mode).filter(i=>i.severity==='error'&&['OVERSPEED_X','OVERSPEED_ARM'].includes(i.code)),[]);
+  }
+});
