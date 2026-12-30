@@ -35,6 +35,7 @@ const IDLE_HOLD=Math.round(420/dt);
 const RELAX_FRAMES=Math.round(200/dt);
 const PREP_FRAMES=Math.round(150/dt);
 const RELEASE_FRAMES=16;
+const RESTRIKE_FRAMES=Math.ceil(100/dt);
 const isDip=n=>n.subPrimitive==='air_dip'||['dip','air_dip'].includes(n.airAction?.motion);
 const isEdited=n=>!!(n&&(n.verified||n.source==='human_edited'));
 const flightFrames=peak=>{
@@ -48,7 +49,8 @@ const laneStep=limits.x/(IR.pitch*HZ);
 const flickChainMs=250;
 const flickFrames=5;
 const wideFlick=(s,width,digits)=>s.subPrimitive==='palm_flick'||s.subPrimitive==='palm'||width>=6||digits>=4;
-const isTakeoff=c=>c.items.some(item=>item.start===c.begin&&!item.lower);
+// A DOWN delayed by a simultaneous strike also starts on the deck.
+const isTakeoff=c=>c.items.some(item=>item.start===c.begin);
 const airLike=n=>airborne(n)||n.primitive==='CLOTH_AIR';
 function airWindow(n,segment=n,earliest=-Infinity){
   const peak=n.airAction?.peakCm??IR.peak,{up,down}=flightFrames(peak);
@@ -100,7 +102,7 @@ function clusterAir(notes,h,contacts,earliest){
   }
   return clusters;
 }
-function planFlicks(h,notes,contacts,clusters){
+function planFlicks(h,notes,contacts,clusters,restrikes){
   const found=[];
   for(const n of notes){
     if(n.slideRelays.length){
@@ -127,7 +129,9 @@ function planFlicks(h,notes,contacts,clusters){
   const flights=new Set(clusters.filter(isTakeoff).map(c=>c.begin));
   for(let i=0;i<strokes.length;){
     let j=i+1;
-    while(j<strokes.length&&!flights.has(strokes[j-1].start)&&
+    // A tail re-strike also breaks contact *before* the new swipe.
+    // Otherwise the preceding flick stays planted across the transfer.
+    while(j<strokes.length&&!flights.has(strokes[j-1].start)&&!restrikes.has(strokes[j].n.ms)&&
       (strokes[j].start-strokes[j-1].start)*dt<=flickChainMs)j++;
     const chain=strokes.slice(i,j),chained=chain.length>1;
     let prevDir=sign(h);
@@ -379,7 +383,7 @@ function planPalmFlicks(claims,tips,shapes,dir){
 }
 // A coalesced palm stroke owns all its pads through release. This applies
 // to AIR and AIR-HOLD alike, including a new segment at a prior landing.
-// A DOWN or incoming relay already starts above the deck.
+// Skip arcs already in flight when the swipe starts.
 function planFlickTakeoffs(clusters,claims,tips,rawFlick){
   for(const [i,flight] of clusters.entries()){
     const start=flight.begin;
@@ -405,7 +409,7 @@ function planFlickTakeoffs(clusters,claims,tips,rawFlick){
     flight.flick=hit;
   }
 }
-function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,earliest){
+function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,{earliest,lastContact,restrikes}){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
@@ -416,8 +420,9 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
   const suppressed=new Uint8Array(count);
   const direction=sign(h);
   const contacts=new Map(),clusters=clusterAir(notes,h,contacts,earliest);
+  for(const c of clusters)c.restrike=c.items.some(i=>i.start===c.begin&&restrikes.has(i.n.ms));
   const clustered=new Set(clusters.flatMap(c=>c.items.map(i=>i.n)));
-  const flickPlans=planFlicks(h,notes,contacts,clusters);
+  const flickPlans=planFlicks(h,notes,contacts,clusters,restrikes);
   // Simultaneous same-hand palms share one span, grouped or not.
   const chords=new Map();
   // An opposite-hand Tap stacked on a long head can use its half of
@@ -475,7 +480,13 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
     const prev=group&&groups.get(group);
     if(group)groups.set(group,{end,x:center,n});
     const plan=flick?flickPlans.get(n.noteId):null;
-    const stop=Math.min(count-1,plan?plan.stop:n.slideRelays.length?end:Math.max(end,start+(flick?flickFrames:press?1:2)));
+    let stop=Math.min(count-1,plan?plan.stop:n.slideRelays.length?end:Math.max(end,start+(flick?flickFrames:press?1:2)));
+    // Reserve up to 100 ms of unscored tail for release and travel.
+    // End the grip before building claims so it cannot merge with the
+    // new strike or prevent a flick from owning the deck through its swipe.
+    if(lastContact.has(n.noteId)&&s===(n.slideRelays.at(-1)??n)){
+      stop=Math.max(start,lastContact.get(n.noteId),end-RESTRIKE_FRAMES);
+    }
     const claim={n,s,ids,flick:!!flick,plan,start,stop,landing};
     const [l0,r0]=chord??spanAt(p,start*dt);
     // Start an attached flick in the shared strip instead of jumping
@@ -804,23 +815,26 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
   }
   // Carry the swipe into takeoff, then ease out its lateral offset so
   // the next landing still approaches the intended lane.
-  for(const c of clusters)if(c.flick){
+  for(const c of clusters)if(c.flick||c.restrike){
     const {begin,land,flick}=c;
-    const dx=x[begin]-x[flick.start];
-    for(let k=begin+1;k<=land&&z[k]>floor+.01;k++)
-      x[k]-=dx*cosine((k-begin)/(c.up+2));
+    if(flick){
+      const dx=x[begin]-x[flick.start];
+      for(let k=begin+1;k<=land&&z[k]>floor+.01;k++)
+        x[k]-=dx*cosine((k-begin)/(c.up+2));
+    }
     // A free landing has no pad to aim for. Keep the compensated wrist
     // position instead of snapping back to the AIR's unshifted center.
     if(land<count&&!claims[land].length&&z[land]<=floor+.01)x[land]=x[land-1];
   }
-  // A DOWN can land on a different lane. Cross the distance while
-  // airborne, reserving arm speed for the simultaneous vertical fall.
-  for(const {items,land,begin,down} of clusters){
-    if(!claims[land]?.length||!items.some(i=>(i.lower||i.landing)&&i.land===land))continue;
+  // A DOWN or a re-strike can land on a different lane. Give a
+  // re-strike room to turn around before the next grounded stroke.
+  for(const {items,land,begin,down,restrike} of clusters){
+    if(!claims[land]?.length||!(restrike||items.some(i=>(i.lower||i.landing)&&i.land===land)))continue;
     const distance=Math.abs(x[land]-x[land-1]);
     if(!(distance>.01))continue;
     const step=Math.min(limits.x,Math.sqrt(limits.arm**2-Math.max(IR.up,IR.down)**2))/(IR.pitch*HZ);
-    const earliest=Math.max(0,begin,land-Math.max(down,Math.ceil(2*distance/step)));
+    const approachFrames=restrike?PREP_FRAMES+down:down;
+    const earliest=Math.max(0,begin,land-Math.max(approachFrames,Math.ceil(2*distance/step)));
     let a=land-1;
     while(a>earliest&&z[a]>floor+.01)a--;
     const required=Math.abs(x[land]-x[a])/step;
@@ -1303,12 +1317,13 @@ function retimeBlends(mask,at){
 }
 
 export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
-  const {earliest,throughMs}=groundTailFlights(pc,doc.notes);
-  // A final FLICK still needs samples after the last chart timestamp,
-  // including the wave and release of a simultaneous AIR-HOLD.
+  const {tails,throughMs}=groundTailFlights(pc,doc.notes);
+  // A final swipe or tail strike still needs samples after the last
+  // chart timestamp, including a simultaneous AIR-HOLD's release.
   let last=Math.ceil(Math.max(doc.chart.durationMs,throughMs)/dt);
-  const flickTimes=new Set(doc.notes.filter(n=>n.kind==='flick').map(n=>n.ms));
-  for(const n of doc.notes)if(flickTimes.has(n.ms)){
+  const strikeTimes=new Set([...tails.L.restrikes,...tails.R.restrikes]);
+  for(const n of doc.notes)if(n.kind==='flick')strikeTimes.add(n.ms);
+  for(const n of doc.notes)if(strikeTimes.has(n.ms)){
     if(n.kind==='flick')last=Math.max(last,frame(n.ms)+flickFrames);
     if(airborne(n))last=Math.max(last,airWindow(n).land);
   }
@@ -1380,7 +1395,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     const other=h==='L'?'R':'L';
     // Don't duplicate a prefilled stroke still played by the raw opposite hand.
     const rawFlick=(n,k)=>!masks[other][k]&&!isEdited(n)&&solver.tracks?.[other]?.pads?.some(p=>p[k]?.j?.n?.id===n.noteId);
-    tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick,earliest[h]);
+    tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick,tails[h]);
   }
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}

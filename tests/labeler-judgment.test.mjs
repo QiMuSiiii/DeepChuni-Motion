@@ -1,11 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {existsSync,readFileSync} from 'node:fs';
 import {compileChart} from '../web/lexer.mjs';
 import {loadCatalog} from '../tools/labeler-server.mjs';
 import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {prefill} from '../labeler/core/prefill.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,primitives} from '../labeler/core/schema.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {createSensorStream,spanMask} from '../labeler/core/arcade-sensors.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {createJudgment,summarize,tiers} from '../labeler/core/judgment.mjs';
 import {command,syncFirst,chooseTechnique} from '../labeler/ui/inspector.mjs';
@@ -303,6 +305,69 @@ test('same-hand tail flights keep the last required pad contact and cross IR eve
       assert.ok(t.evalPoseAt(lastPad.q*dt).L.contact);
       assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t),[]);
     }
+  }
+});
+
+function checkTailStrike(m,mode,h,parentId,hitId,airIds){
+  const t=synth(m,mode),{events}=createJudgment(m.pc,t,m.doc),{frame}=createSensorStream(t);
+  const hit=events.find(e=>e.noteId===hitId),k=Math.round(hit.ms/dt),mask=spanMask(hit.l,hit.r+1);
+  const body=events.filter(e=>e.noteId===parentId&&e.role==='tick');
+  assert.ok(body.length>0);
+  for(const e of body)assert.deepEqual([e.tier,e.dropMs],[0,0]);
+  assert.equal(frame(k-1)[h].padMask,0);
+  for(let q=body.at(-1).q;q<k;q++)assert.equal(frame(q)[h].irMask,0);
+  assert.ok(frame(k).pressedMask&frame(k)[h].padMask&mask,mode+' missing edge #'+hitId);
+  assert.deepEqual([hit.tier,hit.q,hit.hand],[0,k,h]);
+  if(hit.kind==='flick')assert.ok(hit.slideQ>k&&hit.slideQ<=k+5);
+  const release=hit.kind==='flick'?k+5:k;
+  for(let q=k;q<=release;q++)assert.ok(frame(q)[h].padMask&&!frame(q)[h].irMask);
+  for(const id of airIds){
+    const wave=events.find(e=>e.noteId===id&&e.role==='wave');
+    assert.ok(wave.q>release&&frame(wave.q)[h].irMask&&!frame(wave.q)[h].padMask);
+  }
+  return events;
+}
+
+for(const [h,ground,tail,hit,previous] of [
+  ['R','slide 96 8-11 -> 384 12-15','air up','tap 384 8-11 ex up'],
+  ['L','hold 96..384 3-6','air up','tap 384 3-6'],
+  ['R','slide 96 12-15 -> 384 8-11','air down','flick 384 8-11'],
+  ['L','hold 96..384 0-3','airhold -> 672','flick 384 4-7'],
+  ['R','hold 96..384 8-11','air up','flick 384 8-11','flick 336 8-11']
+])test(ground+' with '+tail+' releases for '+hit+' before takeoff',async()=>{
+  const m=await chart([ground,'  '+tail,previous,hit,!tail.startsWith('airhold')&&'  airhold -> 672'].filter(Boolean).join('\n'));
+  for(const n of m.doc.notes){
+    Object.assign(n,{hand:h,fingers:[h+'2',h+'3'],slideRelays:[],verified:true,source:'human_edited'});
+    if(!n.kind.startsWith('air'))Object.assign(n,n.kind==='flick'?
+      {primitive:'SWEEP_BLADE',subPrimitive:'flick'}:{primitive:'PALM_JOIN',subPrimitive:'beat'});
+  }
+  const hitId=m.doc.notes.find(n=>n.tick===384&&['tap','flick'].includes(n.kind)).noteId;
+  const airIds=m.doc.notes.filter(n=>n.kind.startsWith('air')).map(n=>n.noteId);
+  for(const mode of ['annotations_only','hybrid']){
+    const events=checkTailStrike(m,mode,h,0,hitId,airIds);
+    assert.equal(events.length,m.pc.totalCombo);
+    assert.deepEqual(events.filter(e=>e.tier!==0),[]);
+    assert.equal(events.at(-1).variant,'action');
+  }
+});
+
+test('710-3 at 134.118s strikes ExTAP #1081 between slide #1076 and the shared AIR rise',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input);
+  const file=new URL('../output/labels/710-3.label.json',import.meta.url);
+  if(existsSync(file))m.doc=JSON.parse(readFileSync(file,'utf8'));
+  else {
+    // Saved labels are local. Reproduce the same assignments on a clean checkout.
+    for(const [id,h,digits] of [[1075,'R','234'],[1076,'R','34'],[1077,'L','234'],[1078,'L','234'],
+      [1080,'L','23'],[1081,'R','234']]){
+      Object.assign(m.doc.notes.find(n=>n.noteId===id),{hand:h,fingers:[...digits].map(i=>h+i),
+        primitive:'PALM_JOIN',subPrimitive:id===1080?'join':'beat',slideRelays:[],verified:true,source:'human_edited'});
+    }
+  }
+  for(const mode of ['hybrid','annotations_only']){
+    const events=checkTailStrike(m,mode,'R',1076,1081,[1079,1082]);
+    const section=events.filter(e=>e.noteId>=1076&&e.noteId<=1082);
+    assert.equal(section.length,11);
+    assert.deepEqual(section.filter(e=>e.tier!==0),[]);
   }
 });
 
