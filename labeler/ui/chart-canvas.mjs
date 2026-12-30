@@ -1,6 +1,7 @@
 import {stage3DCanvas} from './stage3d-canvas.mjs';
 import {hitTest3D,cutAt3D,selectInMarquee3D,HISPEED_PRESETS,HISPEED_MAX,HISPEED_MIN} from '../core/perspective-3d.mjs';
-import {syncFirst} from './inspector.mjs';
+import {syncFirst,setTailMotion} from './inspector.mjs';
+import {airTailPlan,tailMotion} from '../core/air-tails.mjs';
 import {stackHeads,nextHead,labelAt} from '../core/ground-stacks.mjs';
 import {buildColumns, computeLayout, columnRange, clipSustainedToColumns, computeLod, headBounds,
   computeFollowScroll, computeZoomAroundPoint, cutAt, hitTestMulti, marquee, selectInMarquee} from '../core/multicolumn-layout.mjs';
@@ -33,6 +34,25 @@ export function badge(n){
   if(n.holdBodyPosture)return h+(n.subPrimitive==='join'?'并':'指')+'→'+(n.holdBodyPosture==='wide_palm'?'宽掌':'掌');
   return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',glide:'滑',brush:'返',cloth:'布',
     counter:'切',fixed_brace:'守',press:n.fingers.map(f=>f[1]).join(''),air_wave:'挥',air_hold:'持',air_dip:'弹'}[n.subPrimitive]??'搓');
+}
+
+export function drawAirTail(c,q,s,single=false){
+  const {xL,xR,y,n}=q,selected=s.selected.has(n.eventIndex);
+  const pink='#ff99d4',x=(xL+xR)/2,cy=single?y-15:y;
+  const {hands}=airTailPlan(n,s.doc.notes);
+  const text=hands.length?(hands.length===2?'双':hands[0])+'↓':'';
+  const w=text?28:14;
+  line(c,xL,y,xR,y,selected?'#fff':pink,selected?3:2);
+  c.save();c.beginPath();c.roundRect(x-w/2,cy-7,w,14,6);
+  c.fillStyle=text?'#321832':pink;c.fill();c.lineWidth=selected?2:1;
+  c.strokeStyle=selected?'#fff':pink;c.stroke();
+  if(text){
+    c.textAlign='center';c.font='bold 11px "Segoe UI","Microsoft YaHei"';
+    c.fillStyle='#fff';c.fillText(text,x,cy,w-4);
+  }
+  c.restore();
+  q.badgeBox={left:x-w/2,right:x+w/2,top:cy-7,bottom:cy+7};
+  return {x,y:cy,w};
 }
 
 // Keep the note's full lane span for marquee/body hits. Each visible badge
@@ -247,6 +267,7 @@ export function presetStroke(s,api,preset){
       else{before.ids.push(i);before.notes.push(structuredClone(n))}
       touched.add(i);
       Object.assign(n,structuredClone(preset));
+      if(n.kind!=='airhold'&&n.airAction)delete n.airAction.tailMotion;
       if(!groundLong(n)||!preset.holdBodyPosture)delete n.holdBodyPosture;
       if(!n.primaryFinger)delete n.primaryFinger;
       api.mark(n);syncFirst(n);
@@ -258,7 +279,7 @@ export function presetStroke(s,api,preset){
   };
 }
 export function chartCanvas(el,s,api){
-  let scene,shapes=[],cuts=[],bodies=[],area,drag,hover,anchor=null;
+  let scene,shapes=[],cuts=[],bodies=[],tails=[],area,drag,hover,anchor=null;
   let model,source,L,scroll={scrollX:0},reveal=false,cache;
   const view=s.view??{...DEFAULT_VIEW_STATE,scrollByChart:{}};
   const $=id=>document.querySelector('#'+id);
@@ -491,7 +512,7 @@ export function chartCanvas(el,s,api){
     const lane=(w-68)/16,X=x=>49+x*lane,now=h*.82,Y=t=>now-(t-s.now)*scale;
     const start=s.now-(h-now+15)/scale,end=s.now+(now+15)/scale;
     area={X,Y,T:y=>s.now+(now-y)/scale};
-    shapes=[];cuts=[];
+    shapes=[];cuts=[];tails=[];
     for(let i=0;i<=16;i++){
       if(i%8===0&&i<16){c.fillStyle='#0e1d35';c.fillRect(X(i),0,lane*4,h)}
       line(c,X(i),0,X(i),h,i%4?'#1a2d46':'#39516c',i%4?1:1.5);
@@ -520,6 +541,10 @@ export function chartCanvas(el,s,api){
       if(p.endMs>p.ms){
         const times=[p.ms,...(p.nodes??[]).map(q=>q.ms).filter(t=>t>p.ms&&t<p.endMs),p.endMs];
         const points=times.map(t=>[...spanAt(p,t).map(X),Y(t)]);
+        if(p.kind==='airhold'){
+          const [xL,xR,y]=points.at(-1);
+          tails.push({n,p,xL,xR,y,tail:true,ms:p.endMs});
+        }
         c.beginPath();for(const [l,,y] of points)c.lineTo(l+2,y);
         for(const [,r,y] of [...points].reverse())c.lineTo(r-2,y);
         c.closePath();c.fillStyle=color+(active?'77':'3f');c.fill();
@@ -572,6 +597,7 @@ export function chartCanvas(el,s,api){
       if(ok||n.ambiguous){dot(c,r-5,top+3,6,'#10253c');c.fillStyle=ok?'#5affae':'#c6cfda';c.fillText(ok?'✓':'?',r-9,top+3)}
       c.restore();
     }
+    for(const q of tails)drawAirTail(c,q,s,true);
     for(const stack of stacks){
       const q=stack[0];
       drawStack(c,stack,s.selected,q.x,q.r,q.top+7);
@@ -595,6 +621,9 @@ export function chartCanvas(el,s,api){
     if(label)return label;
     if(multi())return nextHead(hitTestMulti(shapes,bodies,L,x,y),after);
     const head=shapes.findLast(q=>x>=q.x&&x<=q.r&&y>=q.top-2&&y<=q.top+17);
+    // Keep the ground badge and cycling gap usable on a stacked chord.
+    const tail=labelAt(tails,x,y)??tails.findLast(q=>!head?.stack&&x>=q.xL-2&&x<=q.xR+2&&Math.abs(q.y-y)<=(head?2:6));
+    if(tail)return tail;
     if(head)return nextHead(head,after);
     const ms=area.T(y);
     return shapes.findLast(q=>{
@@ -602,7 +631,7 @@ export function chartCanvas(el,s,api){
       const [l,r]=spanAt(q.p,ms).map(area.X);return l<=x&&x<=r;
     });
   }
-  const timeAt=(x,y,q)=>stage()?(scene.unproject(x,y,q?.worldY)?.ms??s.now):
+  const timeAt=(x,y,q)=>q?.tail?q.ms:stage()?(scene.unproject(x,y,q?.worldY)?.ms??s.now):
     multi()?L.pointToTime(x,y).ms:area.T(y);
   const ready=()=>stage()?scene:multi()?L:area;
   const handle=(x,y)=>stage()?cutAt3D(scene,x,y):cutAt(cuts,x,y);
@@ -638,6 +667,12 @@ export function chartCanvas(el,s,api){
     const q=hit(x,y,s.selected.size===1&&!e.shiftKey?[...s.selected][0]:null);
     if(q){
       const i=q.n.eventIndex;
+      if(q.tail&&e.altKey&&!e.ctrlKey&&!e.shiftKey){
+        api.select([i]);
+        const lower=airTailPlan(q.n,s.doc.notes).hands.length;
+        setTailMotion(api,[q.n],tailMotion(q.n)==='auto'?(lower?'hold':'lower'):'auto');
+        return;
+      }
       if(e.shiftKey&&s.selected.size){
         const a=s.selected.has(anchor)?anchor:[...s.selected][0];
         api.select(Array.from({length:Math.abs(i-a)+1},(_,j)=>Math.min(a,i)+j));
@@ -708,7 +743,10 @@ export function chartCanvas(el,s,api){
   function doubleClick(e){
     if(e.ctrlKey&&s.brush)return;
     const {offsetX:x,offsetY:y}=e;
-    if(stage()&&scene&&y<=scene.g.screenBottomY)api.seek(hit(x,y)?.p.ms??timeAt(x,y));
+    if(stage()&&scene&&y<=scene.g.screenBottomY){
+      const q=hit(x,y);
+      api.seek(q?.tail?q.p.endMs:q?.p.ms??timeAt(x,y));
+    }
     else if(multi()&&L)api.seek(timeAt(x,y));
   }
   function contextMenu(e){

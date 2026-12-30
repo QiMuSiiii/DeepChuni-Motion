@@ -1,7 +1,7 @@
 import {DEPTH_ORIGIN,heightToWorldY,buildScrollModel,createLxnsStageGeometry,stageScene,hiSpeedToApproachMs} from '../core/perspective-3d.mjs';
 import {verified} from '../core/schema.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
-import {surface,handInk,line,dot,badge,drawStack} from './chart-canvas.mjs';
+import {surface,handInk,line,dot,badge,drawStack,drawAirTail} from './chart-canvas.mjs';
 import {cabinetController} from './lxns-runtime.mjs';
 
 const aliases={sweep:'stair',rub_protect:'rub',fixed_brace:'spread'};
@@ -63,6 +63,7 @@ function drawMarks(c,scene,s,marks,hover,drag){
   for(const q of scene.bodies)ribbon(c,q,active(q),marks);
   for(const q of scene.heads)outline(c,q,active(q),hover?.i===q.i,marks);
   if(marks){
+    for(const q of scene.tails)occupied.push(drawAirTail(c,q,s));
     for(const q of scene.cuts){
       line(c,q.xL,q.y,q.xR,q.y,gold,2.5);dot(c,q.xL,q.y,4,gold);
       if(active(q)||q.scale>=.5){

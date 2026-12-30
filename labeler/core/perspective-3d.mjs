@@ -157,7 +157,7 @@ export function sampleRibbon3D(g,note,now,approach,scroll=normal,relays=[],range
 
 const farFirst=(a,b)=>a.z-b.z||a.i-b.i;
 export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[],scroll=normal){
-  const heads=[],bodies=[],cuts=[],hazards=[];
+  const heads=[],bodies=[],tails=[],cuts=[],hazards=[];
   const range=windowAt(nowMs,approachMs,scroll);
   const zAt=ms=>scroll.worldZ(nowMs,ms,range.speed);
   function unproject(x,y,worldY=0){
@@ -172,6 +172,12 @@ export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[],scroll
     if(n&&p.endMs>p.ms){
       const points=sampleRibbon3D(g,p,nowMs,approachMs,scroll,n.slideRelays,range);
       if(points.length)bodies.push({...item,points,z:points[0].z});
+      // The head can already be behind the camera. Only the true end,
+      // never the clipped horizon of a ribbon, is an editable tail.
+      if(p.kind==='airhold'&&p.endMs>=range.start&&p.endMs<=range.end){
+        const q=points.at(-1)??section(g,zAt(p.endMs),worldY,...spanAt(p,p.endMs));
+        if(q&&q.y>=-7&&q.y<=g.height+7)tails.push({...item,...q,ms:p.endMs,tail:true});
+      }
       for(const [j,part] of n.slideRelays.entries()){
         if(!j)continue;
         const q=points.find(v=>v.ms===part.startMs);
@@ -188,8 +194,8 @@ export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[],scroll
   }
   activeNotes.forEach(collect);
   for(const p of mines)collect(p,-1);
-  for(const list of [heads,bodies,cuts,hazards])list.sort(farFirst);
-  return {g,nowMs,approachMs,heads,stacks:stackHeads(heads),bodies,cuts,hazards,unproject,zAt};
+  for(const list of [heads,bodies,tails,cuts,hazards])list.sort(farFirst);
+  return {g,nowMs,approachMs,heads,stacks:stackHeads(heads),bodies,tails,cuts,hazards,unproject,zAt};
 }
 export function cutAt3D(scene,x,y){
   if(y<0||y>scene.g.height)return;
@@ -201,6 +207,8 @@ export function hitTest3D(scene,x,y,after){
   if(cut)return cut;
   const label=labelAt(scene.heads,x,y);
   if(label)return label;
+  const tail=labelAt(scene.tails,x,y)??scene.tails.findLast(q=>x>=q.xL-2&&x<=q.xR+2&&Math.abs(y-q.y)<=7);
+  if(tail)return tail;
   for(const layer of ['air','ground']){
     const head=scene.heads.findLast(q=>q.layer===layer&&x>=q.xL-2&&x<=q.xR+2&&
       Math.abs(y-q.y)<=Math.max(8,(q.bottom-q.top)/2+3));

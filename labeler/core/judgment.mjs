@@ -2,6 +2,7 @@ import {IR,dt,HZ,onDeck} from '../../air-physics/air-sensor-refined.mjs';
 import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {airborne,sides} from './schema.mjs';
+import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
 
 export const tiers=['JUSTICE CRITICAL','JUSTICE','ATTACK','MISS'];
 const both=['L','R'];
@@ -68,8 +69,13 @@ export function createJudgment(pc,synth,doc){
   const labels=new Map(doc?.notes.map(n=>[n.noteId,n]));
   const geometry=new Map(pc.notes.map(n=>[n.id,n]));
   const downstrokes=new Set();
-  for(const n of labels.values())if(airborne(n)&&n.airAction?.motion==='lower')
-    for(const h of sides(n.hand))downstrokes.add(h+'/'+step(n.ms));
+  for(const n of labels.values()){
+    if(n.kind==='airhold'){
+      for(const h of airTailPlan(n,doc.notes).hands)downstrokes.add(h+'/'+step(n.endMs));
+    }else if(airborne(n)&&headDown(n)){
+      for(const h of sides(n.hand))downstrokes.add(h+'/'+step(n.ms));
+    }
+  }
   const cache=new Map(),last=new Map(),strikes=new Map();
   const maxFrame=(synth.count??Infinity)-1;
   let base=baseSamples.get(synth);
@@ -112,7 +118,7 @@ export function createJudgment(pc,synth,doc){
     return false;
   }
   function head(j,p,n,k){
-    const air=airborne(j),down=(n?.airAction?.motion==='lower'||p.airDir?.startsWith('down'));
+    const air=airborne(j),down=j.kind!=='airhold'&&(headDown(n)||p.airDir?.startsWith('down'));
     let best={tier:3,offsetMs:null,hand:null};
     // The synth starts an upstroke at onset and ends a downstroke there.
     // Allow the physical flight to/from the first IR beam (up to 9 frames).
@@ -156,8 +162,11 @@ export function createJudgment(pc,synth,doc){
   // At a shared HOLD end / DOWN, the last beam crossing completes the
   // sustain. Require an actual uninterrupted fall from IR to the deck
   // within the same flight budget as the wave. Still grade every velocity.
-  function descent(h,k){
-    if(!downstrokes.has(h+'/'+k)||!sample(k)[h].pads.length)return k;
+  function descent(h,k,n){
+    if(!downstrokes.has(h+'/'+k))return k;
+    // A free downward swing ends at deck height without pressing a key.
+    const end=sample(k)[h];
+    if(!end.pads.length&&!(n?.kind==='airhold'&&tailMotion(n)==='lower'&&Math.abs(end.z-.30*IR.zScale)<=.01))return k;
     for(let f=k;f>Math.max(0,k-beamFrames);f--){
       const a=sample(f-1)[h],b=sample(f)[h];
       if(a.z<=b.z||strain(a,b))break;
@@ -167,7 +176,7 @@ export function createJudgment(pc,synth,doc){
   }
   function body(j,p,n,k,from){
     const air=airborne(j);
-    const landing=air&&k===step(p.endMs)?{L:descent('L',k),R:descent('R',k)}:null;
+    const landing=air&&k===step(p.endMs)?{L:descent('L',k,n),R:descent('R',k,n)}:null;
     let gap=0,drop=0,penalty=0,hand=null;
     for(let f=Math.min(k,from+1);f<=k;f++){
       const ms=f*dt,[l,r]=spanAt(p,ms);

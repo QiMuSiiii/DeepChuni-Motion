@@ -1,6 +1,7 @@
 import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified,groundLong,fingerCatch} from '../core/schema.mjs';
 import {airDefaults} from '../core/prefill.mjs';
 import {groundKey} from '../core/ground-stacks.mjs';
+import {tailMotion} from '../core/air-tails.mjs';
 
 export function setHand(n,h){
   const old=n.fingers;
@@ -43,6 +44,25 @@ export function chooseTechnique(n,key){
 }
 export function syncFirst(n){
   if(n.slideRelays.length)for(const k of ['hand','fingers','row','primitive','subPrimitive'])n.slideRelays[0][k]=structuredClone(n[k]);
+}
+export function syncStackHand(api,source,stack){
+  const key=groundKey(source);
+  if(key==null)return;
+  const ids=stack.filter(n=>groundKey(n)===key&&n.hand!==source.hand).map(n=>n.eventIndex);
+  // edit() records one undo entry and syncs the first relay, leaving
+  // later handoffs and each sibling's own technique intact.
+  if(ids.length)api.edit(n=>setHand(n,source.hand),true,ids);
+}
+export function setTailMotion(api,notes,value){
+  api.edit(n=>{
+    const a=n.airAction??=airDefaults(n);
+    if(a.motion==='lower'){
+      a.motion='hold';
+      if(n.primitive==='CLOTH_AIR')n.subPrimitive='air_hold';
+    }
+    if(value==='auto')delete a.tailMotion;
+    else a.tailMotion=value;
+  },true,notes.map(n=>n.eventIndex));
 }
 export function command(s,api,key,shift=false){
   const list=[...s.selected].map(i=>s.doc.notes[i]);
@@ -151,6 +171,9 @@ export function inspector(el,s,api){
         r=row('重叠键');
         for(const o of stack)button(r,'#'+o.eventIndex+' '+o.kind.toUpperCase()+' · '+o.fingers.join(' '),
           ()=>api.select([o.eventIndex]),o===n,o.hand);
+        const sync=button(r,'同步重叠键手别',()=>syncStackHand(api,n,stack));
+        sync.title='将当前手别应用到同位置的地键，保留各自的指法和后续接力';
+        sync.disabled=stack.every(o=>o.hand===n.hand);
       }
     }
     const same=k=>list.every(a=>JSON.stringify(a[k])===JSON.stringify(n[k]));
@@ -160,6 +183,13 @@ export function inspector(el,s,api){
     for(const [h,k,t] of [['L','q','L 左手 Q'],['R','w','R 右手 W'],['BOTH','b','双手 B']])
       button(r,t,()=>run(k),same('hand')&&n.hand===h,h);
     button(r,'互换 X',()=>run('x'));
+    const tails=list.filter(a=>a.kind==='airhold');
+    if(tails.length){
+      r=row('粉尾');
+      for(const [v,t] of Object.entries({auto:'自动',lower:'下落 ↓',hold:'保持'}))
+        button(r,t,()=>setTailMotion(api,tails,v),tails.every(a=>tailMotion(a)===v))
+          .title='自动跟随同手地键 · Alt+单击粉尾切换，重复操作恢复自动';
+    }
     r=row('原语');
     ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
     r=row('细分');
@@ -219,8 +249,11 @@ export function inspector(el,s,api){
       const a=list.find(a=>a.airAction).airAction;
       const change=(k,v)=>api.edit(n=>{
         if(!n.airAction)return false;
-        n.airAction[k]=v;
-        if(k==='motion'&&n.primitive==='CLOTH_AIR')n.subPrimitive=v==='dip'?'air_dip':v==='hold'?'air_hold':airborne(n)?'air_wave':'cloth';
+        const tail=n.kind==='airhold'&&k==='motion'&&v==='lower';
+        if(tail)n.airAction.tailMotion='lower';
+        const value=tail?'hold':v;
+        n.airAction[k]=value;
+        if(k==='motion'&&n.primitive==='CLOTH_AIR')n.subPrimitive=value==='dip'?'air_dip':value==='hold'?'air_hold':airborne(n)?'air_wave':'cloth';
       });
       r=row('AIR');
       select(r,{raise:'上抬',hold:'滞空',lower:'下落',wave:'挥击',dip:'短落弹回'},a.motion==='air_dip'?'dip':a.motion,v=>change('motion',v),'动作');

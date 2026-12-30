@@ -6,6 +6,7 @@ import {clamp,mix,wristCurve,cosine} from './interp.mjs';
 import {sides,airborne,gestures,sustained,groundLong} from './schema.mjs';
 import {palmHolds} from './palm-hold.mjs';
 import {groundStacks} from './ground-stacks.mjs';
+import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
 
 const floor=.30*IR.zScale;
 export {floor as deckHeightCm};
@@ -45,22 +46,36 @@ const frame=t=>Math.round(t/dt);
 const laneStep=limits.x/(IR.pitch*HZ);
 const flickChainMs=250;
 const airLike=n=>airborne(n)||n.primitive==='CLOTH_AIR';
-function airWindow(n){
+function airWindow(n,segment=n){
   const peak=n.airAction?.peakCm??IR.peak,{up,down}=flightFrames(peak);
-  const start=frame(n.ms),end=frame(n.endMs);
+  const start=frame(segment.startMs??n.ms),end=frame(segment.endMs);
   const motion=n.subPrimitive==='air_dip'?'dip':n.airAction?.motion??'raise';
-  const dip=motion==='dip'||motion==='air_dip',lower=motion==='lower';
-  const begin=dip||lower?start-down-up:start;
+  const dip=motion==='dip'||motion==='air_dip',lower=headDown(n);
+  // A relay's incoming hand must already be airborne at the handoff.
+  const begin=dip||lower?start-down-up:start>frame(n.ms)?start-up:start;
   const tail=lower?start-down:Math.max(end,start+up+2);
   return {n,peak,up,down,start,end,motion,dip,lower,begin,tail,land:tail+down};
 }
-function clusterAir(notes,h){
-  const items=notes.filter(n=>sides(n.hand).includes(h)&&airLike(n)&&!isDip(n)).map(airWindow)
-    .sort((a,b)=>a.begin-b.begin||a.start-b.start);
+function clusterAir(notes,h,contacts){
+  const items=[];
+  for(const n of notes){
+    if(!airLike(n)||isDip(n))continue;
+    const parts=n.kind==='airhold'&&n.slideRelays.length?n.slideRelays:[n];
+    for(const part of parts)if(sides(part.hand).includes(h))items.push(airWindow(n,part));
+  }
+  items.sort((a,b)=>a.begin-b.begin||a.start-b.start);
   // A terminal DOWN timestamps the landing, not the start of the fall.
   // Trim before clustering so a following flight can start on the deck.
   const landings=new Set(items.filter(i=>i.lower).map(i=>i.start));
-  for(const item of items)if(item.end>item.start&&landings.has(item.end)){
+  for(const item of items){
+    if(item.end<=item.start)continue;
+    if(item.n.kind==='airhold'){
+      if(item.end!==frame(item.n.endMs))continue;
+      const {hands,ground}=airTailPlan(item.n,notes);
+      if(!hands.includes(h))continue;
+      for(const o of ground)if(sides(o.hand).includes(h))contacts.set(o,item.end);
+    }else if(!landings.has(item.end))continue;
+    item.landing=true;
     item.land=item.end;
     item.tail=item.land-item.down;
   }
@@ -79,16 +94,16 @@ function clusterAir(notes,h){
   }
   return clusters;
 }
-function planFlicks(h,notes){
+function planFlicks(h,notes,contacts){
   const found=[];
   for(const n of notes){
     if(n.slideRelays.length){
       n.slideRelays.forEach((s,j)=>{
         if(s.subPrimitive!=='flick'||!sides(s.hand).includes(h))return;
-        found.push({n,s,start:frame(s.startMs),center:n.contactX??null});
+        found.push({n,s,start:(!j?contacts.get(n):null)??frame(s.startMs),center:n.contactX??null});
       });
     }else if(n.subPrimitive==='flick'&&sides(n.hand).includes(h)){
-      found.push({n,s:n,start:frame(n.ms),center:n.contactX??null});
+      found.push({n,s:n,start:contacts.get(n)??frame(n.ms),center:n.contactX??null});
     }
   }
   found.sort((a,b)=>a.start-b.start||a.n.eventIndex-b.n.eventIndex);
@@ -212,13 +227,14 @@ function pressPath(phrase){
   for(let i=1;i<phrase.length-1;i++)smooth(i);
 }
 function planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange}){
-  const dir=sign(h),starts=new Set();
+  const dir=sign(h),starts=new Set(),ends=new Set();
   let phrase=[];
   function finish(){
     if(phrase.length<2){phrase.length=0;return}
     const first=phrase[0],last=phrase.at(-1);
     pressPath(phrase);
     starts.add(first.start);
+    ends.add(last.stop);
     for(const p of phrase)for(let k=p.start;k<=p.stop;k++){
       x[k]=p.x;
       for(const i of p.ids){
@@ -262,7 +278,7 @@ function planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRa
     k=stop;
   }
   finish();
-  return starts;
+  return {starts,ends};
 }
 function targets(h,count,notes,active,mask,markRange){
   const array=()=>new Float32Array(count);
@@ -273,8 +289,9 @@ function targets(h,count,notes,active,mask,markRange){
   const claims=Array.from({length:count},()=>[]);
   const suppressed=new Uint8Array(count);
   const direction=sign(h);
-  const clusters=clusterAir(notes,h),clustered=new Set(clusters.flatMap(c=>c.items.map(i=>i.n)));
-  const flickPlans=planFlicks(h,notes);
+  const contacts=new Map(),clusters=clusterAir(notes,h,contacts);
+  const clustered=new Set(clusters.flatMap(c=>c.items.map(i=>i.n)));
+  const flickPlans=planFlicks(h,notes,contacts);
   // Simultaneous same-hand palms share one span, grouped or not.
   const chords=new Map();
   // An opposite-hand Tap stacked on a long head can use its half of
@@ -292,6 +309,7 @@ function targets(h,count,notes,active,mask,markRange){
   }
   function stroke(n,s,start,end){
     if(!sides(s.hand).includes(h))return;
+    if(contacts.has(n)&&start===frame(n.ms))start=contacts.get(n);
     const a=airLike(n)||s.primitive==='CLOTH_AIR';
     const ids=s.fingers.filter(f=>f[0]===h).map(f=>+f[1]-1);
     const p=active[n.eventIndex],center=n.contactX??mid(p);
@@ -304,7 +322,7 @@ function targets(h,count,notes,active,mask,markRange){
         pendingDips.push({n,s,start,end});
         end=start;
       }else{
-        const motion=action?.motion??'raise',lower=motion==='lower';
+        const motion=action?.motion??'raise',lower=headDown(n);
         const {up,down}=flightFrames(peak);
         const begin=lower?start-down-up:start;
         const tail=lower?start-down:Math.max(end,start+up+2);
@@ -591,7 +609,7 @@ function targets(h,count,notes,active,mask,markRange){
       if(heldWrist[k]==null&&Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
     }else{prevGround=NaN;catchUp=0}
   }
-  const pressStarts=planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange});
+  const phrases=planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange});
   // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
   // would snap sideways on the first airborne frame.
   for(let k=1;k<count;k++){
@@ -603,7 +621,7 @@ function targets(h,count,notes,active,mask,markRange){
   // A DOWN can land on a different lane. Cross the distance while
   // airborne, reserving arm speed for the simultaneous vertical fall.
   for(const {items,land,begin,down} of clusters){
-    if(!claims[land]?.length||!items.some(i=>i.lower&&i.start===land))continue;
+    if(!claims[land]?.length||!items.some(i=>(i.lower||i.landing)&&i.land===land))continue;
     const distance=Math.abs(x[land]-x[land-1]);
     if(!(distance>.01))continue;
     const step=Math.min(limits.x,Math.sqrt(limits.arm**2-Math.max(IR.up,IR.down)**2))/(IR.pitch*HZ);
@@ -777,7 +795,7 @@ function targets(h,count,notes,active,mask,markRange){
       }
     }
   }
-  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape,pressStarts};
+  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape,pressStarts:phrases.starts,pressEnds:phrases.ends};
 }
 
 // A relay can split two coincident slide bodies. Use the free width of
@@ -845,12 +863,15 @@ function stageHand(t,h){
     const settle=Math.min(Math.ceil(600/dt),gap-approach);
     // Settle ahead of a finger run when there is time to spare. Reserve
     // at least half the gap and enough time for a gentle eased approach.
-    const move=t.pressStarts.has(b)?Math.min(gap,Math.max(gap-PREP_FRAMES,Math.ceil(gap/2),
-      Math.ceil(4*Math.abs(to-from)/laneStep))):gap;
+    const spare=Math.max(0,gap-Math.ceil(4*Math.abs(to-from)/laneStep));
+    // Let the last independent finger release before moving the wrist,
+    // only when the next approach still has ample travel time.
+    const delay=t.pressEnds.has(a)&&!t.pressStarts.has(b)?Math.min(4,spare,gap-1):0;
+    const move=t.pressStarts.has(b)?gap-Math.min(PREP_FRAMES,Math.floor(gap/2),spare):gap-delay;
     for(let j=a+1;j<b;j++){
       const d=Math.min(a<0?Infinity:j-a,b===n?Infinity:b-j);
       idle[j]=Math.min(255,d);
-      if(gap<=IDLE_TIMEOUT)x[j]=travel(from,to,move,Math.min(j-a,move));
+      if(gap<=IDLE_TIMEOUT)x[j]=travel(from,to,move,clamp(j-a-delay,0,move));
       else if(j<a+settle)x[j]=travel(from,stage,settle,j-a);
       else if(j>b-approach)x[j]=travel(stage,to,approach,j-b+approach);
       else x[j]=stage;
@@ -1081,9 +1102,16 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
         m[k]=Math.max(m[k],cosine(1-Math.max((start-k)/before,(k-end)/after,0)));
     };
     for(const n of doc.notes){
-      if(!n.verified&&n.source!=='human_edited')continue;
+      if(!isEdited(n)&&!(n.kind==='airhold'&&tailMotion(n)!=='auto'))continue;
       const air=airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
       const dip=isDip(n),{up,down}=dip?flightFrames(n.airAction?.peakCm??IR.peak):{};
+      if(n.slideRelays.length&&n.kind==='airhold'){
+        for(const seg of n.slideRelays){
+          const {begin,land}=airWindow(n,seg);
+          for(const h of sides(seg.hand))markRange(h,begin,land);
+        }
+        continue;
+      }
       if(n.slideRelays.length&&!air){
         for(const seg of n.slideRelays){
           const start=frame(seg.startMs),end=frame(seg.endMs)+5;
@@ -1091,7 +1119,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
         }
         continue;
       }
-      const start=frame(n.ms)-(dip?up+down:n.airAction?.motion==='lower'?24:0);
+      const start=frame(n.ms)-(dip?up+down:headDown(n)?24:0);
       let end=frame(n.endMs)+(dip?up+2+down:air?24:5);
       // A verified palm with simultaneous AIR must keep the edited center through
       // takeoff; otherwise hybrid blend snaps back to the unedited solver x.
@@ -1104,6 +1132,16 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
       for(const h of sides(n.hand))markRange(h,start,end);
     }
     bridgeEdits(doc.notes,solver,masks,markRange);
+    // Keep a raw transfer that already lands on time. If the solver stays
+    // aloft or an edit owns the landing, keep the flight and the landing
+    // together. Blending partway through can drop below the IR beam.
+    for(const n of doc.notes)if(n.kind==='airhold'){
+      const k=frame(n.endMs);
+      for(const h of airTailPlan(n,doc.notes).hands){
+        if(!masks[h][k]&&solver.tracks?.[h]?.z?.[k]<=.01)continue;
+        markRange(h,frame(n.slideRelays.at(-1)?.startMs??n.ms),k+5);
+      }
+    }
   }
   const tracks={},curves={};
   let anchorRevision=0;

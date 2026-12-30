@@ -11,11 +11,11 @@ import {extractNoteFeatures} from '../runtime/feature-extractor.mjs';
 import {prefill} from '../labeler/core/prefill.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primitives,sections} from '../labeler/core/schema.mjs';
 import {wristCurve,pchip} from '../labeler/core/interp.mjs';
-import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {createPoseSynth,deckHeightCm} from '../labeler/core/pose-synth.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
-import {command,inspector} from '../labeler/ui/inspector.mjs';
+import {command,inspector,syncFirst,syncStackHand} from '../labeler/ui/inspector.mjs';
 import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
 import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {onDeck,IR,dt,flightTime} from '../air-physics/air-sensor-refined.mjs';
@@ -1805,6 +1805,168 @@ test('a terminal DOWN cannot excuse an early IR dropout or a teleport to the dec
   }
 });
 
+test('Solstånd 710-3 combo 244: untouched L AIR-HOLD lands on L Flick, with R Tap and AIR-HOLD',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input),a=m.doc.notes;
+  const air=a[223],before=structuredClone(air),k=atFrame(air.endMs);
+  assert.equal(air.hand,'L');assert.equal(air.kind,'airhold');
+  assert.equal(air.endMs,a[224].ms);assert.equal(a[224].kind,'flick');
+  assert.equal(air.airAction.tailMotion,undefined);
+  label(a[224],'L','flick',['L2','L3']);label(a[225],'R','press',['R5']);
+  Object.assign(a[226],{hand:'R',fingers:['R3'],verified:true,source:'human_edited'});
+  joined(a[79],'L');joined(a[88],'R');joined(a[90],'L');
+  for(const [i,f] of ['R4','R2','L2','L4','R4','R2','L2','L4'].entries()){
+    if(i!==5)label(a[80+i],f[0],'press',[f]);
+  }
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),events=createJudgment(m.pc,t,m.doc).events;
+    const rows=events.filter(e=>[223,224,225,226].includes(e.noteId));
+    assert.deepEqual(rows.map(e=>[e.noteId,e.role,e.hand]),[
+      [223,'wave','L'],[223,'tick','L'],[224,'head','L'],[225,'head','R'],[226,'wave','R'],[226,'tick','R']
+    ]);
+    for(const e of rows){
+      assert.equal(e.judgment,'JUSTICE CRITICAL',JSON.stringify(e));
+      assert.equal(e.dropMs??e.offsetMs,0);
+    }
+    assert.equal(rows[2].q,k);
+    const down=Math.ceil(flightTime(deckHeightCm,air.airAction.peakCm,deckHeightCm).fall/dt);
+    let z=t.sample('L',(k-down)*dt).zCm;
+    assert.equal(z,air.airAction.peakCm);
+    for(let f=k-down+1;f<=k;f++){
+      const hand=t.evalPoseAt(f*dt).L;
+      assert.ok(hand.palmHeightCm<z);z=hand.palmHeightCm;
+      assert.equal(hand.contact,f===k);
+    }
+    checkSpeed(t,'L',k-down,k+5);
+    for(const h of ['L','R']){
+      const xs=[];
+      for(let f=atFrame(17200);f<=atFrame(17650);f++)xs.push(t.evalPoseAt(f*dt)[h].wrist.x);
+      assert.ok(Math.max(...xs)-Math.min(...xs)<.1,mode+' '+h+' wrist');
+    }
+  }
+  assert.deepEqual(air,before);
+});
+
+async function tailFixture(ground=''){
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 6-8\n  airhold -> 576\n'+ground+'\ntap 768 12-14'});
+  const [up,air,other]=m.doc.notes;
+  joined(up,'L');Object.assign(air,{hand:'L',fingers:['L3'],verified:true,source:'human_edited',slideRelays:[]});
+  if(ground)joined(other,'L');
+  return m;
+}
+test('AIR-HOLD auto follows only same-hand Tap, Hold or Slide heads within 20 ms and respects hold',async()=>{
+  for(const ground of ['tap 576 2-5','hold 576..672 2-5','slide 576 2-5 -> 672 4-7','tap 572 2-5','tap 580 2-5']){
+    const m=await tailFixture(ground),[,air,pad]=m.doc.notes;
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),events=createJudgment(m.pc,t,m.doc).events;
+      assert.equal(events.find(e=>e.noteId===pad.noteId).q,atFrame(air.endMs),ground);
+      assert.ok(t.evalPoseAt(air.endMs).L.contact);
+      assert.deepEqual(events.filter(e=>[air.noteId,pad.noteId].includes(e.noteId)&&(e.tier||e.dropMs)),[]);
+    }
+    air.airAction.tailMotion='hold';
+    assert.equal(synth(m).sample('L',air.endMs).zCm,IR.peak);
+    air.airAction.tailMotion='auto';joined(pad,'R');
+    assert.equal(synth(m).sample('L',air.endMs).zCm,IR.peak);
+  }
+  const m=await tailFixture('tap 581 2-5');
+  assert.equal(synth(m).sample('L',m.doc.notes[1].endMs).zCm,IR.peak);
+});
+
+test('free AIR-HOLD tail and legacy lower descend at the end only, without masking actual dropouts',async()=>{
+  const m=await tailFixture(),air=m.doc.notes[1],k=atFrame(air.endMs);
+  assert.equal(synth(m).sample('L',air.endMs).zCm,IR.peak);
+  for(const action of [{motion:'hold',tailMotion:'lower'},{motion:'lower'}]){
+    air.airAction={...air.solverBaseline.airAction,...action};
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),rows=createJudgment(m.pc,t,m.doc).events.filter(e=>e.noteId===air.noteId);
+      assert.ok(rows[0].q>atFrame(air.ms));
+      assert.equal(t.sample('L',air.ms+200).zCm,IR.peak);
+      assert.equal(t.sample('L',air.endMs-200).zCm,IR.peak);
+      assert.ok(Math.abs(t.sample('L',air.endMs).zCm-deckHeightCm)<1e-5);
+      assert.equal(t.evalPoseAt(air.endMs).L.contact,false,'no phantom key press');
+      assert.deepEqual(rows.filter(e=>e.tier||e.dropMs),[]);
+      assert.equal(rows.at(-1).dropMs,0);
+      for(const fault of ['dropout','hover','jump']){
+        const fake={mode,count:t.count,evalPoseAt(ms){
+          const p=t.evalPoseAt(ms),f=atFrame(ms);
+          if(fault==='dropout'&&f>=k-19&&f<k-12)Object.assign(p.L,{palmHeightCm:1,irMask:0});
+          if(fault==='hover'&&f===k)p.L.palmHeightCm=1.1;
+          if(fault==='jump'&&f>=k-10&&f<k-5)Object.assign(p.L,{palmHeightCm:IR.peak,irMask:1});
+          return p;
+        }};
+        const tail=createJudgment(m.pc,fake,m.doc).events.findLast(e=>e.noteId===air.noteId);
+        assert.equal(tail.judgment,'MISS',fault);
+      }
+    }
+  }
+});
+
+test('AIR-HOLD descent follows the final relay hand and only the grounded side of BOTH',async()=>{
+  const m=await tailFixture('tap 576 10-13'),[,air,pad]=m.doc.notes;
+  joined(pad,'R');
+  assert.ok(splitRelay(air,(air.ms+air.endMs)/2));
+  for(const hand of ['R','BOTH']){
+    if(hand==='BOTH')Object.assign(air,{hand,fingers:['L3','R3'],slideRelays:[]});
+    validateLabelDocument(m.doc,m.parsed);
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),pose=t.evalPoseAt(air.endMs);
+      const events=createJudgment(m.pc,t,m.doc).events;
+      assert.deepEqual(events.filter(e=>[air.noteId,pad.noteId].includes(e.noteId)&&(e.tier||e.dropMs)),[]);
+      assert.ok(pose.R.contact&&!pose.L.contact);
+      assert.equal(!!pose.L.irMask,hand==='BOTH');
+    }
+  }
+});
+
+test('AIR-HOLD optional tail survives label and JSONL round trips, brush omits it on other types',async()=>{
+  const m=await tailFixture(),base=structuredClone(m.doc),[tap,air]=m.doc.notes;
+  validateLabelDocument(m.doc,m.parsed);
+  for(const value of [null,'auto','lower','hold']){
+    air.airAction.tailMotion=value;
+    validateLabelDocument(m.doc,m.parsed);
+    const text=exportJSONL(m.doc,synth(m),{verifiedOnly:true});
+    assert.equal(importJSONL(text,base).notes[1].airAction.tailMotion,value);
+  }
+  const preset=copyPreset(air);
+  const stroke=presetStroke(m,{snapshot:()=>({}),mark(){},commit(){}},preset);
+  stroke.touch(0);stroke.finish();
+  assert.equal(tap.airAction.tailMotion,undefined);assert.equal(air.airAction.tailMotion,'hold');
+  validateLabelDocument(m.doc,m.parsed);
+  tap.airAction.tailMotion='lower';
+  assert.throws(()=>validateLabelDocument(m.doc,m.parsed),/尾动作/);
+  delete tap.airAction.tailMotion;air.airAction.tailMotion='raise';
+  assert.throws(()=>validateLabelDocument(m.doc,m.parsed),/尾动作/);
+});
+
+for(const mode of ['stage3d','single'])test(mode+' pink tail selects the parent at endMs, Alt-click overrides and restores auto',async t=>{
+  const m=await tailFixture('tap 576 6-8'),[,air,pad]=m.doc.notes;
+  const {s,el,labels}=mountMulti(t,m),changes=[];
+  s.now=air.endMs;s.selected.clear();
+  const view=chartCanvas(el,s,{pause(){},select:ids=>{s.selected=new Set(ids)},edit(fn,auto,ids){
+    changes.push(ids);for(const i of ids)fn(s.doc.notes[i]);
+  }});
+  view.setMode(mode);view.draw();
+  assert.ok(labels.includes('L↓'));
+  const g=createStage3DGeometry(el.clientWidth,el.clientHeight);
+  const point=mode==='stage3d'?g.projectLane(7.5,DEPTH_ORIGIN,AIR_HOLD_Y):
+    {x:49+7.5*(el.clientWidth-68)/16,y:el.clientHeight*.82};
+  if(mode==='stage3d'){
+    const scene=stageScene(g,s.now,500,m.activeNotes,m.doc.notes);
+    assert.equal(hitTest3D(scene,point.x,point.y).n,air);
+    assert.equal(hitTest3D(scene,point.x,point.y-4).tail,true);
+    assert.equal(stageScene(g,air.ms,500,m.activeNotes,m.doc.notes).tails.length,0);
+  }
+  function click(p,altKey=false){
+    el.onpointerdown({button:0,offsetX:p.x,offsetY:p.y,altKey});el.onpointerup();view.draw();
+  }
+  click(point);assert.deepEqual([...s.selected],[air.eventIndex]);assert.deepEqual(changes,[]);
+  click(point,true);assert.equal(air.airAction.tailMotion,'hold');
+  click(point,true);assert.equal(air.airAction.tailMotion,undefined);
+  assert.deepEqual(changes,[[1],[1]]);
+  click(mode==='stage3d'?g.projectLane(7.5,DEPTH_ORIGIN):{x:point.x,y:point.y+5});
+  assert.deepEqual([...s.selected],[pad.eventIndex]);
+  assert.equal(m.doc.notes.length,4);
+});
+
 test('a mirrored AIR landing travels to a different lane before the final tick',async()=>{
   const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\ntap 384 10-13\n  airhold -> 576\ntap 576 2-5\n  air down\nhold 576..672 2-5'});
   for(const n of m.doc.notes){
@@ -1824,10 +1986,68 @@ test('the hand inspector switches stacked Tap/Hold siblings without selecting th
     nodes.push(el);return el;
   };
   s.selected=new Set([4]);
-  inspector({replaceChildren(){},append(){}},s,{select:ids=>{s.selected=new Set(ids)}})();
+  const history=[],original=structuredClone(s.doc.notes);
+  inspector({replaceChildren(){},append(){}},s,{select:ids=>{s.selected=new Set(ids)},edit(fn,auto,ids){
+    history.push(ids.map(i=>structuredClone(s.doc.notes[i])));
+    for(const i of ids){
+      const n=s.doc.notes[i];fn(n);syncFirst(n);
+      if(auto)Object.assign(n,{verified:true,source:'human_edited'});
+    }
+  }})();
   const buttons=nodes.filter(el=>el.tag==='button'&&el.textContent.startsWith('#'));
   assert.deepEqual(buttons.map(b=>b.textContent),['#2 TAP · L2','#4 HOLD · R2 R3']);
+  nodes.find(el=>el.textContent==='同步重叠键手别').onclick();
+  assert.deepEqual([...s.selected],[4]);
+  assert.deepEqual(history,[[original[2]]]);
+  assert.deepEqual(s.doc.notes[2].fingers,['R2']);
+  assert.equal(s.doc.notes[2].hand,'R');assert.equal(s.doc.notes[2].subPrimitive,'press');
+  assert.deepEqual(s.doc.notes[3],original[3]);assert.deepEqual(s.doc.notes[4],original[4]);
+  validateLabelDocument(s.doc,m.parsed);
+  for(const n of history.pop())s.doc.notes[n.eventIndex]=n;
+  assert.deepEqual(s.doc.notes,original);
   buttons[0].onclick();assert.deepEqual([...s.selected],[2]);
+});
+
+test('stack sync batches only coincident ground siblings and preserves later handoffs',async()=>{
+  const m=await justYouOpening(),[,air,tap,down,hold]=m.doc.notes;
+  assert.ok(splitRelay(hold,(hold.ms+hold.endMs)/2));
+  const last=structuredClone(hold.slideRelays[1]);
+  const extra={...hold,eventIndex:6,slideRelays:[]};
+  const notes=[...m.doc.notes,extra,{...extra,l:1,eventIndex:7},{...extra,ms:extra.ms+.01,eventIndex:8}];
+  const calls=[];
+  syncStackHand({edit(fn,auto,ids){
+    calls.push(ids);assert.ok(auto);
+    for(const i of ids){fn(notes[i]);syncFirst(notes[i])}
+  }},tap,notes);
+  assert.deepEqual(calls,[[4,6]]);
+  assert.deepEqual(hold.fingers,['L2','L3']);assert.equal(hold.slideRelays[0].hand,'L');
+  assert.deepEqual(hold.slideRelays[1],last);
+  assert.deepEqual([air.hand,down.hand,notes[7].hand,notes[8].hand],['R','R','R','R']);
+  validateLabelDocument(m.doc,m.parsed);
+});
+
+test('inspector tail buttons edit only AIR-HOLDs in a mixed selection and clear legacy lower',async t=>{
+  const m=await tailFixture(),{s}=mountMulti(t,m),[tap,air]=s.doc.notes;
+  const before=structuredClone(tap),nodes=[],calls=[];
+  air.airAction.motion='lower';
+  s.selected=new Set([tap.eventIndex,air.eventIndex]);
+  document.createElement=tag=>{
+    const el={tag,append(){},add(){},classList:{add(){},toggle(){}}};
+    nodes.push(el);return el;
+  };
+  globalThis.Option=class {};
+  t.after(()=>{delete globalThis.Option});
+  inspector({replaceChildren(){},append(){}},s,{edit(fn,auto,ids){
+    assert.ok(auto);calls.push(ids);
+    for(const i of ids)fn(s.doc.notes[i]);
+  }})();
+  for(const [text,value] of [['保持','hold'],['下落 ↓','lower'],['自动',undefined]]){
+    nodes.find(el=>el.tag==='button'&&el.textContent===text).onclick();
+    assert.equal(air.airAction.tailMotion,value);assert.equal(air.airAction.motion,'hold');
+    assert.deepEqual(tap,before);
+    validateLabelDocument(s.doc,m.parsed);
+  }
+  assert.deepEqual(calls,[[1],[1],[1]]);
 });
 
 for(const mode of ['stage3d','single','multi'])test(mode+' stacked ground heads have direct badge hits, cycling, hand edits and isolated brush targets',async t=>{

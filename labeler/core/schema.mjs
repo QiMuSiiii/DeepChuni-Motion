@@ -102,6 +102,8 @@ export function validateLabelDocument(doc,expected){
       (!ref||labelKeys.every(k=>ref[k]===n[k])),'音符几何或索引不匹配 #'+i);
     checkGesture(n,i);checkGesture(n.solverBaseline,i);
     for(const label of [n,n.solverBaseline]){
+      const tail=label.airAction?.tailMotion;
+      check(tail==null||(n.kind==='airhold'&&['auto','hold','lower'].includes(tail)),'无效 AIR 尾动作 #'+i);
       check(label.holdBodyPosture==null||(groundLong(n)&&fingerCatch(label)&&
         ['palm','wide_palm'].includes(label.holdBodyPosture)),'无效指接转掌标注 #'+i);
     }
