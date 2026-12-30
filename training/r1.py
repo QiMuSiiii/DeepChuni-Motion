@@ -20,7 +20,7 @@ SEED=7311
 def seed(s):
     np.random.seed(s); random.seed(s); torch.manual_seed(s)
 
-def chart(rows,flip=False):
+def chart(rows,flip=False,*,merge_air=True):
     # Shared instantaneous ground attachments become one hand variable.
     # AIR-HOLD heads, mid-air handoffs and ground tails stay independent.
     units=[]; pos={}; attached={}; owner={}
@@ -36,7 +36,8 @@ def chart(rows,flip=False):
         p=pos.get(u['parent'])
         if p is None or u['k']!='air': continue
         if units[p]['k'] in GROUND and units[p]['t']==u['t']:
-            owner[u['i']]=p;attached[p]=u
+            if merge_air: owner[u['i']]=p
+            attached[p]=u
     order=sorted((i for i in range(len(rows)) if i not in owner),
                  key=lambda i:(units[i]['t'],units[i]['x']*(-1 if flip else 1),i))
     a=[units[i] for i in order]; ix={i:q for q,i in enumerate(order)}
@@ -242,15 +243,11 @@ def decode(u,t):
     return path[::-1]
 
 @torch.no_grad()
-def predict(model,c,clamps=None):
+def predict(model,c):
     device=next(model.parameters()).device
     x,e=[torch.as_tensor(c[k],device=device) for k in ['x','e']]
     u,t,o,d=model(x[None],e[None])
     u=u[0].cpu().numpy();t=t[0].cpu().numpy()
-    if clamps is not None:
-        for i,lab in enumerate(clamps):
-            if lab and lab[0] in ('L','R'):
-                u[c['mapping'][i],int(lab[0]=='L')]=-1e4
     hand=decode(u,t)
     if not model.net:
         bx,bo,bd=model.bank
@@ -276,7 +273,6 @@ def predict(model,c,clamps=None):
         sub,dig=OPS[op[q]],DIG[digits[q]]
         if i in c['owner']:sub,dig='air_wave','3'
         row=['LR'[hand[q]],sub,dig,round(prob[q],5)]
-        if clamps is not None and clamps[i]:row=list(clamps[i])+[1.]
         result.append(row)
     return result
 
@@ -343,7 +339,7 @@ def run(root,device,epochs):
                     seed=SEED+20,dataHash=sha),weight)
     report['weightSha256']=hashlib.sha256(weight.read_bytes()).hexdigest()
     # No validation-time score search, no gradient or model selection on Stress-10.
-    out={'oof':oof,'infill':{k:predict(final,cache[k,False],v['y']) for k,v in data.items()}}
+    out={'oof':oof}
     out['stress']={k:predict(final,chart(v['x'])) for k,v in json.loads(blob)['stress'].items()}
     report['seconds']=round(time.time()-start,2)
     for file,obj in [('predictions.json',out),('training.json',report)]:

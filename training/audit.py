@@ -1,4 +1,4 @@
-"""Read frozen CPU weights, check clamps and fold membership, save a review CSV."""
+"""Read frozen CPU weights, check held-out predictions and fold membership."""
 from collections import Counter
 from pathlib import Path
 import argparse, csv, hashlib, json
@@ -27,7 +27,12 @@ def verify(root):
     assert set(data).isdisjoint(meta['stress']) and len(meta['stress'])==10
     for method,p in preds['oof'].items():
         assert metrics(p,data)==report['oof'][method]
-    rows=[]; changes=Counter(); locked=0; checks=0; mismatches=0
+    rows=[]; changes=Counter(); checks=0; mismatches=0
+    for key,expected in preds['stress'].items():
+        actual=predict(model,chart(load('input.json')['stress'][key]['x']))
+        for a,b in zip(actual,expected,strict=True):
+            checks+=1
+            mismatches+=int(a[:3]!=b[:3])
     for key,part in data.items():
         n=len(part['x'])
         folds=[-1]*n
@@ -36,15 +41,8 @@ def verify(root):
             assert 0<=l<r<=n and all(x==-1 for x in folds[l:r])
             folds[l:r]=[f]*(r-l)
         assert set(folds)==set(range(5))
-        pred=predict(model,chart(part['x']),part['y'])
         for i,(event,truth) in enumerate(zip(part['x'],part['y'],strict=True)):
-            infill=preds['infill'][key][i][:3]
-            if not truth:
-                checks+=1
-                mismatches+=int(pred[i][:3]!=infill)
-                continue
-            assert truth==infill==pred[i][:3]
-            locked+=1
+            if not truth:continue
             a=preds['oof']['neural'][key][i][:3]
             b=preds['oof']['linear'][key][i][:3]
             mistakes=[k for k,y,z in zip(['hand','technique','fingers'],truth,a) if y!=z]
@@ -55,7 +53,7 @@ def verify(root):
         wr.writerow(['chart','noteId','measureIndex','ms','kind','fold','goldHand','goldOp','goldDigits',
                      'neuralHand','neuralOp','neuralDigits','linearHand','linearOp','linearDigits','mismatch'])
         wr.writerows(rows)
-    audit=dict(locked=locked,unchecked=checks,cpuVsGpuDiscreteDifferences=mismatches,confusions=changes)
+    audit=dict(stressEvents=checks,cpuVsGpuDiscreteDifferences=mismatches,confusions=changes)
     (root/'audit.json').write_text(json.dumps(audit,indent=2))
     print(audit)
 

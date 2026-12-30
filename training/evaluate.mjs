@@ -33,12 +33,11 @@ function measure(rows){
 function gap(a,b){return Math.max(0,a[0]-b[1],b[0]-a[1])}
 // No hand, gesture or finger replacements after prediction. Only expand
 // per-note decisions into strokes and conditional handoffs of held notes.
-function assemble(doc,rows,parsed,locked=false){
+function assemble(doc,rows,parsed){
   const copy=structuredClone(doc);assert.equal(copy.notes.length,rows.length);
   copy.wristAnchors={L:[],R:[]};delete copy.goldRepairs;
   const strokes={};let relays=0;
   for(const [i,n] of copy.notes.entries()){
-    if(locked&&verified(n)){assert.deepEqual(rows[i].slice(0,3),keyOf(n));continue}
     const [hand,subPrimitive,digits]=rows[i];
     const primitive=primitives.find(p=>Object.hasOwn(gestures[p],subPrimitive));
     const fingers=sides(hand).flatMap(h=>[...digits].map(d=>h+d));
@@ -56,7 +55,7 @@ function assemble(doc,rows,parsed,locked=false){
   }
   const notes=copy.notes;
   for(const n of notes){
-    if(!groundLong(n)||n.kind!=='slide'||n.hand==='BOTH'||locked&&verified(n))continue;
+    if(!groundLong(n)||n.kind!=='slide'||n.hand==='BOTH')continue;
     let owner=n.hand,last=n.ms;
     for(const q of notes){
       if(q.ms>=n.endMs-40)break;
@@ -113,21 +112,13 @@ for(const key of trainKeys){
   const rule=h.notes.map(n=>[n.hand,airborne(n)?(['air','airaction'].includes(n.kind)?'air_wave':'air_hold'):
     n.kind==='flick'?'flick':'join',n.hand==='BOTH'?'2323':'23']);
   report.perChart[key]={};
-  for(const [name,rows] of Object.entries({H20:old,rule,linear:p.oof.linear[key],neural:p.oof.neural[key],infill:p.infill[key]})){
+  for(const [name,rows] of Object.entries({H20:old,rule,linear:p.oof.linear[key],neural:p.oof.neural[key]})){
     let pairs=[];
     for(const [i,n] of gold.notes.entries())if(verified(n))pairs.push([rows[i],keyOf(n)]);
-    if(name!=='infill'){
-      samples[name].push(...pairs);
-      report.perChart[key][name]=measure(pairs);
-    }
-    const {doc,relays}=name==='H20'?{doc:h,relays:0}:assemble(gold,rows,parsed,name==='infill');
+    samples[name].push(...pairs);
+    report.perChart[key][name]=measure(pairs);
+    const {doc,relays}=name==='H20'?{doc:h,relays:0}:assemble(gold,rows,parsed);
     rec[name]={...score(parsed,timeline,doc),generatedRelays:relays};
-    if(name==='infill'){
-      for(const n of doc.notes)if(verified(n))assert.deepEqual(n,gold.notes[n.eventIndex]);
-      doc.prefill={...doc.prefill,modelVersion:'v4_r1_infill_candidate',modelHash:report.checkpoint};
-      doc.reviewOnly=true;
-      save(key+'.candidate.json',doc);
-    }
   }
   console.log(key,Object.entries(rec).map(([k,v])=>[k,v.score,v.errors]));
 }
@@ -147,8 +138,7 @@ for(const key of stress){
 const {neural,linear,rule,H20}=report.comparison;
 report.gates={labels:matchTechnique(neural),beatsControls:[linear,rule,H20].every(b=>neural.macro>b.macro&&neural.edits<b.edits),
   validationPhysics:Object.values(report.full).every(r=>physical(r.neural)),
-  stressPhysics:stress.every(k=>physical(report.stress[k])),
-  infillPhysics:Object.values(report.full).every(r=>physical(r.infill))};
+  stressPhysics:stress.every(k=>physical(report.stress[k]))};
 report.promotable=Object.values(report.gates).every(Boolean);
 save('acceptance.json',report);
 console.log(report.gates,'eligible',report.promotable);

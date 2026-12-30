@@ -38,7 +38,10 @@ const PREP_FRAMES=Math.round(150/dt);
 const RELEASE_FRAMES=16;
 const RESTRIKE_FRAMES=Math.ceil(100/dt);
 const isDip=n=>n.subPrimitive==='air_dip'||['dip','air_dip'].includes(n.airAction?.motion);
-const isEdited=n=>!!(n&&(n.verified||n.source==='human_edited'));
+// A per-call, non-serializable flag. A saved model_prefill must never acquire
+// the authority of a user edit just because a model experiment ran.
+const proposal=Symbol('hybrid preview');
+const isEdited=n=>!!(n&&(n.verified||n.source==='human_edited'||n[proposal]));
 const flightFrames=peak=>{
   const {rise,fall}=flightTime(floor,peak,floor);
   // Rounding down can put the cruise portion above the IR speed limit.
@@ -544,7 +547,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
         if(k<start&&!plan?.lead){
           const u=(k-prev.end)/(start-prev.end);
           tx=mix(prev.x,center,u)+(rub&&Math.abs(prev.x-center)<1?.26*Math.sin(2*Math.PI*u):0);
-          if(n.verified||prev.n.verified||n.source==='human_edited')mask[k]=1;
+          if(isEdited(n)||prev.n.verified||prev.n[proposal])mask[k]=1;
         }
         if(!press&&ids.length>1)tx+=direction*(off[i]-curMean);
         if(press&&groundLong(n)&&ids.length>1)
@@ -1459,7 +1462,12 @@ function retimeBlends(mask,at){
   return bridge;
 }
 
-export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid',{ignoreProvenance=false}={}){
+export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid',{ignoreProvenance=false,previewProposals=false}={}){
+  if(previewProposals){
+    if(mode!=='hybrid'||doc.notes.some(n=>n.verified||n.source.startsWith('human_')))
+      throw Error('Model preview requires a fresh, unlabeled chart');
+    doc={...doc,notes:doc.notes.map(n=>n.source==='model_prefill'?{...n,[proposal]:true}:n)};
+  }
   // Work on a private view so review flags never resolve competing pads
   // during a model evaluation, including nested solo/compound strokes.
   if(ignoreProvenance){

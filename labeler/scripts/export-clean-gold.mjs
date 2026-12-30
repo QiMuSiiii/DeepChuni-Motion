@@ -107,6 +107,10 @@ function validRig(hand){
 export function ceiling(parsed,timeline,doc){
   const {pc,activeNotes}=parsed;
   const synth=createPoseSynth(pc,activeNotes,timeline,doc,mode,{ignoreProvenance:true});
+  return assessReplay(parsed,doc,synth);
+}
+
+export function assessReplay({pc,activeNotes},doc,synth){
   const issues=diagnose(pc,activeNotes,doc,synth);
   doc.stats=statistics(doc,issues);
   // Count hard speed episodes (diagnostics merges adjacent samples), IR frames and invalid hand-frames.
@@ -128,7 +132,7 @@ export function ceiling(parsed,timeline,doc){
   });
   const reviewedCounts=[0,0,0,0];
   for(const e of events)if(byId.has(e.noteId)&&verified(byId.get(e.noteId)))reviewedCounts[e.tier]++;
-  return {mode:synth.mode,ignoreProvenance:true,reviewedCounts,hz:HZ,frames:synth.count,overSpeed,irWarp,rigErrs,score:final.score,total,JC,JUSTICE,ATTACK,MISS,
+  return {mode:synth.mode,ignoreProvenance:synth.ignoreProvenance,reviewedCounts,hz:HZ,frames:synth.count,overSpeed,irWarp,rigErrs,score:final.score,total,JC,JUSTICE,ATTACK,MISS,
     attackMissRate:(ATTACK+MISS)/(total||1),drops,issues};
 }
 
