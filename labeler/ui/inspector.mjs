@@ -2,6 +2,7 @@ import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified
 import {airDefaults} from '../core/prefill.mjs';
 import {groundKey} from '../core/ground-stacks.mjs';
 import {tailMotion} from '../core/air-tails.mjs';
+import {moveRelay,relayCandidates,takeOver,takeoverNotes} from '../core/relays.mjs';
 
 export function setHand(n,h){
   const old=n.fingers;
@@ -135,6 +136,64 @@ function input(parent,title,value,fn,lo,hi,step=.01){
   };
   return el;
 }
+function relayLabel({note,hand,tail}){
+  const type=tail?'粉尾':({tap:'拍',hold:'长',slide:'滑',flick:'拨'})[note.kind]??'AIR';
+  return (note.kind==='flick'?'↔':'')+(hand==='BOTH'?'双':hand)+type;
+}
+function relayEditor(row,n,notes,api){
+  const list=relayCandidates(n,notes),candidates=takeoverNotes(n,list);
+  if(candidates.length){
+    const r=row();
+    node('small',r,'由附近音符接手','takeover');
+    for(const c of candidates){
+      const active=n.slideRelays.some(s=>s.startMs===c.ms&&s.hand===c.hand);
+      const text=(c.ms/1000).toFixed(3)+' '+relayLabel(c)+' → '+c.hand+(c.hand===n.hand?' 接回':' 接手');
+      const b=button(r,text,()=>api.edit(a=>takeOver(a,list,c)),active,c.hand);
+      b.title='#'+c.note.noteId+' · '+c.ms.toFixed(3)+' ms';
+      b.disabled=active;
+    }
+  }
+  n.slideRelays.forEach((seg,j,a)=>{
+    const r=row();r.classList.add('fine');
+    if(j){
+      const lo=a[j-1].startMs,hi=seg.endMs;
+      const setTime=ms=>{
+        if(!(ms>lo&&ms<hi)||ms===seg.startMs)return api.inspect();
+        api.edit(note=>moveRelay(note,j,ms));
+      };
+      const line=node('div',r,null,'relay-time');
+      const prev=list.findLast(c=>lo<c.ms&&c.ms<seg.startMs);
+      const next=list.find(c=>seg.startMs<c.ms&&c.ms<hi);
+      const at=list.find(c=>c.ms===seg.startMs&&c.hand===seg.hand)??list.find(c=>c.ms===seg.startMs);
+      const nudge=(arrow,c,title)=>{
+        const b=button(line,arrow,()=>setTime(c.ms));
+        b.disabled=!c;b.title=title+(c?' · '+(c.ms/1000).toFixed(3)+' '+relayLabel(c):'');
+      };
+      nudge('◀',prev,'上一个音符');
+      input(line,'接力时间 ms',+seg.startMs.toFixed(3),setTime,lo,hi,'any');
+      node('small',line,'ms');
+      nudge('▶',next,'下一个音符');
+      node('small',line,at?relayLabel(at)+' #'+at.note.noteId:'自由位置',at?.hand);
+    }else node('small',r,'首段 · '+Math.round(seg.startMs)+' ms');
+    const change=fn=>api.edit(note=>{
+      const parts=note.slideRelays;
+      fn(parts[j],parts);
+      note.hand=parts[0].hand;note.fingers=[...parts[0].fingers];delete note.primaryFinger;
+      if(parts.length===1)note.slideRelays=[];
+    });
+    select(r,{L:'L',R:'R',BOTH:'双'},seg.hand,h=>change(q=>setHand(q,h)),'接力手');
+    input(r,'指号 L2 L3',seg.fingers.join(' '),v=>{
+      const f=sortFingers(v.toUpperCase().match(/[LR][1-5]/g)??[]);
+      if(!f.length)return api.inspect();
+      change(q=>{q.fingers=f;q.hand=new Set(f.map(x=>x[0])).size===2?'BOTH':f[0][0]});
+    });
+    if(j)select(r,{overlap_relay:'重叠',jump_relay:'跳换',both_hold:'双按'},seg.handoffMode,v=>change(q=>q.handoffMode=v),'交接方式');
+    button(r,'×',()=>change((q,parts)=>{
+      if(j)parts[j-1].endMs=q.endMs;else if(parts[1]){parts[1].startMs=q.startMs;parts[1].handoffMode=null}
+      if(parts.length>1)parts.splice(j,1);
+    })).title='删除此段';
+  });
+}
 export function inspector(el,s,api){
   const run=(key,shift=false)=>command(s,api,key,shift);
   return ()=>{
@@ -223,27 +282,8 @@ export function inspector(el,s,api){
     node('small',r,same('gestureGroupId')?n.gestureGroupId?.slice(0,10)??'未分组':'混合');
     if(list.some(sustained)){
       r=row('接力');button(r,'＋ 当前时刻切分换手 H',()=>api.split(s.now));
-      if(list.length===1)n.slideRelays.forEach((seg,j)=>{
-        const r=row();r.classList.add('fine');
-        node('small',r,Math.round(seg.startMs)+'–'+Math.round(seg.endMs)+' ms');
-        const change=fn=>api.edit(a=>{
-          fn(a.slideRelays[j],a.slideRelays);
-          a.hand=a.slideRelays[0].hand;a.fingers=[...a.slideRelays[0].fingers];delete a.primaryFinger;
-          if(a.slideRelays.length===1)a.slideRelays=[];
-        });
-        select(r,{L:'L',R:'R',BOTH:'双'},seg.hand,h=>change(q=>setHand(q,h)),'接力手');
-        input(r,'指号 L2 L3',seg.fingers.join(' '),v=>{
-          const f=sortFingers(v.toUpperCase().match(/[LR][1-5]/g)??[]);
-          if(!f.length)return api.inspect();
-          change(q=>{q.fingers=f;q.hand=new Set(f.map(x=>x[0])).size===2?'BOTH':f[0][0]});
-        });
-        if(j)select(r,{overlap_relay:'重叠',jump_relay:'跳换',both_hold:'双按'},seg.handoffMode,v=>change(q=>q.handoffMode=v),'交接方式');
-        else node('small',r,'首段');
-        button(r,'×',()=>change((q,a)=>{
-          if(j)a[j-1].endMs=q.endMs;else if(a[1]){a[1].startMs=q.startMs;a[1].handoffMode=null}
-          if(a.length>1)a.splice(j,1);
-        }));
-      });
+      node('small',r,'自动吸附 ±60 ms · Shift 自由拖动');
+      if(list.length===1)relayEditor(row,n,s.doc.notes,api);
     }
     if(list.some(a=>a.airAction)){
       const a=list.find(a=>a.airAction).airAction;

@@ -1,6 +1,7 @@
 import {prefill} from './core/prefill.mjs';
-import {validateLabelDocument,statistics,sections,verified,splitRelay,importJSONL} from './core/schema.mjs';
+import {validateLabelDocument,statistics,sections,verified,sustained,splitRelay,importJSONL} from './core/schema.mjs';
 import {clamp} from './core/interp.mjs';
+import {nearestRelay,relayCandidates} from './core/relays.mjs';
 import {createPoseSynth} from './core/pose-synth.mjs';
 import {createJudgment} from './core/judgment.mjs';
 import {diagnose} from './core/diagnostics.mjs';
@@ -121,11 +122,15 @@ function verifyRange(start,end){
   edit(n=>confirmNote(n),false,ids);
 }
 function split(ms){
-  const ids=[...s.selected].filter(i=>{
-    const n=s.doc.notes[i];return n.ms<ms&&ms<n.endMs&&['hold','slide','airhold','airslide'].includes(n.kind);
-  });
-  if(!ids.length)return toast('请把播放头或鼠标移到选中长条的内部');
-  edit(n=>splitRelay(n,ms),true,ids);
+  const cuts=new Map();
+  for(const i of s.selected){
+    const n=s.doc.notes[i];
+    if(!sustained(n)||ms<=n.ms||ms>=n.endMs)continue;
+    const time=nearestRelay(relayCandidates(n,s.doc.notes),ms)?.ms??ms;
+    if(!n.slideRelays.some(a=>a.startMs===time))cuts.set(i,time);
+  }
+  if(!cuts.size)return toast('请在选中长条内选择尚未切分的位置');
+  edit(n=>splitRelay(n,cuts.get(n.eventIndex)),true,[...cuts.keys()]);
 }
 function pause(){
   s.playing=false;cancelAnimationFrame(s.raf);audio.pause();$('play').textContent='▶ 播放';
@@ -393,7 +398,7 @@ for(const [keys,desc] of [
   ['滚轮 · Ctrl+滚轮','多列横移，放大后纵移，Ctrl 以鼠标位置缩放'],
   ['中键 / Alt+拖动','平移谱面，Shift+滚轮横移，拖动底部滑块快跳'],
   ['多列框选','同列按轨道框选，跨列按时间连续选择，Ctrl 追加'],
-  ['小节号 / 双击谱面','定位播放头，拖动金色接力线可跨列换手'],
+  ['小节号 / 双击谱面','定位播放头，拖动金色接力线可跨列换手，按住 Shift 自由拖动'],
   ['单列精修','滚轮移动时间，Ctrl+滚轮调整纵向比例'],['Ctrl+A · Esc','选中可见音符 / 清空选择'],
   ['Q W B X','左手、右手、双手、左右互换'],['J P S R F A','并指、大巴掌、滑扫、搓、独立指压、AIR 或布'],
   ['T','Hold / Slide 指接转掌，按最后一个错位头的时间铺掌，再按取消'],

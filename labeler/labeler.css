@@ -78,6 +78,9 @@ canvas{display:block;min-width:0;max-width:100%;min-height:0;width:100%;flex:1;h
 #inspector .row>button.R.active{background:#382e5b;border-color:#957be4;color:#e2d6ff}
 #inspector input[type=number]{width:58px}#inspector input[type=text]{flex:1 1 56px;min-width:48px;width:auto}
 #inspector .fine small:first-child{width:auto;white-space:nowrap}#inspector .fine button{flex:0 0 24px}#inspector .fine{flex-wrap:wrap;background:#0a152a;padding:4px 6px;border-radius:6px}
+#inspector .row .takeover{width:100%;color:#ffdf7c}
+#inspector .relay-time{display:flex;align-items:center;gap:4px;flex:1 0 100%;font-variant-numeric:tabular-nums}
+#inspector .relay-time input{width:100px}#inspector .relay-time button{padding-inline:2px}
 #inspector .mixed{background:#543f25;color:#ffd48d;padding:2px 6px;border-radius:5px}
 #judgment{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 5px;padding:4px 7px;color:#b9cee5;background:#091326;font:clamp(10px,3.1cqw,12px)/1.3 Consolas,"Microsoft YaHei",monospace}
 #judgment span{white-space:nowrap}#judgment b{color:#edf6ff}#judgment span:first-child b{color:#ffdf7c}

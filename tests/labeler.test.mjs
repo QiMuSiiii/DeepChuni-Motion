@@ -13,6 +13,7 @@ import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primiti
 import {wristCurve,pchip} from '../labeler/core/interp.mjs';
 import {createPoseSynth,deckHeightCm} from '../labeler/core/pose-synth.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
+import {moveRelay,nearestRelay,relayCandidates,relayContacts,takeOver,takeoverNotes} from '../labeler/core/relays.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
 import {command,inspector,syncFirst,syncStackHand} from '../labeler/ui/inspector.mjs';
@@ -761,9 +762,73 @@ test('stage: hidden marks retain relay and note hits, drag commits once and spee
   assert.deepEqual([...s.selected],[4]);assert.equal(commits.length,1);
   assert.ok(Math.abs(n.slideRelays[1].startMs-s.now-210)<1e-8);
   assert.equal(n.slideRelays[0].endMs,n.slideRelays[1].startMs);
+  const onset=s.now+240.125;
+  s.doc.notes.at(-1).ms=onset;
+  el.onpointerdown(point(210));el.onpointermove(point(220));el.onpointerup();
+  assert.equal(n.slideRelays[1].startMs,onset);
+  el.onpointerdown(point(240.125));el.onpointermove({...point(220),shiftKey:true});el.onpointerup();
+  assert.ok(Math.abs(n.slideRelays[1].startMs-s.now-220)<1e-8);
+  assert.ok(validRelays(n));assert.equal(commits.length,3);
   el.onpointerdown(point(0));el.onpointerup();
   assert.deepEqual([...s.selected],[4]);
   saveViewState(DEFAULT_VIEW_STATE);
+});
+
+test('relay snap uses nearest interior onset or final AIR-HOLD hand, with exact times and bounds',async()=>{
+  const m=await fixture(),n=m.doc.notes[4];
+  joined(n,'L');
+  const ms=n.ms+120.625,tail=ms+100;
+  const notes=[n,{ms:n.ms,kind:'tap',hand:'R'},{ms,kind:'tap',hand:'R'},
+    {ms:n.ms-100,endMs:tail,kind:'airhold',hand:'R',slideRelays:[{hand:'L'}]},
+    {ms:n.endMs,kind:'air',hand:'L'},{ms:ms+40,kind:'mine'}];
+  const list=relayCandidates(n,notes);
+  assert.deepEqual(list.map(c=>[c.ms,c.hand]),[[ms,'R'],[tail,'L']]);
+  assert.equal(nearestRelay(list,ms-60).ms,ms);
+  assert.equal(nearestRelay(list,ms-60.001),undefined);
+  assert.equal(nearestRelay(list,ms+49).ms,ms);
+  assert.equal(nearestRelay(list,ms+51).ms,tail);
+  assert.equal(nearestRelay(list,ms+51,n.ms,tail).ms,ms);
+  assert.ok(takeOver(n,list,takeoverNotes(n,list)[0]));
+  assert.ok(takeOver(n,list,takeoverNotes(n,list).at(-1)));
+  assert.deepEqual(n.slideRelays.map(s=>[s.startMs,s.hand]),[[n.ms,'L'],[ms,'R'],[tail,'L']]);
+  const raw={...n,source:'solver_prefill',verified:false,solverBaseline:{slideRelays:structuredClone(n.slideRelays)}};
+  assert.deepEqual(relayContacts(raw,notes),[]);
+  assert.equal(relayContacts(n,notes)[2].landing.tail,true);
+  for(const t of [NaN,Infinity,n.ms,tail,tail+1])assert.equal(moveRelay(n,1,t),false);
+  assert.ok(validRelays(n));
+});
+
+test('Inspector takeover retimes an existing cut in one edit, supports nudge and manual ms',async t=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nhold 96..480 6-9\ntap 192 8-9\nflick 192 8-15\ntap 288 2-3'});
+  const {s}=mountMulti(t,m),[n,tap,flick,next]=s.doc.notes;
+  joined(n,'L');joined(tap,'R');label(flick,'R','flick');joined(next,'L');
+  splitRelay(n,tap.ms-32);
+  n.slideRelays[1].handoffMode='jump_relay';
+  const history=[],nodes=[];
+  globalThis.Option=class {};
+  t.after(()=>{delete globalThis.Option});
+  document.createElement=tag=>{
+    const el={tag,append(){},add(){},classList:{add(){},toggle(){}}};
+    nodes.push(el);return el;
+  };
+  const render=inspector({replaceChildren(){nodes.length=0},append(){}},s,{
+    edit(fn){history.push(structuredClone(n));fn(n);syncFirst(n);assert.ok(validRelays(n))}
+  });
+  render();
+  nodes.find(el=>el.textContent?.includes('↔R拨 → R 接手')).onclick();
+  assert.equal(history.length,1);assert.equal(history[0].slideRelays[1].startMs,tap.ms-32);
+  assert.equal(n.slideRelays.length,2);assert.equal(n.slideRelays[1].handoffMode,'jump_relay');
+  assert.equal(n.slideRelays[1].startMs,flick.ms);
+  render();
+  assert.ok(nodes.some(el=>el.textContent==='↔R拨 #'+flick.noteId));
+  nodes.find(el=>el.textContent==='▶').onclick();
+  assert.equal(n.slideRelays[1].startMs,next.ms);
+  render();nodes.find(el=>el.textContent==='◀').onclick();
+  assert.equal(n.slideRelays[1].startMs,flick.ms);
+  render();
+  const input=nodes.find(el=>el.title==='接力时间 ms');
+  input.value=String(tap.ms+12.5);input.onchange();
+  assert.equal(n.slideRelays[0].endMs,tap.ms+12.5);assert.equal(history.length,4);
 });
 test('stage: three views preserve playhead, selection, edits, anchor and preferences',async t=>{
   const m=await fixture(),{chart,s,controls}=mountMulti(t,m);
@@ -2215,6 +2280,76 @@ test('Solstånd fresh hybrid prefill holds through the last sample, preserving t
     checkGrip(m,t,n,['R2','R3']);
     assert.deepEqual(downIds(t.evalPoseAt((end+1)*dt).R),[]);
   }
+});
+
+// Reproduce the saved gestures without depending on a local output directory.
+async function solstandRelay(){
+  const m=await prefill((await loadCatalog('710-3')).input),a=m.doc.notes;
+  joined(a[293],'L');joined(a[294],'L');joined(a[295],'R');
+  for(const ms of [49821.23607279838,50316.25515526454])splitRelay(a[294],ms);
+  for(const i of [297,299])label(a[i],'L','sweep',['L2','L3']);
+  for(const [i,h] of [[298,'L'],[302,'R'],[306,'R']])
+    Object.assign(a[i],{hand:h,fingers:[h+'3'],verified:true,source:'human_edited'});
+  Object.assign(a[303],{verified:true,source:'human_edited'});
+  for(const [i,h] of [[305,'L'],[307,'R']]){
+    joined(a[i],h);a[i].subPrimitive='beat';a[i].fingers.push(h+'4');
+  }
+  return m;
+}
+
+test('Solstånd 710-3 relay sweeps and both flick landings stay critical with saved and snapped cuts',async()=>{
+  const m=await solstandRelay(),a=m.doc.notes,bar=a[294];
+  const candidates=relayCandidates(bar,a),choices=takeoverNotes(bar,candidates);
+  assert.deepEqual(choices.map(c=>[c.note.noteId,c.hand]),[[301,'R'],[303,'L']]);
+  const pc={...m.pc,judgments:m.pc.judgments.filter(e=>e.ms>=bar.ms&&e.ms<bar.endMs)};
+  for(const timing of ['saved','snapped','early jump']){
+    if(timing==='snapped')for(const c of choices)assert.ok(takeOver(bar,candidates,c));
+    if(timing==='early jump'){
+      moveRelay(bar,1,49800);
+      bar.slideRelays[1].handoffMode='jump_relay';
+    }
+    assert.equal(bar.slideRelays.length,3);assert.ok(validRelays(bar));
+    if(timing==='snapped')assert.deepEqual(bar.slideRelays.slice(1).map(s=>s.startMs),[a[297].ms,a[303].ms]);
+    const before=structuredClone(bar);
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),j=createJudgment(pc,t,m.doc);
+      const ticks=j.events.filter(e=>e.noteId===294&&e.role==='tick');
+      assert.deepEqual(ticks.map(e=>[Math.round(e.ms),e.hand,e.dropMs]),[
+        [49632,'L',0],[49853,'R',0],[50074,'R',0],[50294,'L',0],[50515,'L',0]
+      ]);
+      assert.deepEqual(j.events.filter(e=>e.tier!==0),[]);
+      for(const [i,h] of [[297,'L'],[299,'L'],[300,'L'],[301,'R'],[302,'R'],[303,'L'],[305,'L'],[307,'R']]){
+        const n=a[i],e=j.events.find(e=>e.noteId===i);
+        assert.equal(e.hand,h);assert.equal(e.judgment,'JUSTICE CRITICAL');
+        if(n.kind==='air')continue;
+        const pose=t.evalPoseAt(n.ms)[h];
+        assert.ok(pose.fingers.some(f=>onDeck(f)&&f.tip.x>=n.l&&f.tip.x<n.r+1),'missing pad #'+i);
+        if(n.kind==='flick')assert.ok(pose.swipe);
+      }
+      for(const h of ['L','R'])checkSpeed(t,h,atFrame(bar.ms),atFrame(bar.endMs)-4);
+      assert.deepEqual(bar,before);
+    }
+  }
+});
+
+test('a real drop through a relay, a lost landing or an early unheld slide still misses',async()=>{
+  const m=await solstandRelay(),a=m.doc.notes,bar=a[294],k=atFrame(a[301].ms);
+  const pc={...m.pc,judgments:m.pc.judgments.filter(e=>e.noteId===294)};
+  const t=synth(m,'annotations_only');
+  for(const [from,to] of [[k-6,k-1],[k,k+6],[k+10,k+16]]){
+    const fake={mode:t.mode,count:t.count,evalPoseAt(ms){
+      const p=t.evalPoseAt(ms);
+      if(atFrame(ms)>=from&&atFrame(ms)<=to)for(const h of ['L','R'])p[h].fingers=[];
+      return p;
+    }};
+    const ticks=createJudgment(pc,fake,m.doc).events;
+    assert.ok(ticks.some(e=>e.role==='tick'&&e.tier===3&&e.dropMs>=6*dt));
+  }
+  moveRelay(bar,1,49619);
+  const early=createJudgment({...pc,judgments:m.pc.judgments.filter(e=>[294,301].includes(e.noteId))},
+    synth(m,'annotations_only'),m.doc);
+  assert.equal(early.events.find(e=>e.noteId===294&&e.ms===a[301].ms).judgment,'MISS');
+  assert.equal(early.events.find(e=>e.noteId===301).tier,0);
 });
 
 test('Solstånd 710-3 hybrid keeps unverified slide 235 on the deck through tick 261',async()=>{

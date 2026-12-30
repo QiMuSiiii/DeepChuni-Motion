@@ -3,11 +3,13 @@ import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {airborne,sides} from './schema.mjs';
 import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
+import {relayContacts} from './relays.mjs';
 
 export const tiers=['JUSTICE CRITICAL','JUSTICE','ATTACK','MISS'];
 const both=['L','R'];
 const step=ms=>Math.round(ms/dt);
 const beamFrames=9;
+const sweepFrames=4; // at most one critical window at 120 Hz
 const weight=[101,100,50,0],gain=[100,80,10,0];
 const gaugeWeight=j=>['hold','slide'].includes(j.kind) ? .5 : 1;
 
@@ -68,8 +70,13 @@ const baseSamples=new WeakMap();
 export function createJudgment(pc,synth,doc){
   const labels=new Map(doc?.notes.map(n=>[n.noteId,n]));
   const geometry=new Map(pc.notes.map(n=>[n.id,n]));
-  const downstrokes=new Set();
+  const downstrokes=new Set(),transfers=new Map();
+  const assigned=n=>n&&synth.mode!=='solver_only'&&(synth.mode!=='hybrid'||n.verified||n.source==='human_edited');
   for(const n of labels.values()){
+    if(n.slideRelays?.length&&assigned(n)){
+      const cuts=relayContacts(n,doc.notes);
+      if(cuts.some(c=>c?.landing))transfers.set(n,cuts);
+    }
     if(n.kind==='airhold'){
       for(const h of airTailPlan(n,doc.notes).hands)downstrokes.add(h+'/'+step(n.endMs));
     }else if(airborne(n)&&headDown(n)){
@@ -100,7 +107,13 @@ export function createJudgment(pc,synth,doc){
     return a;
   }
   function owners(n,ms){
-    if(!n||synth.mode==='solver_only'||(synth.mode==='hybrid'&&!n.verified&&n.source!=='human_edited'))return both;
+    if(!assigned(n))return both;
+    const cuts=transfers.get(n);
+    if(cuts){
+      const k=step(ms);
+      const seg=n.slideRelays.findLast((s,j)=>cuts[j]?.landing?k>=step(cuts[j].ms):ms>=s.startMs);
+      return sides(seg?.hand??n.hand);
+    }
     const relay=n.slideRelays?.find(a=>ms>=a.startMs&&ms<a.endMs)??(ms>=n.endMs?n.slideRelays?.at(-1):null);
     return sides(relay?.hand??n.hand);
   }
@@ -174,6 +187,22 @@ export function createJudgment(pc,synth,doc){
     }
     return k;
   }
+  // Bridge only a continuous deck sweep out of a held ribbon into a
+  // simultaneous strike. Both real contacts must bracket the transfer.
+  function sweepBridge(p,cut){
+    const {from,to,outgoing,landing,ms}=cut,k=step(ms);
+    if(!outgoing||step(outgoing.ms)!==k)return k;
+    const hit=outgoing.note,end=sample(k);
+    if(!covers(end[from],hit.l,hit.r+1)||!covers(end[to],...spanAt(p,k*dt)))return k;
+    if(landing.ground&&!covers(end[to],landing.note.l,landing.note.r+1))return k;
+    for(let f=k;f>=k-sweepFrames;f--){
+      const a=sample(f-1),b=sample(f);
+      if(strain(a[from],b[from])||strain(a[to],b[to]))return k;
+      if(!b[from].pads.some(x=>a[from].pads.some(y=>Math.abs(x-y)*IR.pitch*HZ<=limits.tip)))return k;
+      if(covers(a[from],...spanAt(p,(f-1)*dt)))return f;
+    }
+    return k;
+  }
   function body(j,p,n,k,from){
     const air=airborne(j);
     const landing=air&&k===step(p.endMs)?{L:descent('L',k,n),R:descent('R',k,n)}:null;
@@ -186,6 +215,10 @@ export function createJudgment(pc,synth,doc){
         if(!(air?a.air||f>landing?.[h]:covers(a,l,r)))continue;
         const cost=strain(sample(f-1)[h],a);
         if(cost<best){best=cost;hand=h}
+      }
+      if(best===3&&transfers.has(n)){
+        const cut=transfers.get(n).find(c=>c?.landing&&f<step(c.ms)&&f>=step(c.ms)-sweepFrames);
+        if(cut&&f>=(cut.bridge??=sweepBridge(p,cut))){best=0;hand=cut.from}
       }
       if(best===3){gap++;drop=Math.max(drop,gap)}
       else{gap=0;penalty=Math.max(penalty,best)}

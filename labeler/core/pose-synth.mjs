@@ -7,6 +7,7 @@ import {sides,airborne,gestures,sustained,groundLong} from './schema.mjs';
 import {palmHolds} from './palm-hold.mjs';
 import {groundStacks} from './ground-stacks.mjs';
 import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
+import {relayContacts} from './relays.mjs';
 
 const floor=.30*IR.zScale;
 export {floor as deckHeightCm};
@@ -280,13 +281,44 @@ function planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRa
   finish();
   return {starts,ends};
 }
-function targets(h,count,notes,active,mask,markRange,slideTails){
+// Move a joined grip towards the next strike while still on the deck.
+// Borrow only uncontested frames of this ribbon, never another strike.
+function sweepExits(exits,claims,tips,x,z){
+  for(const [k,n] of exits){
+    const hit=claims[k]?.[0];
+    if(!hit||hit.start!==k||z[k]>floor+.01||n.contactX!=null||n.holdBodyPosture)continue;
+    let last=k-1;
+    while(last>=0&&!claims[last].length&&!Number.isFinite(x[last]))last--;
+    if(claims[last]?.length!==1||claims[last][0].n!==n||z[last]>floor+.01)continue;
+    // Use the inside edge of an open key to shorten the reach.
+    if(claims[k].length===1&&hit.n.kind==='tap'&&hit.n.contactX==null&&hit.s.primitive==='PALM_JOIN'){
+      const room=(hit.n.r-hit.n.l)/2,shift=clamp(x[last]-x[k],-room,room);
+      for(let f=k;f<=hit.stop&&claims[f].length===1&&z[f]<=floor+.01;f++){
+        x[f]+=shift;
+        for(const tip of tips)if(tip.note[f])tip.x[f]+=shift;
+      }
+    }
+    const frames=Math.max(10,Math.ceil(Math.abs(x[k]-x[last])/(laneStep*.75)));
+    let a=last;
+    while(a>0&&k-a<frames&&claims[a-1].length===1&&claims[a-1][0].n===n&&z[a-1]<=floor+.01)a--;
+    for(let f=a+1;f<=last;f++){
+      const dx=travel(x[a],x[k],k-a,f-a)-x[f];
+      x[f]+=dx;
+      for(const tip of tips)if(tip.note[f]===n){
+        tip.x[f]+=dx;
+        tip.note[f]=hit.n;
+      }
+    }
+  }
+}
+function targets(h,count,notes,active,mask,markRange,slideTails,relays){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
   const frameShape=new Array(count);
   const air=[],dips=[],pendingDips=[],groups=new Map(),lastPress=Array(5).fill(-100);
   const claims=Array.from({length:count},()=>[]);
+  const exits=new Map();
   const suppressed=new Uint8Array(count);
   const direction=sign(h);
   const contacts=new Map(),clusters=clusterAir(notes,h,contacts);
@@ -307,7 +339,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
       span[0]=Math.min(span[0],n.l);span[1]=Math.max(span[1],n.r+1);chords.set(key,span);
     }
   }
-  function stroke(n,s,start,end){
+  function stroke(n,s,start,end,landing=false){
     if(!sides(s.hand).includes(h))return;
     if(contacts.has(n)&&start===frame(n.ms))start=contacts.get(n);
     const a=airLike(n)||s.primitive==='CLOTH_AIR';
@@ -350,7 +382,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
     if(group)groups.set(group,{end,x:center,n});
     const plan=flick?flickPlans.get(n.noteId):null;
     const stop=Math.min(count-1,plan?plan.stop:n.slideRelays.length?end:Math.max(end,start+(flick?5:press?1:2)));
-    const claim={n,s,ids,flick:!!flick,plan,start,stop};
+    const claim={n,s,ids,flick:!!flick,plan,start,stop,landing};
     const [l0,r0]=chord??spanAt(p,start*dt);
     // Start an attached flick in the shared strip instead of jumping
     // straight to the middle of a wider key on the Hold's last frame.
@@ -418,7 +450,15 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
     if(!a.length)stroke(n,n,frame(n.ms),frame(n.endMs));
     else a.forEach((s,j)=>{
       const overlap=t=>t?.handoffMode==='overlap_relay'?2:t?.handoffMode==='both_hold'?5:0;
-      stroke(n,s,frame(s.startMs)-overlap(s),frame(s.endMs)+(j+1<a.length?(overlap(a[j+1])||-1):0));
+      const cuts=relays.get(n),enter=cuts?.[j],leave=cuts?.[j+1];
+      const start=enter?.landing?frame(enter.ms):frame(s.startMs)-overlap(s);
+      let end=frame(leave?.ms??s.endMs)+(j+1<a.length?(overlap(a[j+1])||-1):0);
+      if(leave?.outgoing&&leave.from===h){
+        const k=frame(leave.outgoing.ms);
+        end=Math.min(end,k-1);
+        exits.set(k,n);
+      }
+      stroke(n,s,start,end,!!enter?.landing);
     });
   }
   const heldWrist=planHeldChords(claims,active,direction,tips,frameShape);
@@ -443,11 +483,22 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
     }
     markRange(h,start,stop);
   }
+  // A grip may also be acquired late, after a real unheld interval.
+  // Pair only the landing strokes with the ribbon, never a later chord.
+  function takeoverGrip(list){
+    const grip=list.find(c=>relays.get(c.n)?.length);
+    if(!grip)return;
+    const hit=list.find(c=>c!==grip);
+    if(!hit||!(grip.landing&&hit.start===grip.start||contacts.has(hit.n)))return;
+    if(list.every(c=>c===grip||c.start===hit.start&&!groundLong(c.n)))return grip;
+  }
   // Verified/human-edited ground notes take ownership of their hand over stale
   // solver_prefill notes so an unedited sibling cannot yank the hand off a slide.
   for(let k=0;k<count;k++){
     const list=claims[k];
     if(heldWrist[k]!=null||list.length<2||!list.some(c=>isEdited(c.n))||list.every(c=>isEdited(c.n)))continue;
+    // A matching prefilled flick is part of the edited takeover.
+    if(takeoverGrip(list))continue;
     const kept=list.filter(c=>isEdited(c.n));
     claims[k]=kept;
     suppressed[k]=1;
@@ -558,13 +609,28 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
     meanOff/=ids.length;
     frameShape[k]=shape;
     const singleOffset=use.length===1&&use[0].c.n.contactX!=null?use[0].c.n.contactX-mid(use[0].p):0;
+    // A landing or adjacent sweep strikes the common strip, not the
+    // midpoint of the union (which can miss the narrower key).
+    const takeover=takeoverGrip(useClaims);
+    const sweep=useClaims.every(c=>c.s.subPrimitive==='sweep'&&c.start===useClaims[0].start);
+    const shared=(takeover||sweep)&&use.length>1&&gap<=spread&&use.every(s=>s.c.n.contactX==null);
+    let center=(l+r)/2+singleOffset;
+    if(shared){
+      const lo=Math.max(...use.map(s=>s.nl)),hi=Math.min(...use.map(s=>s.nr));
+      center=(lo+hi)/2;
+      if(takeover){
+        takeover.catchX??=center;
+        center=takeover.catchX;
+        if(flickPlan)lead=flickPlan.cur.n;
+      }
+    }
     for(let j=0;j<ids.length;j++){
       const i=ids[j],tip=tips[i];
-      let tx=(l+r)/2+singleOffset;
+      let tx=center;
       if(ids.length>1)tx+=direction*(off[i]-meanOff);
       if(flickPlan){
         const u=clamp((k-flickStart)/flickPlan.frames,0,1);
-        tx+=flickPlan.dir*flickPlan.amp*u;
+        tx+=flickPlan.dir*(shared&&takeover?Math.min(1.2,flickPlan.amp):flickPlan.amp)*u;
       }
       const row=useClaims.find(c=>c.ids.includes(i))?.s.row;
       const vDepth=rowDepth(shape,row,i);
@@ -603,7 +669,10 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
       if(merged)catchUp=12;
       // Smooth merged-span handoffs and the frames just after a merge ends.
       // Isolated flicks still travel at their authored 0.4 lane/frame.
-      x[k]=catchUp&&Number.isFinite(prevGround)?approach(prevGround,raw):raw;
+      const grip=claims[k][0];
+      const returning=claims[k].length===1&&grip.catchX!=null;
+      x[k]=catchUp&&!exits.has(k)&&Number.isFinite(prevGround)?
+        approach(prevGround,raw,returning?laneStep*.22:undefined):raw;
       if(catchUp)catchUp--;
       prevGround=x[k];
       // Keep fingertips consistent with the smoothed palm so a merged span
@@ -612,6 +681,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails){
       if(heldWrist[k]==null&&Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
     }else{prevGround=NaN;catchUp=0}
   }
+  sweepExits(exits,claims,tips,x,z);
   const phrases=planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange});
   // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
   // would snap sideways on the first airborne frame.
@@ -1153,8 +1223,9 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     for(const h of ['L','R'])curves[h]=wristCurve(original?[]:doc.wristAnchors[h]);
   }
   updateAnchors();
-  const slideTails=[];
-  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails);
+  const slideTails=[],relays=new Map();
+  for(const n of doc.notes)if(n.slideRelays.length)relays.set(n,relayContacts(n,doc.notes));
+  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays);
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
   const index=ms=>clamp(frame(ms),0,count-1);

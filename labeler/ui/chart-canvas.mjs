@@ -2,6 +2,7 @@ import {stage3DCanvas} from './stage3d-canvas.mjs';
 import {hitTest3D,cutAt3D,selectInMarquee3D,HISPEED_PRESETS,HISPEED_MAX,HISPEED_MIN} from '../core/perspective-3d.mjs';
 import {syncFirst,setTailMotion} from './inspector.mjs';
 import {airTailPlan,tailMotion} from '../core/air-tails.mjs';
+import {moveRelay,nearestRelay,relayCandidates} from '../core/relays.mjs';
 import {stackHeads,nextHead,labelAt} from '../core/ground-stacks.mjs';
 import {buildColumns, computeLayout, columnRange, clipSustainedToColumns, computeLod, headBounds,
   computeFollowScroll, computeZoomAroundPoint, cutAt, hitTestMulti, marquee, selectInMarquee} from '../core/multicolumn-layout.mjs';
@@ -662,9 +663,14 @@ export function chartCanvas(el,s,api){
     if(s.brush&&e.ctrlKey){
       drag={stroke:presetStroke(s,api,s.brush),x,y};hover=null;brushTo(x,y);return;
     }
-    const cut=handle(x,y);
-    if(cut){api.select([cut.i]);drag={...cut,before:api.snapshot()};return}
-    const q=hit(x,y,s.selected.size===1&&!e.shiftKey?[...s.selected][0]:null);
+    const cut=!e.altKey&&handle(x,y);
+    if(cut){
+      api.select([cut.i]);
+      drag={...cut,before:api.snapshot(),candidates:relayCandidates(s.doc.notes[cut.i],s.doc.notes)};
+      return;
+    }
+    const tail=e.altKey&&stage()&&hitTest3D({...scene,cuts:[]},x,y);
+    const q=tail||hit(x,y,s.selected.size===1&&!e.shiftKey?[...s.selected][0]:null);
     if(q){
       const i=q.n.eventIndex;
       if(q.tail&&e.altKey&&!e.ctrlKey&&!e.shiftKey){
@@ -706,9 +712,10 @@ export function chartCanvas(el,s,api){
       const n=s.doc.notes[drag.i],a=n.slideRelays,j=drag.j;
       const gap=Math.min(.01,(a[j].endMs-a[j-1].startMs)/3);
       const t=multi()?L.pointToTime(x,y,{clampCol:columnRange(n,L)}).ms:timeAt(x,y,drag);
-      const ms=clamp(t,a[j-1].startMs+gap,a[j].endMs-gap);
-      if(a[j].startMs!==ms){
-        drag.moved=true;a[j-1].endMs=a[j].startMs=ms;api.mark(n);draw();api.previewStroke?.();
+      const lo=a[j-1].startMs,hi=a[j].endMs;
+      const snap=e.shiftKey?null:nearestRelay(drag.candidates,t,lo,hi);
+      if(moveRelay(n,j,snap?.ms??clamp(t,lo+gap,hi-gap))){
+        drag.moved=true;api.mark(n);draw();api.previewStroke?.();
       }
       return;
     }
