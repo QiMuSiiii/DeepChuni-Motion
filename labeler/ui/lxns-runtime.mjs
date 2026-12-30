@@ -1,3 +1,4 @@
+import {judgmentEngine} from './lxns-judgment.mjs';
 import {hiSpeedToSpeedRow} from '../core/perspective-3d.mjs';
 
 let loading;
@@ -48,7 +49,7 @@ async function jacket(id,signal){
 
 const SOUND_MODES=new Set(['all','judgments','guides','']);
 export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
-  let key,seq=0,life,cabinet,runtime,lastSynth,lastMs,frame,lost=false,failed=false;
+  let key,seq=0,life,cabinet,runtime,lastJudgment,lastMs,frame,lost=false,failed=false;
   let audioCtx,sfxGain,sfxPlayer,sfxLibrary,sfxBytes;
   const sim={};
   const soundMode=()=>{
@@ -99,7 +100,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   }
   function dispose(){
     seq++;life?.abort();life=null;
-    cabinet?.dispose();cabinet=null;key=null;lastSynth=null;lastMs=undefined;
+    cabinet?.dispose();cabinet=null;key=null;s.extraResults=null;lastJudgment=null;lastMs=undefined;
     sfxPlayer?.dispose?.();sfxPlayer=null;
     cancelAnimationFrame(frame);frame=null;
   }
@@ -128,7 +129,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
       }
       runtime=rt;
       const {preview,api,engine,base,fetchImpl,manifest,stagesIndex}=rt;
-      const next=await preview.mountCabinet({canvas,deck,api,engine,base,fetchImpl,poseAt,signal,invalidate,
+      const next=await preview.mountCabinet({canvas,deck,api,engine:judgmentEngine(engine,s),base,fetchImpl,poseAt,signal,invalidate,
         raw:buildLxchuContainer(doc,input,stagesIndex),difficulty:doc.chart.diff,musicId:doc.chart.songId??999999,
         fallbackMeta:doc.chart,jacketUrl,durationSeconds:doc.chart.durationMs/1000,speedRow:hiSpeedToSpeedRow(s.view.hiSpeed),
         enableStages:!!manifest.stagesAvailable,forceSoftwareStage:true,maxUnits:120,stageTimeoutMs:12000});
@@ -145,7 +146,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
     if(!cabinet)return null;
     try{
       const row=hiSpeedToSpeedRow(s.view.hiSpeed);
-      const force=lastSynth!==s.synth||!!s.anchor||row!==cabinet.host.speedRow;
+      const force=lastJudgment!==s.judgment||!!s.anchor||row!==cabinet.host.speedRow;
       if(row!==cabinet.host.speedRow)cabinet.host.setSpeed(row);
       const anchor=s.audio?.sfxAnchor?.()??null;
       if(!sfxPlayer)void ensureSound();
@@ -153,7 +154,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
       cabinet.render(sim,s.now,{playing:s.playing,dragging,rate:rate(),force,
         scrubbed:!s.playing&&lastMs!==undefined&&lastMs!==s.now,sound:soundMode(),
         anchor,sfxAnchor:anchor,opacity:.92,showFingerLabels:true});
-      lastSynth=s.synth;lastMs=s.now;
+      lastJudgment=s.judgment;lastMs=s.now;
       return runtime.evaluateCamera(canvas.width,canvas.height).viewProjection;
     }catch(error){failure(error.message);return null}
   }

@@ -7,7 +7,7 @@ import {DEFAULT_VIEW_STATE, rememberScroll, saveViewState} from './view-state.mj
 
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {clamp} from '../core/interp.mjs';
-import {sustained,verified} from '../core/schema.mjs';
+import {sustained,verified,groundLong} from '../core/schema.mjs';
 
 export const colors={L:'#53e3d4',R:'#b9a3ff',BOTH:'#fff'};
 export function surface(canvas){
@@ -29,6 +29,7 @@ const palette={tap:'#ff7285',ex:'#ffd15b',flick:'#5cdafa',hold:'#ffb447',slide:'
   airhold:'#c490ff',airslide:'#b383ff',crush:'#f4a5f2',mine:'#ba394e'};
 export function badge(n){
   const h=n.hand==='BOTH'?'双':n.hand;
+  if(n.holdBodyPosture)return h+(n.subPrimitive==='join'?'并':'指')+'→'+(n.holdBodyPosture==='wide_palm'?'宽掌':'掌');
   return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',glide:'滑',brush:'返',cloth:'布',
     counter:'切',fixed_brace:'守',press:n.fingers.map(f=>f[1]).join(''),air_wave:'挥',air_hold:'持',air_dip:'弹'}[n.subPrimitive]??'搓');
 }
@@ -209,7 +210,8 @@ function drawCuts(c,L,cuts,shapes,lod){
 export function copyPreset(n){
   if(!n)return null;
   const {hand,primitive,subPrimitive,fingers,row,contactX,crossIntent,airAction,primaryFinger}=n;
-  return structuredClone({hand,primitive,subPrimitive,fingers,row,contactX,crossIntent,airAction,primaryFinger});
+  return structuredClone({hand,primitive,subPrimitive,fingers,row,contactX,crossIntent,airAction,primaryFinger,
+    holdBodyPosture:n.holdBodyPosture??null});
 }
 export function presetStroke(s,api,preset){
   const touched=new Set();
@@ -222,6 +224,7 @@ export function presetStroke(s,api,preset){
       else{before.ids.push(i);before.notes.push(structuredClone(n))}
       touched.add(i);
       Object.assign(n,structuredClone(preset));
+      if(!groundLong(n)||!preset.holdBodyPosture)delete n.holdBodyPosture;
       if(!n.primaryFinger)delete n.primaryFinger;
       api.mark(n);syncFirst(n);
       return true;
@@ -634,7 +637,7 @@ export function chartCanvas(el,s,api){
       const t=multi()?L.pointToTime(x,y,{clampCol:columnRange(n,L)}).ms:timeAt(x,y,drag);
       const ms=clamp(t,a[j-1].startMs+gap,a[j].endMs-gap);
       if(a[j].startMs!==ms){
-        drag.moved=true;a[j-1].endMs=a[j].startMs=ms;api.mark(n);draw();if(stage())api.previewStroke?.();
+        drag.moved=true;a[j-1].endMs=a[j].startMs=ms;api.mark(n);draw();api.previewStroke?.();
       }
       return;
     }

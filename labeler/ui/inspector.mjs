@@ -1,4 +1,4 @@
-import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified} from '../core/schema.mjs';
+import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified,groundLong,fingerCatch} from '../core/schema.mjs';
 import {airDefaults} from '../core/prefill.mjs';
 
 export function setHand(n,h){
@@ -29,6 +29,7 @@ export function chooseTechnique(n,key){
   const sub=({j:'join',p:'palm',s:n.kind==='flick'?'flick':sustained(n)?'glide':'sweep',
     r:n.isEx?'rub_ex':'rub_protect',f:'press',a:airborne(n)?n.kind==='air'?'air_wave':'air_hold':'cloth'})[key]??key;
   n.primitive=primitives.find(k=>Object.hasOwn(gestures[k],sub));n.subPrimitive=sub;
+  if(!fingerCatch(n))delete n.holdBodyPosture;
   const ids=({join:'23',palm:'2345',beat:'234',flick:'23',glide:'23',sweep:'23',brush:'23',
     rub_ex:'23',rub_protect:'23',rub_sustain:'2345',cloth:'2345'})[sub];
   if(ids)n.fingers=sides(n.hand).flatMap(h=>[...ids].map(i=>h+i));
@@ -45,6 +46,21 @@ export function syncFirst(n){
 export function command(s,api,key,shift=false){
   const list=[...s.selected].map(i=>s.doc.notes[i]);
   if(!list.length)return;
+  if(key==='t'||key==='wide_palm'){
+    const targets=list.filter(groundLong);
+    if(!targets.length)return;
+    const wide=key==='wide_palm';
+    const remove=targets.every(n=>wide?n.holdBodyPosture==='wide_palm':!!n.holdBodyPosture);
+    return api.edit(n=>{
+      if(remove){delete n.holdBodyPosture;return}
+      if(!fingerCatch(n)){
+        n.subPrimitive=n.fingers.length>sides(n.hand).length?'join':'press';
+        n.primitive=n.subPrimitive==='join'?'PALM_JOIN':'INDEP_PRESS';
+        n.airAction=null;
+      }
+      n.holdBodyPosture=wide?'wide_palm':'palm';
+    },true,targets.map(n=>n.eventIndex));
+  }
   const all=list.every(verified),amb=list.every(n=>n.ambiguous),group=shift?null:'g_'+crypto.randomUUID();
   api.edit(n=>{
     if(key==='reset'){
@@ -138,6 +154,12 @@ export function inspector(el,s,api){
     ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
     r=row('细分');
     for(const [sub,label] of Object.entries(gestures[n.primitive]))button(r,label+(sub==='palm'?' P':''),()=>run(sub),same('subPrimitive')&&n.subPrimitive===sub);
+    const holds=list.filter(groundLong);
+    if(holds.length){
+      r=row('长条');
+      button(r,'指接转掌 T',()=>run('t'),holds.every(a=>!!a.holdBodyPosture)).title='保留指压或并指接头，按住后按跨度自动铺掌';
+      button(r,'固定宽掌',()=>run('wide_palm'),holds.every(a=>a.holdBodyPosture==='wide_palm'));
+    }
     for(const h of ['L','R']){
       r=row(h==='L'?'左指':'右指');r.classList.add('fingers');
       for(let i=1;i<=5;i++){

@@ -2,6 +2,7 @@ import {prefill} from './core/prefill.mjs';
 import {validateLabelDocument,statistics,sections,verified,splitRelay,importJSONL} from './core/schema.mjs';
 import {clamp} from './core/interp.mjs';
 import {createPoseSynth} from './core/pose-synth.mjs';
+import {createJudgment} from './core/judgment.mjs';
 import {diagnose} from './core/diagnostics.mjs';
 import {dt} from '../air-physics/air-sensor-refined.mjs';
 import {catalogModal} from './ui/catalog-modal.mjs';
@@ -47,8 +48,20 @@ const api={rate:()=>parseFloat($('rate').value),previewStroke,select,seek,draw,e
   inspect:()=>inspect(),remove:()=>wrist.remove(),editAnchors:fn=>{if(!s.doc)return;const before=snapshot([]);fn();commit(before)}};
 const chart=chartCanvas($('chart'),s,api),wrist=wristCanvas($('wrist'),s,api);
 const hands=handPreview($('hands'),s),inspect=inspector($('inspector'),s,api),panel=progressPanel(s,api);
+const judgmentFields=[...document.querySelectorAll('#judgment b')];
 function draw(){
   if(!s.doc)return;
+  if(s.judgedSynth!==s.synth||s.judgedAnchors!==s.synth.anchorRevision){
+    s.judgment=createJudgment(s.pc,s.synth,s.doc);
+    s.judgedSynth=s.synth;s.judgedAnchors=s.synth.anchorRevision;
+  }
+  const live=s.judgment.at(s.now);
+  const values=[...live.counts,live.score,live.combo];
+  for(const [i,node] of judgmentFields.entries()){
+    const text=String(values[i]);
+    if(node.textContent!==text)node.textContent=text;
+  }
+  $('judgment').title='最高连击 '+live.maxCombo+' · 全谱 '+s.judgment.final.score+' 分';
   chart.draw();wrist.draw();hands();
   $('clock').textContent=timecode(s.now);$('seek').value=s.now;
   $('measure').textContent='M'+(measure()+1);
@@ -344,7 +357,7 @@ function activePreset(){
   if(!n)toast('请先选中一个样本音符');
   return copyPreset(n);
 }
-const describe=p=>[p.hand,gestures[p.primitive][p.subPrimitive],p.fingers.join('')].join(' · ');
+const describe=p=>[p.hand,gestures[p.primitive][p.subPrimitive]+(p.holdBodyPosture?'→掌':''),p.fingers.join('')].join(' · ');
 function setBrush(p){
   s.brush=p;
   const b=$('brush');
@@ -382,6 +395,7 @@ for(const [keys,desc] of [
   ['小节号 / 双击谱面','定位播放头，拖动金色接力线可跨列换手'],
   ['单列精修','滚轮移动时间，Ctrl+滚轮调整纵向比例'],['Ctrl+A · Esc','选中可见音符 / 清空选择'],
   ['Q W B X','左手、右手、双手、左右互换'],['J P S R F A','并指、大巴掌、滑扫、搓、独立指压、AIR 或布'],
+  ['T','Hold / Slide 指接转掌，按最后一个错位头的时间铺掌，再按取消'],
   ['1–5 · Shift+1–5','拇、食、中、无名、小指，按 Shift 增删'],['U D','切换上排、下排，再按恢复自动'],
   ['G / ⇧G · H','合并或解散动作组，在长条悬停处或播放头切分换手'],
   ['K · 双击 · Delete','添加、定位添加、删除腕轨锚点，拖动时 Shift 锁时间、Alt 锁数值'],
@@ -402,7 +416,7 @@ document.addEventListener('keydown',e=>{
     z:()=>shift?restore(redo,undo):restore(undo,redo),y:()=>restore(redo,undo)})[key];
   else if(e.altKey)action=key==='backspace'?()=>run('reset'):null;
   else if(/^Digit[1-5]$/.test(e.code))action=()=>run(e.code.at(-1));
-  else if(/^[qwbxjpsrfaudgm]$/.test(key))action=()=>run(key);
+  else if(/^[qwbxjpsrfaudgm]$/.test(key))action=()=>{if(key!=='t'||!e.repeat)run(key)};
   else action=({
     c:()=>{if(!e.repeat)toggleBrush()},' ':play,arrowleft:()=>seek(s.now-(shift?50:dt)),arrowright:()=>seek(s.now+(shift?50:dt)),
     arrowup:()=>step('group',true),arrowdown:()=>step('group'),'[':()=>step('group',true),']':()=>step('group'),

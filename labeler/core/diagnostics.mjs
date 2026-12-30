@@ -159,13 +159,19 @@ export function diagnose(pc,activeNotes,doc,synth){
         const root=w.x+(h==='L'?-1:1)*U_ROOT[i];
         // Between grouped strokes the finger is travelling, so the next
         // key's interval is not a constraint yet. A flick also leaves its key.
-        const moving=k<Math.round(n.ms/dt)||(n.subPrimitive==='flick'&&k>Math.round(n.ms/dt));
+        // During flattening the extra fingers support the palm. Only their
+        // physical targets constrain abduction, not the nearest head's lane.
+        const hold=t.holds[k];
+        const supporting=hold?.press[i]!=null&&(!hold.caught[i]||hold.blend>=.5);
+        const moving=supporting||k<Math.round(n.ms/dt)||(n.subPrimitive==='flick'&&k>Math.round(n.ms/dt));
         const [l,r]=moving?[tip.x[k],tip.x[k]]:contactRange(n,activeNotes[n.eventIndex],ms);
-        if(r<min){min=r;leftId=n.noteId}
-        if(l>max){max=l;rightId=n.noteId}
+        if(!supporting){
+          if(r<min){min=r;leftId=n.noteId}
+          if(l>max){max=l;rightId=n.noteId}
+        }
         const reach=n.contactX==null?Math.max(l-root,root-r):Math.abs(tip.x[k]-root);
         if(reach>ABD_CAP[i]+.35)add('FINGER_SPAN_OVERFLOW',ms,h,[n.noteId]);
-        if(w.zCm<1.1){
+        if(w.zCm<1.1&&(!supporting||t.press[i][k]>=.45)){
           state.digits[size]=i;
           xs[size]=Math.max(root-ABD_CAP[i],Math.min(root+ABD_CAP[i],tip.x[k]));
           vs[size]=tip.v[k]+w.deckV-.62;ids[size++]=n.noteId;

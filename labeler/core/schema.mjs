@@ -14,8 +14,10 @@ export const sides = h=>h==='BOTH'?['L','R']:[h];
 export const sortFingers = a=>digits.filter(f=>a.includes(f));
 export const verified = n=>n.verified===true && !n.ambiguous;
 export const sustained = n=>['hold','slide','airhold','airslide'].includes(n.kind) && n.endMs>n.ms;
-export const airborne = n=>['air','airhold','airslide','crush'].includes(n.kind);
-export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','crossIntent','gestureGroupId','slideRelays','airAction'];
+export const airborne = n=>['air','airhold','airslide','airaction','crush'].includes(n.kind);
+export const groundLong = n=>sustained(n)&&(n.kind==='hold'||n.kind==='slide');
+export const fingerCatch = n=>n.primitive==='INDEP_PRESS'||n.subPrimitive==='join';
+export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','crossIntent','gestureGroupId','slideRelays','airAction','holdBodyPosture'];
 export const labelKeys = ['noteId','kind','isEx','tick','ms','endTick','endMs','l','r','airDir','parentId','measureIndex'];
 export const segment = n=>({startMs:n.ms,endMs:n.endMs,hand:n.hand,fingers:[...n.fingers],row:n.row,
   primitive:n.primitive,subPrimitive:n.subPrimitive,handoffMode:null});
@@ -99,6 +101,10 @@ export function validateLabelDocument(doc,expected){
     check(n.eventIndex===i&&Number.isFinite(n.ms)&&Number.isFinite(n.endMs)&&n.endMs>=n.ms&&
       (!ref||labelKeys.every(k=>ref[k]===n[k])),'音符几何或索引不匹配 #'+i);
     checkGesture(n,i);checkGesture(n.solverBaseline,i);
+    for(const label of [n,n.solverBaseline]){
+      check(label.holdBodyPosture==null||(groundLong(n)&&fingerCatch(label)&&
+        ['palm','wide_palm'].includes(label.holdBodyPosture)),'无效指接转掌标注 #'+i);
+    }
     if(n.solverBaseline.slideRelays){
       check(validRelays({...n,...n.solverBaseline}),'solverBaseline 接力段无效 #'+i);
       n.solverBaseline.slideRelays.forEach(s=>checkGesture(s,i));
@@ -153,6 +159,7 @@ export function exportJSONL(doc,timeline,{verifiedOnly=false}={}){
       primary_finger_id:ok?+finger[1]-1:-100,row:ok?n.row:null,row_id:ok?row:-100,contact_x:ok?n.contactX:null,
       cross_intent:ok?n.crossIntent:null,parity_id:ok?parity:-100,gesture_group_id:ok?n.gestureGroupId:null,
       slide_relays:ok?n.slideRelays:[],air_action:ok?n.airAction:null,
+      hold_body_posture:ok?n.holdBodyPosture??null:null,
       ...(!ok?{prefill_hand:n.solverBaseline.hand,prefill_primitive:n.solverBaseline.primitive}:{}),wrist_at_onset});
   }
   for(const [hand_id,hand] of ['L','R'].entries()){
@@ -178,7 +185,8 @@ export function importJSONL(text,base){
       seen.add(n.eventIndex);
       if(r.train_mask===1&&!r.ambiguous)Object.assign(n,{hand:r.hand,primitive:r.primitive,subPrimitive:r.sub_primitive,fingers:r.fingers,
         primaryFinger:(r.hand==='R'?'R':'L')+(r.primary_finger_id+1),row:r.row,contactX:r.contact_x,crossIntent:r.cross_intent,
-        gestureGroupId:r.gesture_group_id,slideRelays:r.slide_relays,airAction:r.air_action,verified:true,source:r.source});
+        gestureGroupId:r.gesture_group_id,slideRelays:r.slide_relays,airAction:r.air_action,verified:true,source:r.source,
+        ...(r.hold_body_posture!=null?{holdBodyPosture:r.hold_body_posture}:{})});
       else n.ambiguous=!!r.ambiguous;
     }
   }

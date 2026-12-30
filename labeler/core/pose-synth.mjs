@@ -4,6 +4,7 @@ import {spanAt,mid} from '../../runtime/v2/group-planner.mjs';
 import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {clamp,mix,wristCurve,cosine} from './interp.mjs';
 import {sides,airborne,gestures,sustained} from './schema.mjs';
+import {palmHolds} from './palm-hold.mjs';
 
 const floor=.30*IR.zScale;
 export {floor as deckHeightCm};
@@ -278,11 +279,12 @@ function targets(h,count,notes,active,mask){
       x[k]=(l+r)/2+(action?.targetX??center)-mid(p);
     }
   }
+  const holds=notes.some(n=>n.holdBodyPosture)?palmHolds(claims,active,direction,tips,frameShape,POSTURES):[];
   // Combine overlapping same-hand ground notes so later slides/holds/flicks
   // cannot clobber earlier contacts and snap the wrist into a square wave.
   for(let k=0;k<count;k++){
     const list=claims[k];
-    if(list.length<2)continue;
+    if(list.length<2||holds[k])continue;
     const uniq=[],seen=new Set();
     for(const c of list)if(!seen.has(c.n.noteId+'@'+c.start)){seen.add(c.n.noteId+'@'+c.start);uniq.push(c)}
     if(uniq.length<2)continue;
@@ -347,7 +349,7 @@ function targets(h,count,notes,active,mask){
     let sum=0,num=0;
     for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*refOffAt(k,i);num++}
     if(num&&z[k]<=floor+.01){
-      const raw=clamp(sum/num,0,16);
+      const raw=holds[k]?.wrist??clamp(sum/num,0,16);
       const merged=claims[k].length>1;
       if(merged)catchUp=12;
       // Smooth merged-span handoffs and the frames just after a merge ends.
@@ -393,12 +395,12 @@ function targets(h,count,notes,active,mask){
     if(activeCount&&z[k]<=floor+.01){
       const sh=frameShape[k]??'join',P=POSTURES[sh];
       const lower=lowerVotes*2>activeCount;
-      flat[k]=P.flat;
+      flat[k]=holds[k]?.flat??P.flat;
       for(let i=0;i<5;i++){
         if(tips[i].note[k]){
           off[i][k]=(tips[i].x[k]-x[k])*direction;
           rowV[i][k]=tips[i].v[k];
-          press[i][k]=1;
+          press[i][k]=holds[k]?.press[i]??1;
         }else{
           off[i][k]=P.off[i];
           rowV[i][k]=lower?P.lowerV[i]:P.upperV[i];
@@ -501,7 +503,7 @@ function targets(h,count,notes,active,mask){
       }
     }
   }
-  return {x,z,v,tips,air,flat,off,rowV,press,shape:frameShape};
+  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape};
 }
 
 // Evaluate one chain for collision candidates without building an entire pose.
@@ -509,7 +511,7 @@ function digit(dir,i,track,k,x,rock,lift){
   const tip=track.tips[i],n=tip.note[k];
   // Solve at a fixed origin to avoid the IK module's absolute 6-lane height cap.
   const root={x:dir*U_ROOT[i],deckV:1.04+V_ROOT[i]/3,z:1.82+(i ? .33 : .28),p:-.075};
-  const p=n?1:(lift>.014?track.press[i][k]:0);
+  const p=n?track.press[i][k]:(lift>.014?track.press[i][k]:0);
   const target={x:n?tip.x[k]-x:dir*track.off[i][k],v:n?tip.v[k]:track.rowV[i][k],
     pressure:p,isAir:lift>.8,overhang:true,rebound:0};
   const chain=solveRigidDigitChain(i,root,target,track.flat[k],1.82,0);
@@ -524,25 +526,35 @@ function rigid(h,b,t,k,xBody){
   const dir=sign(h),{x,zCm,deckV}=b,rock=deckV-.62,lift=Math.max(0,zCm/IR.zScale-.30);
   const y=1.04+rock,z=Math.max(.30,zCm/IR.zScale),isAir=lift>.8;
   const joint=(x,deckV,z,p)=>({x,deckV,z,p});
-  const air=t.air[k];
+  const air=t.air[k],hold=t.holds[k],flattened=hold?.blend>=.5&&!isAir;
   let current=air;
   const fingers=t.tips.map((tip,i)=>{
-    const n=tip.note[k],pressure=n?1:0;
+    const n=tip.note[k],pressure=n?t.press[i][k]:0;
     if(n&&!isAir)current=n;
     const chain=digit(dir,i,t,k,x,rock,lift);
     const pressed=onDeck(chain);
     return {...chain,id:h+(i+1),num:i+1,nameCn:'拇食中无小'[i],fullCn:(h==='L'?'左':'右')+'拇食中无小'[i],
       pressure,pressed,holding:!!(pressed&&n?.endMs>n?.ms),role:n?.kind.toUpperCase()??(isAir?'AIR':'IDLE'),
-      control:n?.subPrimitive??null,unit:null,targetLane:n?tip.x[k]:null,laneSpan:n?[n.l,n.r+1]:null,noteId:n?.noteId??air?.noteId??null};
+      control:flattened?'palm':n?.subPrimitive??null,unit:null,targetLane:n?tip.x[k]:null,laneSpan:n?[n.l,n.r+1]:null,noteId:n?.noteId??air?.noteId??null};
   });
-  const name=current?gestures[current.primitive][current.subPrimitive]:isAir?'抬手':'悬停';
+  const name=flattened?(hold.wide?'宽掌按住':'铺掌按住'):current?gestures[current.primitive][current.subPrimitive]:isAir?'抬手':'悬停';
   const hand={hand:h,palm:joint(x,y+.14/3,z,-.1),wrist:joint(x,y+.66,z+.06,-.18),
     elbow:joint(mix(xBody+dir*2.78,x,.46)+dir*.96,3.12,.82+.48*lift,-.4),
     shoulder:joint(xBody+dir*2.78,3.45,1.32+.12*lift,-.62),deckV,anchored:!!b.anchored,
-    yawRad:0,swipe:current?.kind==='flick',glide:current?.primitive==='SWEEP_BLADE',technique:current?.primitive??'IDLE',
-    isAir,airDir:air?.airAction?.dir??null,control:current?.subPrimitive??null,activeSummaryCn:name,
+    yawRad:0,swipe:current?.kind==='flick',glide:current?.primitive==='SWEEP_BLADE',technique:flattened?'PALM_JOIN':current?.primitive??'IDLE',
+    isAir,airDir:air?.airAction?.dir??null,control:flattened?'palm':current?.subPrimitive??null,activeSummaryCn:name,
     isMultiFingerActive:fingers.filter(f=>f.pressed).length>1,fingers};
   Object.assign(hand,sampleHand(hand,IR));
+  if(hold){
+    hand.palmBlend=hold.blend;
+    hand.posture=t.shape[k];
+    const down=fingers.filter(f=>f.pressed);
+    if(flattened&&down.length>=3&&lift<=.012){
+      // Width is bounded by the actual, anchored IK footprint.
+      hand.palmSpan=[Math.max(0,Math.min(...down.map(f=>f.tip.x))-.80),
+        Math.min(16,Math.max(...down.map(f=>f.tip.x))+.80)];
+    }
+  }
   hand.airPhase=hand.contact?'触板':hand.irMask?'滞空':isAir?(t.z[k]>t.z[k-1]?'上升':'回落'):'悬停';
   return hand;
 }
@@ -615,7 +627,9 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     }
   }
   const tracks={},curves={};
+  let anchorRevision=0;
   function updateAnchors(){
+    anchorRevision++;
     for(const h of ['L','R'])curves[h]=wristCurve(original?[]:doc.wristAnchors[h]);
   }
   updateAnchors();
@@ -661,5 +675,5 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   function evalDigit(h,k,i,w){
     return digit(sign(h),i,tracks[h],k,w.x,w.deckV-.62,Math.max(0,w.zCm/IR.zScale-.30));
   }
-  return {mode,count,mask,masks,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors};
+  return {mode,count,mask,masks,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors,get anchorRevision(){return anchorRevision}};
 }

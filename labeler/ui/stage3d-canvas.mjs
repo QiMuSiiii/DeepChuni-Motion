@@ -1,4 +1,4 @@
-import {buildScrollModel,createLxnsStageGeometry,stageScene,hiSpeedToApproachMs} from '../core/perspective-3d.mjs';
+import {DEPTH_ORIGIN,heightToWorldY,buildScrollModel,createLxnsStageGeometry,stageScene,hiSpeedToApproachMs} from '../core/perspective-3d.mjs';
 import {verified} from '../core/schema.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {surface,handInk,line,dot,badge} from './chart-canvas.mjs';
@@ -72,10 +72,10 @@ function drawMarks(c,scene,s,marks,hover,drag){
     const priority=[...scene.heads].reverse().sort((a,b)=>Number(active(b))-Number(active(a)));
     for(const q of priority){
       const width=q.xR-q.xL;
-      if(width<26||q.scale<.36)continue;
+      if(width<(q.n.holdBodyPosture?14:26)||q.scale<.36)continue;
       const arrow=q.layer==='air'?({up:'↑',down:'↓',upleft:'↖',upright:'↗',downleft:'↙',downright:'↘'}[q.p.airDir]??'↑'):
         q.p.kind==='flick'?'↔':'';
-      const text=arrow+badge(q.n),x=q.xL+width/2,w=Math.min(width,Math.max(24,8+text.length*8));
+      const text=arrow+badge(q.n),x=q.xL+width/2,w=Math.min(Math.max(width,q.n.holdBodyPosture?42:0),Math.max(24,8+text.length*8));
       const y=q.top-5;
       if(occupied.some(p=>Math.abs(y-p.y)<15&&Math.abs(x-p.x)<(w+p.w)/2+1))continue;
       occupied.push({x,y,w});pill(c,x,y,text,handInk(c,q.n.hand,x-w/2,x+w/2),w);
@@ -86,6 +86,18 @@ function drawMarks(c,scene,s,marks,hover,drag){
       if(l&&r){c.setLineDash([4,3]);line(c,l.x,l.y,r.x,r.y,'#fff',2);c.setLineDash([])}
     }
   }
+  // LXNS emits section beams without result text for AIR-HOLD. Only fill
+  // gaps in the native text stream, including effects culled by its budget.
+  for(const j of s.extraResults??[]){
+    const age=s.now-j.ms;
+    if(age<0)break;
+    if(age>280)continue;
+    const p=scene.g.projectLane((j.l+j.r+1)/2,DEPTH_ORIGIN,heightToWorldY(j));
+    if(!p)continue;
+    c.globalAlpha=Math.min(1,(280-age)/90);
+    pill(c,p.x,p.y-16-age*.05,j.judgment,['#ffdc69','#ffad6c','#81df9e','#ff6172'][j.tier],j.judgment.length*6+12);
+  }
+  c.globalAlpha=1;
   if(drag?.box){
     const {x,y,u,v}=drag;
     c.fillStyle='#53e3d42c';c.fillRect(x,y,u-x,v-y);c.strokeStyle='#53e3d4';c.strokeRect(x,y,u-x,v-y);

@@ -79,6 +79,9 @@ canvas{display:block;min-width:0;max-width:100%;min-height:0;width:100%;flex:1;h
 #inspector input[type=number]{width:58px}#inspector input[type=text]{flex:1 1 56px;min-width:48px;width:auto}
 #inspector .fine small:first-child{width:auto;white-space:nowrap}#inspector .fine button{flex:0 0 24px}#inspector .fine{flex-wrap:wrap;background:#0a152a;padding:4px 6px;border-radius:6px}
 #inspector .mixed{background:#543f25;color:#ffd48d;padding:2px 6px;border-radius:5px}
+#judgment{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 5px;padding:4px 7px;color:#b9cee5;background:#091326;font:clamp(10px,3.1cqw,12px)/1.3 Consolas,"Microsoft YaHei",monospace}
+#judgment span{white-space:nowrap}#judgment b{color:#edf6ff}#judgment span:first-child b{color:#ffdf7c}
+#judgment span:nth-child(3) b{color:#86dfaf}#judgment span:nth-child(4) b{color:#ff8596}
 #poses{flex-wrap:wrap;justify-content:space-between;gap:2px 6px;padding:3px 6px;font:10.5px/1.35 Consolas,"Microsoft YaHei",monospace;overflow:hidden}
 #poses span{max-width:100%;overflow-wrap:anywhere;display:flex;gap:2px;align-items:center}#poses i{width:4px;height:10px;background:#374763;border-radius:1px}#poses i.lit{background:currentColor}
 .entry>.grow{min-width:0;flex:1 1 130px;overflow-wrap:anywhere}

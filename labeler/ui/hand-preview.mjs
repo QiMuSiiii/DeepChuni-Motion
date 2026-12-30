@@ -19,6 +19,11 @@ export function handPreview(el,s){
     for(const [j,side] of ['L','R'].entries()){
       const a=p[side],color=colors[side],project=q=>[X(q.x),Y(q.deckV)-Math.min(h*.22,q.z*2)];
       const palm=project(a.palm),wrist=project(a.wrist);
+      if(a.palmSpan){
+        const [l,r]=a.palmSpan;
+        c.fillStyle=color+'40';c.fillRect(X(l),Y(0),unit*(r-l),depth);
+        line(c,X(l),Y(.5),X(r),Y(.5),color,2);
+      }
       line(c,...palm,...wrist,color+'70',unit*.83);
       dot(c,...wrist,4,color);dot(c,...palm,6,color);
       for(const f of a.fingers){
