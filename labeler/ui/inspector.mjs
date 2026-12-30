@@ -3,16 +3,9 @@ import {airDefaults} from '../core/prefill.mjs';
 import {groundKey} from '../core/ground-stacks.mjs';
 import {tailMotion} from '../core/air-tails.mjs';
 import {moveRelay,relayCandidates,takeOver,takeoverNotes} from '../core/relays.mjs';
+import {setHand} from '../core/note-edits.mjs';
+export {setHand,syncFirst} from '../core/note-edits.mjs';
 
-export function setHand(n,h){
-  const old=n.fingers;
-  n.hand=h;
-  n.fingers=sortFingers(sides(h).flatMap(side=>{
-    const own=old.filter(f=>f[0]===side);
-    return own.length?own:old.map(f=>side+f[1]);
-  }));
-  delete n.primaryFinger;
-}
 export function flip(n){
   n.hand=n.hand==='BOTH'?'BOTH':n.hand==='L'?'R':'L';
   n.fingers=sortFingers(n.fingers.map(f=>(f[0]==='L'?'R':'L')+f[1]));
@@ -42,9 +35,6 @@ export function chooseTechnique(n,key){
     n.airAction??=airDefaults(n);
     n.airAction.motion=({air_wave:n.airDir?.startsWith('down')?'lower':'raise',air_hold:'hold',air_dip:'dip',cloth:'raise'})[sub];
   }else if(!airborne(n))n.airAction=null;
-}
-export function syncFirst(n){
-  if(n.slideRelays.length)for(const k of ['hand','fingers','row','primitive','subPrimitive'])n.slideRelays[0][k]=structuredClone(n[k]);
 }
 export function syncStackHand(api,source,stack){
   const key=groundKey(source);
@@ -110,7 +100,7 @@ export function command(s,api,key,shift=false){
         Object.assign(a,{primitive:n.primitive,subPrimitive:n.subPrimitive,fingers:temp.fingers});
       }
     }
-  },!['v','m','reset'].includes(key));
+  },!['v','m','reset'].includes(key),undefined,{assignHand:['q','w','reset'].includes(key)});
 }
 function node(tag,parent,text,cls){
   const n=document.createElement(tag);if(cls)n.className=cls;

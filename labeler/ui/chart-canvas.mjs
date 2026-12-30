@@ -1,6 +1,7 @@
 import {stage3DCanvas} from './stage3d-canvas.mjs';
 import {hitTest3D,cutAt3D,selectInMarquee3D,HISPEED_PRESETS,HISPEED_MAX,HISPEED_MIN} from '../core/perspective-3d.mjs';
-import {syncFirst,setTailMotion} from './inspector.mjs';
+import {setTailMotion} from './inspector.mjs';
+import {noteTransaction} from '../core/note-edits.mjs';
 import {airTailPlan,tailMotion} from '../core/air-tails.mjs';
 import {moveRelay,nearestRelay,relayCandidates} from '../core/relays.mjs';
 import {stackHeads,nextHead,labelAt} from '../core/ground-stacks.mjs';
@@ -258,25 +259,20 @@ export function copyPreset(n){
     holdBodyPosture:n.holdBodyPosture??null});
 }
 export function presetStroke(s,api,preset){
-  const touched=new Set();
-  let before;
+  const touched=new Set(),tx=noteTransaction(s,api);
   return {
     touch(i){
       if(!preset||i==null||touched.has(i))return false;
-      const n=s.doc.notes[i];
-      if(!before)before=api.snapshot([i]);
-      else{before.ids.push(i);before.notes.push(structuredClone(n))}
       touched.add(i);
-      Object.assign(n,structuredClone(preset));
-      if(n.kind!=='airhold'&&n.airAction)delete n.airAction.tailMotion;
-      if(!groundLong(n)||!preset.holdBodyPosture)delete n.holdBodyPosture;
-      if(!n.primaryFinger)delete n.primaryFinger;
-      api.mark(n);syncFirst(n);
+      tx.apply(n=>{
+        Object.assign(n,structuredClone(preset));
+        if(n.kind!=='airhold'&&n.airAction)delete n.airAction.tailMotion;
+        if(!groundLong(n)||!preset.holdBodyPosture)delete n.holdBodyPosture;
+        if(!n.primaryFinger)delete n.primaryFinger;
+      },true,[i],{assignHand:true});
       return true;
     },
-    finish(){
-      if(before){api.commit(before);before=null}
-    }
+    finish:tx.finish
   };
 }
 export function chartCanvas(el,s,api){

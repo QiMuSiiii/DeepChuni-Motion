@@ -12,7 +12,8 @@ import {gestures} from './core/schema.mjs';
 import {chartCanvas,copyPreset,presetStroke} from './ui/chart-canvas.mjs';
 import {wristCanvas} from './ui/wrist-canvas.mjs';
 import {handPreview} from './ui/hand-preview.mjs';
-import {inspector,command,syncFirst} from './ui/inspector.mjs';
+import {inspector,command} from './ui/inspector.mjs';
+import {noteTransaction} from './core/note-edits.mjs';
 import {progressPanel,timecode} from './ui/progress-panel.mjs';
 
 import {isEditingText,loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
@@ -85,7 +86,7 @@ function rebuild(){
   state();inspect();panel.render();draw();
 }
 function snapshot(ids=[...s.selected]){
-  return {ids,revision,notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
+  return {ids,revision,selected:[...s.selected],notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
 }
 function commit(before){
   cancelAnimationFrame(strokeFrame);strokeFrame=null;
@@ -96,7 +97,7 @@ function restore(from,to){
   pause();
   const a=from.pop();to.push(snapshot(a.ids));
   if(a.wrist)s.doc.wristAnchors=a.wrist;
-  else{for(const n of a.notes)s.doc.notes[n.eventIndex]=n;s.selected=new Set(a.ids)}
+  else{for(const n of a.notes)s.doc.notes[n.eventIndex]=n;s.selected=new Set(a.selected)}
   s.anchor=a.anchor;revision=a.revision;rebuild();
 }
 function mark(n){Object.assign(n,{verified:true,source:'human_edited',ambiguous:false})}
@@ -104,15 +105,10 @@ function confirmNote(n,value=true){
   n.verified=value;n.ambiguous=false;
   if(n.source!=='human_edited')n.source=value?'human_confirmed':'solver_prefill';
 }
-function edit(fn,auto=true,ids=[...s.selected]){
-  if(!ids.length)return;
-  const before=snapshot(ids);
-  for(const i of ids){
-    const n=s.doc.notes[i];
-    if(fn(n)===false)continue;
-    if(auto)mark(n);syncFirst(n);
-  }
-  commit(before);
+function edit(...args){
+  const tx=noteTransaction(s,api);
+  tx.apply(...args);
+  tx.finish();
 }
 function select(ids){
   s.selected=new Set(ids);s.anchor=null;$('inspector').scrollTop=0;inspect();chart.draw();
@@ -186,6 +182,8 @@ bind('go',()=>seek(+$('jump').value));$('jump').onkeydown=e=>{if(e.key==='Enter'
 $('seek').oninput=e=>seek(+e.target.value);$('seek').onchange=e=>e.target.blur();
 $('preview').onchange=()=>{if(s.doc)rebuild()};$('overlay').checked=view.overlay;
 $('overlay').onchange=e=>{view.overlay=e.target.checked;saveViewState(view);chart.draw()};
+$('tapAirSameHand').checked=view.tapAirSameHand;
+$('tapAirSameHand').onchange=e=>{view.tapAirSameHand=e.target.checked;saveViewState(view)};
 bind('undo',()=>restore(undo,redo));bind('redo',()=>restore(redo,undo));
 const left=document.querySelector('.left'),root=document.documentElement;
 const asideLimit=()=>Math.min(500,Math.floor(innerWidth*.42));
@@ -291,7 +289,8 @@ async function openChart(spec){
       source=await request('/api/chart/'+(remote?'studio':'catalog')+'/'+id+'/'+d);
     }
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-    const data=await prefill(source,mode);
+    // Restores and imports retain their original assignments, including masked JSONL rows.
+    const data=await prefill(source,mode,{tapAirSameHand:!doc&&!spec.jsonl&&view.tapAirSameHand});
     if(spec.jsonl)doc=importJSONL(spec.jsonl,data.doc);
     if(doc){
       validateLabelDocument(doc,data.parsed);

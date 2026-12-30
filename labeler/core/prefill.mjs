@@ -3,6 +3,7 @@ import {extractNoteFeatures} from '../../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../../runtime/v2/contacts.mjs';
 import {IR} from '../../air-physics/air-sensor-refined.mjs';
 import {mid} from '../../runtime/v2/group-planner.mjs';
+import {airHandLinks,setHand} from './note-edits.mjs';
 import {VERSION,gestures,primitives,sortFingers,sides,airborne,sustained,groundLong,sections,statistics,segment} from './schema.mjs';
 
 async function digest(...parts){
@@ -69,7 +70,7 @@ export function solve(input,parsed,mode='full'){
   timeline.tracks=tracks;
   return {timeline,prefill:{modelVersion,mode,modelHash,generatedAt:new Date().toISOString()}};
 }
-export async function prefill(input,mode='full'){
+export async function prefill(input,mode='full',{tapAirSameHand=true}={}){
   const parsed=await parseChart(input.chartText);
   const {pc,activeNotes,geometrySha256,chartTextSha256,durationMs}=parsed;
   if(input.geometrySha256&&input.geometrySha256!==geometrySha256)throw Error('geometrySha256 与预测不匹配');
@@ -88,10 +89,19 @@ export async function prefill(input,mode='full'){
       gestureGroupId:e.gestureId==null?null:String(e.gestureId),airAction:airborne(base)?airDefaults(base):null,
       verified:false,source:'solver_prefill',ambiguous:false,comment:''};
     n.slideRelays=relays(n,timeline);
-    const {eventIndex,noteId,kind,isEx,tick,ms,endTick,endMs,l,r,airDir,parentId,measureIndex,...label}=n;
-    n.solverBaseline=Object.freeze({...structuredClone(label),control:e.control??null,role:e.role??null,gestureId:e.gestureId??null});
     return n;
   });
+  const airLinks=airHandLinks(notes);
+  for(const n of notes){
+    const group=airLinks.get(n.eventIndex);
+    if(tapAirSameHand&&n.kind==='air'&&group){
+      const hand=notes[group[0]].hand;
+      if((hand==='L'||hand==='R')&&n.hand!==hand)setHand(n,hand);
+    }
+    const e=timeline.noteFingerMap[n.noteId]??{};
+    const {eventIndex,noteId,kind,isEx,tick,ms,endTick,endMs,l,r,airDir,parentId,measureIndex,...label}=n;
+    n.solverBaseline=Object.freeze({...structuredClone(label),control:e.control??null,role:e.role??null,gestureId:e.gestureId??null});
+  }
   const diff=input.d??input.diff??3,songId=input.id??input.songId??null;
   const chart={chartKey:input.chartKey??(songId==null?'raw-'+geometrySha256.slice(0,16):songId+'-'+diff),
     songId,diff,diffName:['EXP','MAS','ULT'][diff-2],title:input.title??'自定义谱面',lv:input.lv??'',
@@ -101,5 +111,5 @@ export async function prefill(input,mode='full'){
     notes,wristAnchors:{L:[],R:[]}};
   if(!input.predictions)doc.chartText=input.chartText;
   doc.stats=statistics(doc);
-  return {pc,activeNotes,timeline,doc,parsed};
+  return {pc,activeNotes,timeline,doc,parsed,airLinks};
 }
