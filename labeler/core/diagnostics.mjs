@@ -65,7 +65,7 @@ export function diagnose(pc,activeNotes,doc,synth){
       if(!a||!b||gap(spanAt(a,ms),spanAt(b,ms))<=maxSpan+1e-6)continue;
       // The last outgoing and first incoming frames bracket a slide relay.
       // Ignore a one-sample crossing only if the other hand takes that slide.
-      const other=synth.solver.tracks[h==='L'?'R':'L'];
+      const other=synth.solver.tracks?.[h==='L'?'R':'L'];
       if(other&&k+1<other.x.length&&gap(spanAt(a,ms-dt),spanAt(b,ms-dt))<=maxSpan+1e-6){
         const bits=contactTable(other)[k+1];
         if([a,b].some(p=>p.kind==='slide'&&other.pads.some((pads,d)=>
@@ -148,10 +148,25 @@ export function diagnose(pc,activeNotes,doc,synth){
       state.prev=w;
       let size=0,min=Infinity,max=-Infinity,leftId,rightId;
       const weight=synth.masks?.[h]?.[k]??synth.mask[k];
+      const mixed=weight>0&&weight<1&&!w.anchored;
       const raw=!weight&&!w.anchored?synth.solver.tracks?.[h]:null;
       const q=raw?Math.min(k,state.bits.length-1):0;
       const bits=raw?state.bits[q]:0;
       for(let i=0;i<5;i++){
+        // In a crossfade the synthetic target and the blended wrist
+        // belong to different poses. Measure the displayed chain and
+        // the actual pads on deck, just as for mine and collision checks.
+        if(mixed){
+          blendedPose??=synth.evalPoseAt(ms);
+          const f=blendedPose[h].fingers[i];
+          if(!onDeck(f))continue;
+          const {x,deckV}=f.tip;
+          xs[size]=x;vs[size]=deckV;ids[size++]=f.noteId;
+          min=Math.min(min,x);max=Math.max(max,x);
+          if(Math.abs(x-f.mcp.x)>ABD_CAP[i]+.35)
+            add('FINGER_SPAN_OVERFLOW',ms,h,[f.noteId]);
+          continue;
+        }
         if(raw){
           if(!(bits&(1<<i)))continue;
           const a=raw.bones[i],j=q*9+6,x=a[j]+raw.x[q],v=a[j+1]+raw.rock[q];
@@ -161,6 +176,9 @@ export function diagnose(pc,activeNotes,doc,synth){
         }
         const tip=t.tips[i],n=tip.note[k];
         if(!n)continue;
+        // An AIR can own the wrist while a ground claim is still
+        // scheduled. An unpressed, airborne digit is not stretching to it.
+        if(!t.press[i][k]&&w.zCm>1.1)continue;
         const root=w.x+(h==='L'?-1:1)*U_ROOT[i];
         // Between grouped strokes the finger is travelling, so the next
         // key's interval is not a constraint yet. A flick also leaves its key.
@@ -183,18 +201,8 @@ export function diagnose(pc,activeNotes,doc,synth){
         }
       }
       if(max-min>maxSpan){
-        if(raw)solverSpan(state,k,ms,size);
+        if(raw||mixed)solverSpan(state,k,ms,size);
         else if(leftId!==rightId)add('FINGER_SPAN_OVERFLOW',ms,h,[leftId,rightId]);
-      }
-      // A partially blended finger may already be lifted or still touching
-      // a solver key. Synthetic IK alone cannot tell which pads are down.
-      const mixed=weight>0&&weight<1&&!w.anchored;
-      if(mixed){
-        blendedPose??=synth.evalPoseAt(ms);
-        size=0;
-        for(const f of blendedPose[h].fingers)if(onDeck(f)){
-          xs[size]=f.tip.x;vs[size]=f.tip.deckV;ids[size++]=f.noteId;
-        }
       }
       state.size=size;state.exact=!!raw||mixed;
       if(!size||!mines[first]||mines[first].ms>ms+72)continue;

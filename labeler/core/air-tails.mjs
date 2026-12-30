@@ -50,13 +50,14 @@ export function groundTailFlights(pc,labels){
       if(!p||a.ms!==p.endMs||!['air','airhold'].includes(a.kind))continue;
       const grip=release.get(p.noteId);
       for(const h of sides(p.slideRelays.at(-1)?.hand??p.hand)){
-        if(!sides(a.slideRelays[0]?.hand??a.hand).includes(h))continue;
         const plan=tails[h];
+        // A strike still needs a fresh edge when the opposite hand takes
+        // the AIR. Release only the unscored part of the outgoing grip.
         if(strikes[h].has(a.ms)){
           plan.restrikes.add(a.ms);
           plan.lastContact.set(p.noteId,grip.last);
           plan.earliest.set(p.noteId,Math.round(a.ms/dt));
-        }else plan.earliest.set(p.noteId,grip.earliest);
+        }else if(sides(a.slideRelays[0]?.hand??a.hand).includes(h))plan.earliest.set(p.noteId,grip.earliest);
       }
     }
   }
