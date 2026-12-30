@@ -30,6 +30,7 @@ const rowDepth=(shape,row,i)=>{
   return row==='lower'?p.lowerV[i]:p.upperV[i];
 };
 const IDLE_TIMEOUT_MS=450;
+const TAIL_MS=2000;
 const IDLE_TIMEOUT=Math.round(IDLE_TIMEOUT_MS/dt);
 const IDLE_HOLD=Math.round(420/dt);
 const RELAX_FRAMES=Math.round(200/dt);
@@ -1246,7 +1247,7 @@ function bridgeEdits(notes,solver,masks,markRange){
     // Source labels may predate the running solver. Check the actual pad
     // owners as well as the saved hand and relay assignment.
     const pads=solver.tracks?.[h]?.pads??[];
-    for(const pad of pads)for(let k=0;k<m.length;k++){
+    for(const pad of pads)for(let k=0;k<Math.min(m.length,pad.length);k++){
       const n=edited.get(pad[k]?.j?.n?.id);
       if(!n||m[k]===1)continue;
       const owner=n.slideRelays.find(s=>frame(s.startMs)<=k&&k<frame(s.endMs))?.hand??n.hand;
@@ -1318,16 +1319,26 @@ function retimeBlends(mask,at){
 
 export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   const {tails,throughMs}=groundTailFlights(pc,doc.notes);
-  // A final swipe or tail strike still needs samples after the last
-  // chart timestamp, including a simultaneous AIR-HOLD's release.
-  let last=Math.ceil(Math.max(doc.chart.durationMs,throughMs)/dt);
+  // Keep playback duration unchanged. A final TAP can start an UP flight
+  // on the very last chart frame, before any beam has been crossed.
   const strikeTimes=new Set([...tails.L.restrikes,...tails.R.restrikes]);
-  for(const n of doc.notes)if(n.kind==='flick')strikeTimes.add(n.ms);
+  let noteEnd=0;
+  for(const n of doc.notes){
+    noteEnd=Math.max(noteEnd,n.endMs??n.ms);
+    if(n.kind==='flick')strikeTimes.add(n.ms);
+  }
+  let endMs=Math.max(doc.chart.durationMs,noteEnd);
+  for(const j of pc.judgments)endMs=Math.max(endMs,j.ms);
+  let last=Math.ceil(Math.max(throughMs,endMs+TAIL_MS)/dt);
   for(const n of doc.notes)if(strikeTimes.has(n.ms)){
     if(n.kind==='flick')last=Math.max(last,frame(n.ms)+flickFrames);
     if(airborne(n))last=Math.max(last,airWindow(n).land);
   }
   const count=last+1;
+  // Both hands share the solver clock. Hold the last solved pose once
+  // its shorter idle tail runs out, without extending any pad jobs.
+  const solverLast=(solver.tracks?.L?.x.length??solver.tracks?.R?.x.length??solver.count??Infinity)-1;
+  const solverMs=ms=>clamp(ms,0,solverLast*dt);
   const masks={L:new Float32Array(count),R:new Float32Array(count)};
   const mask=new Float32Array(count);
   const pure=mode==='annotations_only',original=mode==='solver_only';
@@ -1377,7 +1388,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     for(const n of doc.notes)if(n.kind==='airhold'){
       const k=frame(n.endMs);
       for(const h of airTailPlan(n,doc.notes).hands){
-        if(!masks[h][k]&&solver.tracks?.[h]?.z?.[k]<=.01)continue;
+        if(!masks[h][k]&&solver.tracks?.[h]?.z?.[Math.min(k,solverLast)]<=.01)continue;
         markRange(h,frame(n.slideRelays.at(-1)?.startMs??n.ms),k+5);
       }
     }
@@ -1394,8 +1405,12 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   for(const h of ['L','R']){
     const other=h==='L'?'R':'L';
     // Don't duplicate a prefilled stroke still played by the raw opposite hand.
-    const rawFlick=(n,k)=>!masks[other][k]&&!isEdited(n)&&solver.tracks?.[other]?.pads?.some(p=>p[k]?.j?.n?.id===n.noteId);
+    const rawFlick=(n,k)=>!masks[other][k]&&!isEdited(n)&&
+      solver.tracks?.[other]?.pads?.some(p=>k<p.length&&p[k]?.j?.n?.id===n.noteId);
     tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick,tails[h]);
+    // targets can take over a prefilled grip or swipe after bridgeEdits.
+    // Finish its release in rigid IK instead of blending back to raw idle.
+    if(markRange&&masks[h][frame(noteEnd)]===1)masks[h].fill(1,frame(noteEnd));
   }
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
@@ -1405,10 +1420,11 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     let x=a.x[k],zCm=a.z[k],deckV=a.v[k];
     if(u<1){
       const t=solver.tracks?.[h];
-      const w=t?null:solver.evalWristsAt(k*dt)[h].wrist;
-      x=mix(t?t.x[k]:w.x,x,u);
-      zCm=mix((t?t.z[k]+.3:w.z-.06)*IR.zScale,zCm,u);
-      deckV=mix(t ? .62+(t.rock?.[k]??0) : w.deckV-1.08,deckV,u);
+      const q=Math.min(k,solverLast);
+      const w=t?null:solver.evalWristsAt(q*dt)[h].wrist;
+      x=mix(t?t.x[q]:w.x,x,u);
+      zCm=mix((t?t.z[q]+.3:w.z-.06)*IR.zScale,zCm,u);
+      deckV=mix(t ? .62+(t.rock?.[q]??0) : w.deckV-1.08,deckV,u);
     }
     return {x,zCm,deckV};
   }
@@ -1420,7 +1436,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     const h=n.hand,end=frame(n.endMs),released=[];
     for(let k=end;k>=start;k--){
       if(masks[h][k])return;
-      const pose=solver.evalPoseAt(k*dt),hand=pose[h];
+      const pose=solver.evalPoseAt(solverMs(k*dt)),hand=pose[h];
       if(hand.fingers.some(onDeck)){
         if(!released.length||!ids.every(i=>hand.fingers[i].noteId===n.noteId&&onDeck(hand.fingers[i])))return;
         break;
@@ -1442,7 +1458,8 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   }
   for(const c of slideTails)protectSlideTail(c);
   for(let k=0;k<count;k++)mask[k]=Math.max(masks.L[k],masks.R[k]);
-  function sample(h,ms,k=index(ms)){
+  function sample(h,ms,k=frame(ms)){
+    k=clamp(k,0,count-1);
     const base=bridges[h].get(k)??baseWrist(h,k);
     const w=doc.wristAnchors[h].length&&!original?curves[h](ms,base):base;
     if(w.anchored)w.zCm=Math.max(floor,w.zCm);
@@ -1451,9 +1468,9 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   function evalPoseAt(ms){
     const k=index(ms),a=sample('L',ms,k),b=sample('R',ms,k);
     const uL=masks.L[k],uR=masks.R[k];
-    if(!uL&&!uR&&!a.anchored&&!b.anchored)return solver.evalPoseAt(ms);
     const needRaw=(!a.anchored&&uL<1)||(!b.anchored&&uR<1);
-    const raw=needRaw?solver.evalPoseAt(ms):null;
+    const raw=needRaw?solver.evalPoseAt(solverMs(ms)):null;
+    if(!uL&&!uR&&!a.anchored&&!b.anchored)return raw.ms===ms?raw:{...raw,ms};
     const synXBody=clamp((a.x+b.x)/2,5.8,10.2);
     const uBody=a.anchored||b.anchored?1:Math.max(uL,uR);
     const xBody=raw?mix(raw.xBody,synXBody,uBody):synXBody;

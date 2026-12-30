@@ -43,7 +43,8 @@ export function wristCanvas(el,s,api){
       const color=colors[hand],base=s.timeline.tracks[hand];
       for(const z of [false,true])for(const reference of [true,false]){
         c.beginPath();
-        for(let k=k0;k<=k1;k++){
+        const last=reference?Math.min(k1,base.x.length-1):k1;
+        for(let k=k0;k<=last;k++){
           const t=k*dt,p=reference?null:s.synth.sample(hand,t,k);
           const val=reference?(z?(base.z[k]+.3)*IR.zScale:base.x[k]):z?p.zCm:p.x;
           c.lineTo(X(t),Y(val,z));

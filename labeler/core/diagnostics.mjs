@@ -7,9 +7,11 @@ import {validRelays,sides,airborne,flickStroke} from './schema.mjs';
 // A solved track never changes. Cache only on-deck digits; the remaining fingers
 // cannot hit a mine or a finger on the other hand.
 const contactCache=new WeakMap();
-function contactTable(track,count){
+function contactTable(track){
   if(!track)return null;
   if(contactCache.has(track))return contactCache.get(track);
+  // Cache in solver time. Different synths can outlast the same track.
+  const count=track.x.length;
   const bits=new Uint8Array(count);
   for(let i=0;i<5;i++){
     const a=track.bones[i];
@@ -64,8 +66,8 @@ export function diagnose(pc,activeNotes,doc,synth){
       // The last outgoing and first incoming frames bracket a slide relay.
       // Ignore a one-sample crossing only if the other hand takes that slide.
       const other=synth.solver.tracks[h==='L'?'R':'L'];
-      if(other&&gap(spanAt(a,ms-dt),spanAt(b,ms-dt))<=maxSpan+1e-6){
-        const bits=contactTable(other,synth.count)[k+1];
+      if(other&&k+1<other.x.length&&gap(spanAt(a,ms-dt),spanAt(b,ms-dt))<=maxSpan+1e-6){
+        const bits=contactTable(other)[k+1];
         if([a,b].some(p=>p.kind==='slide'&&other.pads.some((pads,d)=>
           (bits&(1<<d))&&pads[k+1]?.j?.n?.id===p.id)))continue;
       }
@@ -112,7 +114,7 @@ export function diagnose(pc,activeNotes,doc,synth){
   }
   const mines=pc.notes.filter(n=>n.kind==='mine').sort((a,b)=>a.ms-b.ms);
   let first=0;
-  const states=['L','R'].map(h=>({h,bits:contactTable(synth.solver.tracks?.[h],synth.count),prev:null,vx:0,fast:0,lastFast:-100,dir:0,
+  const states=['L','R'].map(h=>({h,bits:contactTable(synth.solver.tracks?.[h]),prev:null,vx:0,fast:0,lastFast:-100,dir:0,
     xs:new Float64Array(5),vs:new Float64Array(5),ids:new Array(5),digits:new Uint8Array(5)}));
   function precise(state,k){
     if(state.exact)return;
@@ -147,12 +149,13 @@ export function diagnose(pc,activeNotes,doc,synth){
       let size=0,min=Infinity,max=-Infinity,leftId,rightId;
       const weight=synth.masks?.[h]?.[k]??synth.mask[k];
       const raw=!weight&&!w.anchored?synth.solver.tracks?.[h]:null;
-      const bits=raw?state.bits[k]:0;
+      const q=raw?Math.min(k,state.bits.length-1):0;
+      const bits=raw?state.bits[q]:0;
       for(let i=0;i<5;i++){
         if(raw){
           if(!(bits&(1<<i)))continue;
-          const a=raw.bones[i],j=k*9+6,x=a[j]+raw.x[k],v=a[j+1]+raw.rock[k];
-          xs[size]=x;vs[size]=v;ids[size++]=raw.pads[i][k]?.j?.n?.id;
+          const a=raw.bones[i],j=q*9+6,x=a[j]+raw.x[q],v=a[j+1]+raw.rock[q];
+          xs[size]=x;vs[size]=v;ids[size++]=raw.pads[i][q]?.j?.n?.id;
           min=Math.min(min,x);max=Math.max(max,x);
           continue;
         }

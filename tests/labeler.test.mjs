@@ -16,7 +16,7 @@ import {wristCurve,pchip} from '../labeler/core/interp.mjs';
 import {createPoseSynth,deckHeightCm} from '../labeler/core/pose-synth.mjs';
 import {createJudgment,timingTier} from '../labeler/core/judgment.mjs';
 import {tierFor,windows} from '../labeler/core/arcade-spec.mjs';
-import {readSensors,sensorFrame,spanMask,warped} from '../labeler/core/arcade-sensors.mjs';
+import {createSensorStream,readSensors,sensorFrame,spanMask,warped} from '../labeler/core/arcade-sensors.mjs';
 import {moveRelay,nearestRelay,relayCandidates,relayContacts,takeOver,takeoverNotes} from '../labeler/core/relays.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
@@ -216,6 +216,18 @@ test('PCHIP hits knots, no overshoot, isolated and grouped cosine fades',()=>{
   assert.equal(pchip([{...a[1],interp:'hold'},a[2]])(450),3);
   assert.equal(pchip([{...a[1],interp:'linear'},a[2]])(450),6);
 });
+function checkRig(hand){
+  assert.equal(hand.fingers.length,5);
+  for(const [i,f] of hand.fingers.entries()){
+    let length=0,prev;
+    for(const j of [f.mcp,f.pip,f.dip,f.tip]){
+      assert.ok(Object.values(j).every(Number.isFinite));
+      if(prev)length+=Math.hypot(j.x-prev.x,3*(j.deckV-prev.deckV),j.z-prev.z);
+      prev=j;
+    }
+    assert.ok(Math.abs(length-FREE_LEN[i])<1e-5);
+  }
+}
 test('120 Hz rigid chain, reassignment, relay, IR and solver A/B',async()=>{
   const m=await fixture(),[tap,,,,slide]=m.doc.notes;
   label(tap);assert.ok(synth(m).evalPoseAt(tap.ms).L.contact);
@@ -230,18 +242,7 @@ test('120 Hz rigid chain, reassignment, relay, IR and solver A/B',async()=>{
   for(const ms of [0,300,1050,1200,1350]){
     const p=synth(m,'annotations_only').evalPoseAt(ms);
     for(const k of ['ms','xBody','L','R','wristCrossed','irMask'])assert.ok(k in p);
-    for(const h of [p.L,p.R]){
-      assert.equal(h.fingers.length,5);
-      for(const [i,f] of h.fingers.entries()){
-        let length=0,prev;
-        for(const j of [f.mcp,f.pip,f.dip,f.tip]){
-          assert.ok(Object.values(j).every(Number.isFinite));
-          if(prev)length+=Math.hypot(j.x-prev.x,3*(j.deckV-prev.deckV),j.z-prev.z);
-          prev=j;
-        }
-        assert.ok(Math.abs(length-FREE_LEN[i])<1e-5);
-      }
-    }
+    for(const h of [p.L,p.R])checkRig(h);
   }
 });
 test('physical limits, jack, crossing, hand collision and invalid relay',async()=>{
@@ -304,6 +305,11 @@ test('canvas labels clear NOW and IR rows, height clicks and drags snap only nea
   canvas.onpointermove({offsetX,offsetY:bottom+4});
   canvas.onpointerup();
   assert.equal(a.zCm,.30*IR.zScale);
+    // The visible window extends beyond both the raw and synthesized tracks.
+    ctx.lineTo=(x,y)=>assert.ok(Number.isFinite(x)&&Number.isFinite(y));
+    controls['#window'].value='6000';s.now=s.doc.chart.durationMs;
+    wrist.draw();
+    controls['#window'].value='500';s.now=300;
   s.pc={notes:[],measures:[-50,0,50,100].map((v,index)=>({index,startMs:s.now+v,endMs:600,num:1}))};
   labels.clear();const chart=chartCanvas(canvas,s,api);chart.setMode('single');chart.draw();
   assert.ok(labels.has('NOW')&&labels.has('M4'));
@@ -2019,6 +2025,80 @@ test('prefill defaults all hold and slide heads (and relay segments) to PALM_JOI
 });
 
 const atFrame=ms=>Math.round(ms/dt);
+function checkTail(m,t,endMs){
+  const {frame,maxFrame}=createSensorStream(t);
+  assert.ok(maxFrame>=Math.ceil((endMs+2000)/dt));
+  assert.ok(maxFrame>=atFrame(endMs)+240);
+  assert.ok(maxFrame>=m.timeline.tracks.L.x.length);
+  const start=atFrame(endMs);
+  for(const h of ['L','R'])checkSpeed(t,h,start);
+  for(let k=start;k<=maxFrame;k++){
+    const p=t.evalPoseAt(k*dt);
+    assert.equal(p.ms,k*dt);
+    assert.ok(Number.isFinite(p.xBody));
+    checkRig(p.L);checkRig(p.R);
+    assert.equal(frame(k).irWarp,false);
+  }
+  assert.equal(frame(maxFrame).padMask|frame(maxFrame).irMask,0);
+  assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>
+    i.code.startsWith('OVERSPEED_')&&i.endMs>=start*dt),[]);
+}
+
+test('Air 317-3 final TAP #1471 launches UP AIR #1472 after the playback endpoint',async()=>{
+  const file=new URL('../output/labels/317-3.label.json',import.meta.url);
+  const doc=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):null;
+  const m=await prefill({chartText:doc?.chartText??'bpm 0 178\nbeat 0 4/4\ntap 41856 0-15 ex up\n  air up'});
+  if(doc)m.doc=doc;
+  else{
+    const [tap,air]=m.doc.notes;
+    joined(tap,'L');
+    Object.assign(tap,{subPrimitive:'palm',fingers:['L2','L3','L4','L5']});
+    Object.assign(air,{hand:'L',fingers:['L3'],verified:true,source:'human_edited'});
+  }
+  const end=m.doc.chart.durationMs;
+  assert.ok(Math.abs(end-146966.3)<.01);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc),[tap,air]=j.events.slice(-2);
+    if(doc)assert.deepEqual([tap.noteId,air.noteId],[1471,1472]);
+    assert.equal(tap.ms,end);assert.equal(air.ms,end);
+    assert.equal(tap.tier,0);assert.equal(air.tier,0);
+    assert.equal(air.variant,'airUpTap');
+    assert.ok(air.q>Math.ceil(end/dt)&&air.offsetMs<=windows.airUpTap[0][1]);
+    assert.ok(t.evalPoseAt(air.q*dt).L.irMask);
+    assert.deepEqual(j.at(end),j.final);
+    checkTail(m,t,end);
+  }
+});
+
+test('terminal AIR-HOLD gets its ACTION on a real curtain transition during release',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-5\n  airhold -> 384'});
+  for(const n of m.doc.notes)n.verified=true;
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc),action=j.events.at(-1);
+    assert.equal(j.final.score,1010000);
+    assert.equal(action.variant,'action');
+    assert.ok(action.q>atFrame(action.ms)&&action.offsetMs<=windows.action[0][1]);
+    checkTail(m,t,action.ms);
+  }
+});
+
+test('all modes cover a later judgment and hold raw idle beyond the solver clock',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-5'});
+  const end=m.doc.chart.durationMs+253.1;
+  m.pc.judgments.unshift({...m.pc.judgments[0],ms:end});
+  const last=m.timeline.tracks.L.x.length-1;
+  for(const mode of ['hybrid','annotations_only','solver_only']){
+    const t=synth(m,mode);
+    checkTail(m,t,end);
+    if(mode==='annotations_only')continue;
+    for(const h of ['L','R']){
+      const idle=t.sample(h,last*dt);
+      assert.deepEqual(t.sample(h,(t.count-1)*dt),idle);
+      assert.deepEqual(t.sample(h,t.count*dt,t.count),idle);
+    }
+  }
+});
+
 const downIds=hand=>hand.fingers.filter(onDeck).map(f=>f.id);
 const opening='bpm 0 190\nbeat 0 4/4\ntap 576 0-15\n  airhold -> 672\ntap 672 0-15\n  air down\nhold 672..720 0-15\ntap 768 3-4';
 async function justYouOpening(){
@@ -2699,6 +2779,7 @@ test('standalone wide FLICK fans out at the chart boundary and respects an expli
       assert.equal(downIds(a).length,5);
       assert.equal(j.final.score,1010000);
       assert.ok(j.events[0].slideQ>k&&j.events[0].slideQ<=k+5);
+      checkTail(m,t,n.ms);
     }
     label(n,'L','sweep',['L3']);
     const pose=synth(m).evalPoseAt(n.ms);
