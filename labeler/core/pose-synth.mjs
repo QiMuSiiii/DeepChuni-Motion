@@ -32,6 +32,7 @@ const RELAX_FRAMES=Math.round(200/dt);
 const PREP_FRAMES=Math.round(150/dt);
 const RELEASE_FRAMES=16;
 const isDip=n=>n.subPrimitive==='air_dip'||['dip','air_dip'].includes(n.airAction?.motion);
+const isEdited=n=>!!(n&&(n.verified||n.source==='human_edited'));
 const flightFrames=peak=>{
   const {rise,fall}=flightTime(floor,peak,floor);
   // Rounding down can put the cruise portion above the IR speed limit.
@@ -119,6 +120,7 @@ function targets(h,count,notes,active,mask){
   const frameShape=new Array(count);
   const air=[],dips=[],pendingDips=[],groups=new Map(),lastPress=Array(5).fill(-100);
   const claims=Array.from({length:count},()=>[]);
+  const suppressed=new Uint8Array(count);
   const direction=sign(h);
   const clusters=clusterAir(notes,h),clustered=new Set(clusters.flatMap(c=>c.items.map(i=>i.n)));
   const flickPlans=planFlicks(h,notes);
@@ -218,6 +220,7 @@ function targets(h,count,notes,active,mask){
             tx=mix(fromX,toX,u);
           }else tx+=(plan?.dir??direction)*(plan?.amp??2)*u;
         }
+        if(isEdited(tip.note[k])&&!isEdited(n))continue;
         tip.x[k]=clamp(tx,.04,15.96);tip.v[k]=depth;tip.note[k]=n;
         frameShape[k]=pickShape(frameShape[k],shape);
       }
@@ -231,6 +234,22 @@ function targets(h,count,notes,active,mask){
       const overlap=t=>t?.handoffMode==='overlap_relay'?2:t?.handoffMode==='both_hold'?5:0;
       stroke(n,s,frame(s.startMs)-overlap(s),frame(s.endMs)+(j+1<a.length?(overlap(a[j+1])||-1):0));
     });
+  }
+  // Verified/human-edited ground notes take ownership of their hand over stale
+  // solver_prefill notes so an unedited sibling cannot yank the hand off a slide.
+  for(let k=0;k<count;k++){
+    const list=claims[k];
+    if(list.length<2||!list.some(c=>isEdited(c.n))||list.every(c=>isEdited(c.n)))continue;
+    const kept=list.filter(c=>isEdited(c.n));
+    claims[k]=kept;
+    suppressed[k]=1;
+    for(let i=0;i<5;i++)if(tips[i].note[k]&&!isEdited(tips[i].note[k]))tips[i].note[k]=null;
+    let sh=null;
+    for(const c of kept){
+      const [nl,nr]=spanAt(active[c.n.eventIndex],k*dt);
+      sh=pickShape(sh,classifyShape(c.s,nr-nl));
+    }
+    frameShape[k]=sh;
   }
   for(const cluster of clusters){
     const {up,down,peak,begin,tail}=cluster;
@@ -294,30 +313,52 @@ function targets(h,count,notes,active,mask){
     const presses=uniq.every(c=>c.s.primitive==='INDEP_PRESS');
     if(presses&&!overlap)continue;
     if(!overlap&&!held)continue;
-    let l=16,r=0,lead=uniq[0].n,flickPlan=null,flickStart=0;
-    const ids=[...new Set(uniq.flatMap(c=>c.ids))].sort((a,b)=>a-b);
-    for(const c of uniq){
+    const spans=uniq.map(c=>{
       const p=active[c.n.eventIndex],[nl,nr]=spanAt(p,k*dt);
+      return {c,p,nl,nr};
+    });
+    const allIds=[...new Set(uniq.flatMap(c=>c.ids))].sort((a,b)=>a-b);
+    const anyPalm=uniq.some(c=>c.s.subPrimitive==='palm');
+    const fullL=Math.min(...spans.map(s=>s.nl)),fullR=Math.max(...spans.map(s=>s.nr));
+    const fullShape=anyPalm?(fullR-fullL>4?'wide_palm':'palm'):'join';
+    const fullOff=POSTURES[fullShape].off;
+    const spread=allIds.length>1?Math.max(...allIds.map(i=>fullOff[i]))-Math.min(...allIds.map(i=>fullOff[i])):0;
+    const gap=Math.max(...spans.map(s=>s.nl))-Math.min(...spans.map(s=>s.nr));
+    let use=spans;
+    if(gap>spread+.5){
+      const primary=[...spans].sort((a,b)=>{
+        const sa=sustained(a.c.n)||a.c.n.kind==='slide'||a.c.n.kind==='hold'?1:0;
+        const sb=sustained(b.c.n)||b.c.n.kind==='slide'||b.c.n.kind==='hold'?1:0;
+        return sb-sa||a.c.start-b.c.start;
+      })[0];
+      use=spans.filter(s=>Math.max(s.nl,primary.nl)-Math.min(s.nr,primary.nr)<=spread+.5);
+      suppressed[k]=1;
+    }
+    const useClaims=use.map(s=>s.c);
+    let l=16,r=0,lead=useClaims[0].n,flickPlan=null,flickStart=0;
+    const ids=[...new Set(useClaims.flatMap(c=>c.ids))].sort((a,b)=>a-b);
+    for(const {c,nl,nr} of use){
       l=Math.min(l,nl);r=Math.max(r,nr);
       if(c.n.ms>=lead.ms)lead=c.n;
       if(c.flick){flickPlan=c.plan;flickStart=c.start}
     }
-    const palm=uniq.some(c=>c.s.subPrimitive==='palm');
-    const shape=palm?(r-l>4?'wide_palm':'palm'):'join';
+    const palm=useClaims.some(c=>c.s.subPrimitive==='palm');
+    const shape=useClaims.length===1?classifyShape(useClaims[0].s,r-l):palm?(r-l>4?'wide_palm':'palm'):'join';
     const off=POSTURES[shape].off;
     let meanOff=0;
     for(const i of ids)meanOff+=off[i];
     meanOff/=ids.length;
     frameShape[k]=shape;
+    const singleOffset=use.length===1&&use[0].c.n.contactX!=null?use[0].c.n.contactX-mid(use[0].p):0;
     for(let j=0;j<ids.length;j++){
       const i=ids[j],tip=tips[i];
-      let tx=(l+r)/2;
+      let tx=(l+r)/2+singleOffset;
       if(ids.length>1)tx+=direction*(off[i]-meanOff);
       if(flickPlan){
         const u=clamp((k-flickStart)/flickPlan.frames,0,1);
         tx+=flickPlan.dir*flickPlan.amp*u;
       }
-      const row=uniq.find(c=>c.ids.includes(i))?.s.row;
+      const row=useClaims.find(c=>c.ids.includes(i))?.s.row;
       const vDepth=rowDepth(shape,row,i);
       tip.x[k]=clamp(tx,.04,15.96);tip.v[k]=vDepth;tip.note[k]=lead;
     }
@@ -350,7 +391,7 @@ function targets(h,count,notes,active,mask){
     for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*refOffAt(k,i);num++}
     if(num&&z[k]<=floor+.01){
       const raw=holds[k]?.wrist??clamp(sum/num,0,16);
-      const merged=claims[k].length>1;
+      const merged=claims[k].length>1||(k>0&&!!suppressed[k-1]&&!suppressed[k]);
       if(merged)catchUp=12;
       // Smooth merged-span handoffs and the frames just after a merge ends.
       // Isolated flicks still travel at their authored 0.4 lane/frame.

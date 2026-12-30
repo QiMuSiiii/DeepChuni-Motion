@@ -12,6 +12,7 @@ import {prefill} from '../labeler/core/prefill.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primitives,sections} from '../labeler/core/schema.mjs';
 import {wristCurve,pchip} from '../labeler/core/interp.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {createJudgment} from '../labeler/core/judgment.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
 import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
@@ -1524,4 +1525,33 @@ test('audioController never double-plays HTML <audio> alongside WebAudio master 
   assert.equal(htmlAudio2.paused,false);
   ctrl2.pause();
   assert.equal(htmlAudio2.paused,true);
+});
+
+test('edited L并 diagonal slide tracks full path and never drops when an unedited overlapping slide shares L',async()=>{
+  const {input}=await loadCatalog('3-2'),m=await prefill(input);
+  const n85=m.doc.notes[85],n86=m.doc.notes[86],n87=m.doc.notes[87],n88=m.doc.notes[88];
+  Object.assign(n85,{verified:true,source:'human_edited',hand:'R',primitive:'PALM_JOIN',subPrimitive:'join',fingers:['R2','R3'],slideRelays:[],row:'auto'});
+  Object.assign(n86,{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['L2','L3'],slideRelays:[],row:'auto'});
+  Object.assign(n88,{verified:true,source:'human_edited',hand:'R',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['R2','R3'],slideRelays:[],row:'auto'});
+  assert.equal(n87.source,'solver_prefill');
+  assert.equal(n87.hand,'L');
+  const p86=m.activeNotes[86];
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+    const evs=j.events.filter(e=>e.noteId===86);
+    assert.equal(evs.length,7,mode+' should judge all 7 events of slide 86');
+    for(const e of evs)assert.equal(e.tier,0,mode+' slide 86 event at '+Math.round(e.ms)+'ms dropped: tier='+e.tier);
+    for(let ms=Math.ceil(n86.ms);ms<=Math.floor(n86.endMs);ms+=10){
+      const [l,r]=spanAt(p86,ms);
+      const pads=t.evalPoseAt(ms).L.fingers.filter(onDeck).map(f=>f.tip.x);
+      assert.ok(pads.some(x=>x>=l&&x<r),mode+' L missed slide 86 at '+ms+'ms span=['+l.toFixed(2)+','+r.toFixed(2)+'] pads='+pads.map(x=>x.toFixed(2)).join(','));
+    }
+  }
+  // Even if the distant overlapping slide is also edited to L, the active diagonal slide must finish instead of stranding in empty space.
+  Object.assign(n87,{verified:true,source:'human_edited',hand:'L',primitive:'PALM_JOIN',
+    subPrimitive:'join',fingers:['L2','L3'],slideRelays:[],row:'auto'});
+  const t2=synth(m,'hybrid'),j2=createJudgment(m.pc,t2,m.doc);
+  for(const e of j2.events.filter(e=>e.noteId===86))assert.equal(e.tier,0,'both-edited slide 86 dropped at '+Math.round(e.ms)+'ms');
 });
