@@ -1,6 +1,6 @@
 import {gestures,primitives,sides,sortFingers,airborne,sustained,fields,verified,groundLong,fingerCatch} from '../core/schema.mjs';
 import {airDefaults} from '../core/prefill.mjs';
-import {groundKey} from '../core/ground-stacks.mjs';
+import {sameStack} from '../core/ground-stacks.mjs';
 import {tailMotion} from '../core/air-tails.mjs';
 import {moveRelay,relayCandidates,takeOver,takeoverNotes} from '../core/relays.mjs';
 import {setHand} from '../core/note-edits.mjs';
@@ -37,9 +37,7 @@ export function chooseTechnique(n,key){
   }else if(!airborne(n))n.airAction=null;
 }
 export function syncStackHand(api,source,stack){
-  const key=groundKey(source);
-  if(key==null)return;
-  const ids=stack.filter(n=>groundKey(n)===key&&n.hand!==source.hand).map(n=>n.eventIndex);
+  const ids=stack.filter(n=>sameStack(source,n)&&n.hand!==source.hand).map(n=>n.eventIndex);
   // edit() records one undo entry and syncs the first relay, leaving
   // later handoffs and each sibling's own technique intact.
   if(ids.length)api.edit(n=>setHand(n,source.hand),true,ids);
@@ -213,15 +211,14 @@ export function inspector(el,s,api){
       n.kind.toUpperCase()+'  #'+n.eventIndex+'  ·  '+n.ms.toFixed(1)+' ms  ·  M'+(n.measureIndex+1),'grow');
     title.title=title.textContent;
     if(!n){node('small',el,'单击选中，Ctrl 加减选，Shift 连选，拖动空白处框选。按 N 定位下个未核验音符。');return}
-    const key=groundKey(n);
-    if(list.length===1&&key!=null){
-      const stack=s.doc.notes.filter(o=>o.ms===n.ms&&groundKey(o)===key);
+    if(list.length===1){
+      const stack=s.doc.notes.filter(o=>sameStack(n,o));
       if(stack.length>1){
         r=row('重叠键');
         for(const o of stack)button(r,'#'+o.eventIndex+' '+o.kind.toUpperCase()+' · '+o.fingers.join(' '),
           ()=>api.select([o.eventIndex]),o===n,o.hand);
         const sync=button(r,'同步重叠键手别',()=>syncStackHand(api,n,stack));
-        sync.title='将当前手别应用到同位置的地键，保留各自的指法和后续接力';
+        sync.title='将当前手别应用到同层重叠键，保留各自的指法和后续接力。开启同手时同步关联地键与 AIR';
         sync.disabled=stack.every(o=>o.hand===n.hand);
       }
     }

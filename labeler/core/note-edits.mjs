@@ -29,6 +29,36 @@ export function syncFirst(n){
   if(n.slideRelays.length)for(const k of ['hand','fingers','row','primitive','subPrimitive'])n.slideRelays[0][k]=structuredClone(n[k]);
 }
 
+// Loading or restoring a label is not a human gesture. Leave the solver
+// baseline, verification flags and AIR motion untouched.
+export function normalizeAirHands(notes,links=airHandLinks(notes),record){
+  let changed=0;
+  for(const [i,group] of links){
+    if(i===group[0])continue;
+    const hand=notes[group[0]].hand;
+    if((hand==='L'||hand==='R')&&notes[i].hand!==hand){
+      record?.(i);
+      setHand(notes[i],hand);
+      changed++;
+    }
+  }
+  return changed;
+}
+
+// History can contain independent edits made before linking was enabled.
+// Capture any extra repairs in case the user disables linking before redo.
+export function restoreNotes(s,snapshot,inverse){
+  const notes=s.doc.notes;
+  for(const n of snapshot.notes)notes[n.eventIndex]=n;
+  if(s.view?.tapAirSameHand===false)return 0;
+  const included=new Set(snapshot.ids);
+  return normalizeAirHands(notes,s.airLinks,i=>{
+    if(included.has(i))return;
+    inverse.ids.push(i);
+    inverse.notes.push(structuredClone(notes[i]));
+  });
+}
+
 // A brush stroke can visit a linked note again as a direct target. Snapshot
 // it only once, but still allow the full preset to be applied on that visit.
 export function noteTransaction(s,api){
@@ -51,8 +81,7 @@ export function noteTransaction(s,api){
         if(auto)api.mark(n);
         syncFirst(n);
         const group=links?.get(i);
-        // Explicit L/R commands can repair a mismatch even if the target
-        // already had that hand. A comment or verification must not do so.
+        // Only an explicit hand assignment may drive the parent from AIR.
         if(group&&(assignHand||old!==n.hand)&&['L','R'].includes(n.hand)){
           // Defer propagation so a multi-selection flip runs only once.
           if(i===group[0]||!changes.has(group))changes.set(group,n.hand);
@@ -66,6 +95,9 @@ export function noteTransaction(s,api){
           record(i);setHand(n,hand);syncFirst(n);api.mark(n);
         }
       }
+      // BOTH on an attached AIR cannot override a single-hand parent.
+      // Passive repairs keep their verification state, even during a stroke.
+      if(links)normalizeAirHands(notes,links,record);
     },
     finish(){
       if(before){api.commit(before);before=null}

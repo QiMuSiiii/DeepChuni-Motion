@@ -3,8 +3,8 @@ import {extractNoteFeatures} from '../../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../../runtime/v2/contacts.mjs';
 import {IR} from '../../air-physics/air-sensor-refined.mjs';
 import {mid} from '../../runtime/v2/group-planner.mjs';
-import {airHandLinks,setHand} from './note-edits.mjs';
-import {VERSION,gestures,primitives,sortFingers,sides,airborne,sustained,groundLong,sections,statistics,segment} from './schema.mjs';
+import {airHandLinks,normalizeAirHands} from './note-edits.mjs';
+import {VERSION,gestures,primitives,sortFingers,sides,airborne,sustained,groundLong,sections,statistics,segment,validateLabelDocument,importJSONL} from './schema.mjs';
 
 async function digest(...parts){
   const buf=await new Blob(parts).arrayBuffer();
@@ -92,12 +92,8 @@ export async function prefill(input,mode='full',{tapAirSameHand=true}={}){
     return n;
   });
   const airLinks=airHandLinks(notes);
+  if(tapAirSameHand)normalizeAirHands(notes,airLinks);
   for(const n of notes){
-    const group=airLinks.get(n.eventIndex);
-    if(tapAirSameHand&&n.kind==='air'&&group){
-      const hand=notes[group[0]].hand;
-      if((hand==='L'||hand==='R')&&n.hand!==hand)setHand(n,hand);
-    }
     const e=timeline.noteFingerMap[n.noteId]??{};
     const {eventIndex,noteId,kind,isEx,tick,ms,endTick,endMs,l,r,airDir,parentId,measureIndex,...label}=n;
     n.solverBaseline=Object.freeze({...structuredClone(label),control:e.control??null,role:e.role??null,gestureId:e.gestureId??null});
@@ -112,4 +108,14 @@ export async function prefill(input,mode='full',{tapAirSameHand=true}={}){
   if(!input.predictions)doc.chartText=input.chartText;
   doc.stats=statistics(doc);
   return {pc,activeNotes,timeline,doc,parsed,airLinks};
+}
+
+// Resolve sparse rows first. A verified parent can change the hand of a
+// masked AIR without turning that AIR into a verified training example.
+export function loadLabelDocument(data,document,{tapAirSameHand=true}={}){
+  const doc=typeof document==='string'?importJSONL(document,data.doc):document;
+  validateLabelDocument(doc,data.parsed);
+  if(doc.chart.chartKey!==data.doc.chart.chartKey||doc.chart.durationMs!==data.doc.chart.durationMs)throw Error('工程与谱面不匹配');
+  data.doc=doc;
+  return tapAirSameHand?normalizeAirHands(doc.notes,data.airLinks):0;
 }

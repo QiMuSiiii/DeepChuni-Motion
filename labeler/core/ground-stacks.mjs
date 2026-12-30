@@ -14,8 +14,29 @@ export function groundStacks(items,noteOf=item=>item){
   return stacks;
 }
 
+// Only the editor groups AIR heads. The motion planner still uses groundStacks.
+const airHead=n=>n.kind==='air'||n.kind==='airhold';
+const headNote=q=>q.n?.kind?q.n:q.p;
+const target=n=>n.airAction?.targetX??n.targetX??(n.l+n.r+1)/2;
+export function sameStack(a,b){
+  if(a.ms!==b.ms)return false;
+  if(airHead(a))return airHead(b)&&(
+    (a.l!=null&&a.r!=null&&a.l===b.l&&a.r===b.r)||target(a)===target(b));
+  const key=groundKey(a);
+  return key!=null&&key===groundKey(b);
+}
+
 export function stackHeads(heads){
   const stacks=groundStacks(heads,q=>q.p);
+  const airByTime=new Map();
+  for(const q of heads){
+    if(!airHead(q.p))continue;
+    const groups=airByTime.get(q.p.ms)??[];
+    const group=groups.find(a=>sameStack(headNote(a[0]),headNote(q)));
+    if(!group)groups.push([q]);
+    else if(group.push(q)===2)stacks.push(group);
+    airByTime.set(q.p.ms,groups);
+  }
   for(const stack of stacks)for(const q of stack)q.stack=stack;
   return stacks;
 }

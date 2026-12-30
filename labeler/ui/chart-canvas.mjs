@@ -68,7 +68,9 @@ export function drawStack(c,stack,selected,left,right,y,height=14){
   for(const [j,q] of items.entries()){
     const x=mid+(j-(items.length-1)/2)*(w+gap),l=x-w/2,r=x+w/2,top=y-height/2;
     const active=selected.has(q.n.eventIndex),ink=handInk(c,q.n.hand,l,r);
-    const type=({tap:'点',hold:'长',slide:'滑',flick:'拨'})[q.p.kind]??'';
+    // Stacked arrows often have identical hands and directions. Match the
+    // Inspector's event numbers so either badge can be picked directly.
+    const type=({tap:'点',hold:'长',slide:'滑',flick:'拨'})[q.p.kind]??'#'+q.n.eventIndex;
     const text=compact?(w>=29?badge(q.n):'')+'×'+stack.length:(w>=34?type+' ':'')+badge(q.n);
     c.fillStyle=active?'#eefaff':'#08152e';c.strokeStyle=ink;c.lineWidth=active?2:1;
     c.beginPath();c.roundRect(l,top,w,height,3);c.fill();c.stroke();

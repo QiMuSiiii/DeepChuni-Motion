@@ -131,7 +131,9 @@ export function cutAt(cuts,x,y){
 }
 
 export function hitTestMulti(shapes,sustainedList,L,x,y){
-  const head=shapes.findLast(q=>{
+  // At overview zoom a ground head's padded hit box can reach the center
+  // of the AIR just above it. Prefer painted bounds before padding.
+  const head=shapes.findLast(q=>x>=q.x&&x<=q.r&&y>=q.top&&y<=q.bottom)??shapes.findLast(q=>{
     const pad=Math.max(2,(12-(q.bottom-q.top))/2);
     return x>=q.x&&x<=q.r&&y>=q.top-pad&&y<=q.bottom+pad;
   });

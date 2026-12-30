@@ -8,8 +8,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {catalog,loadCatalog,parseRaw} from '../tools/labeler-server.mjs';
 import {extractNoteFeatures} from '../runtime/feature-extractor.mjs';
-import {prefill} from '../labeler/core/prefill.mjs';
-import {noteTransaction} from '../labeler/core/note-edits.mjs';
+import {prefill,loadLabelDocument} from '../labeler/core/prefill.mjs';
+import {normalizeAirHands,noteTransaction,restoreNotes,setHand} from '../labeler/core/note-edits.mjs';
+import {sameStack,groundStacks} from '../labeler/core/ground-stacks.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primitives,sections} from '../labeler/core/schema.mjs';
 import {wristCurve,pchip} from '../labeler/core/interp.mjs';
 import {createPoseSynth,deckHeightCm} from '../labeler/core/pose-synth.mjs';
@@ -875,10 +876,29 @@ test('710-3 prefill links Tap, Slide and Flick AIR by note ID, with independent 
   const saved=structuredClone(raw.doc);
   validateLabelDocument(saved,linked.parsed);
   assert.deepEqual(saved,raw.doc);
+  const [first,ground,second]=saved.notes.slice(715,718);
+  assert.ok(sameStack(first,second)&&!sameStack(first,ground));
+  assert.notEqual(first.parentId,second.parentId);
+  const scene=stageScene(createStage3DGeometry(1080,530),first.ms,hiSpeedToApproachMs(8),linked.activeNotes,saved.notes);
+  const head=scene.heads.find(q=>q.n===first);
+  const pick=after=>hitTest3D(scene,(head.xL+head.xR)/2,head.y,after).n;
+  assert.equal(pick(first.eventIndex),second);
+  assert.equal(pick(second.eventIndex),first);
+  const changes=saved.notes.filter((n,i)=>n.hand!==linked.doc.notes[i].hand);
+  assert.ok(changes.length>0);
+  assert.equal(loadLabelDocument(linked,saved),changes.length);
+  assert.equal(linked.doc,saved);
+  for(const n of saved.notes){
+    const original=raw.doc.notes[n.eventIndex];
+    assert.equal(n.hand,byId.get(n.noteId).hand);
+    assert.deepEqual(n,{...original,hand:n.hand,fingers:n.fingers});
+    assert.ok(n.fingers.every(f=>n.hand==='BOTH'||f[0]===n.hand));
+  }
+  assert.equal(loadLabelDocument(linked,saved),0);
+  validateLabelDocument(saved,linked.parsed);
 });
 
-async function linkedEditor(){
-  const s=await prefill({chartText:`bpm 0 180
+async function linkedEditor(chartText=`bpm 0 180
 beat 0 4/4
 mine 48 1-2
 tap 96 3-4
@@ -888,7 +908,8 @@ tap 96 3-4
 tap 96 3-4
 hold 288..576 4-5
   air up
-tap 768 12-13`});
+tap 768 12-13`){
+  const s=await prefill({chartText});
   s.selected=new Set([0]);s.view={...DEFAULT_VIEW_STATE};
   const notes=s.doc.notes,history=[];
   const api={
@@ -940,20 +961,70 @@ test('inspector hand and finger buttons propagate to linked AIR only',async t=>{
   }
 });
 
-test('independent mode, BOTH and unrelated edits preserve existing hand assignments',async()=>{
+test('independent mode and BOTH parents allow separate hands, passive repairs preserve verification',async()=>{
   const {s,notes,api}=await linkedEditor();
   s.view.tapAirSameHand=false;
   command(s,api,'w');
   const hands=()=>notes.slice(0,3).map(n=>n.hand);
   assert.deepEqual(hands(),['R','L','L']);
   s.view.tapAirSameHand=true;
-  api.edit(n=>n.comment='unchanged hands');
-  assert.deepEqual(hands(),['R','L','L']);
-  command(s,api,'w'); // Reaffirming the current hand also fixes a saved mismatch.
+  api.edit(n=>n.comment='repair old labels');
   assert.deepEqual(hands(),['R','R','R']);
+  assert.ok(notes.slice(1,3).every(n=>!n.verified&&n.source==='solver_prefill'));
+  s.selected=new Set([1]);command(s,api,'b');
+  assert.deepEqual(hands(),['R','R','R']);
+  s.selected=new Set([0]);
   command(s,api,'b');
   s.selected=new Set([1]);command(s,api,'q');
   assert.deepEqual(hands(),['BOTH','L','R']);
+  validateLabelDocument(s.doc,s.parsed);
+});
+
+test('saved and sparse JSONL loads normalize only attached AIR after applying authored rows',async()=>{
+  const {s,notes}=await linkedEditor(),base=structuredClone(s.doc);
+  setHand(notes[0],'R');Object.assign(notes[0],{verified:true,source:'human_edited'});
+  Object.assign(notes[1],{verified:true,source:'human_confirmed',primaryFinger:notes[1].fingers[0]});
+  notes[1].airAction.peakCm=21;
+  notes[2].ambiguous=true;
+  setHand(notes[6],'R'); // HOLD tail, at a different time from its parent.
+  const jsonl=exportJSONL(s.doc,synth(s),{verifiedOnly:true});
+  for(const input of [s.doc,jsonl]){
+    const off={...s,doc:base},on={...s,doc:base};
+    assert.equal(loadLabelDocument(off,structuredClone(input),{tapAirSameHand:false}),0);
+    assert.equal(off.doc.notes[1].hand,'L');
+    assert.equal(loadLabelDocument(on,structuredClone(input)),input===jsonl?2:3);
+    const [parent,air,masked,hold]=on.doc.notes;
+    assert.equal(parent.hand,'R');assert.equal(air.hand,'R');assert.equal(masked.hand,'R');
+    assert.equal(air.primaryFinger,undefined);
+    assert.deepEqual(air.airAction,notes[1].airAction);
+    assert.ok(air.verified&&air.source==='human_confirmed');
+    assert.ok(!masked.verified&&masked.source==='solver_prefill');
+    assert.equal(masked.ambiguous,off.doc.notes[2].ambiguous);
+    assert.deepEqual(hold,base.notes[3]);
+    assert.equal(on.doc.notes[6].hand,on.doc.notes[5].hand);
+    validateLabelDocument(on.doc,s.parsed);
+    const rows=parseLines(exportJSONL(on.doc,synth(on,'annotations_only')));
+    assert.equal(rows[2].hand,'R');assert.equal(rows[3].train_mask,0);
+  }
+});
+
+test('re-enabling same-hand and restoring independent undo/redo entries keeps the whole group consistent',async()=>{
+  const {s,api,notes,history}=await linkedEditor(),before=structuredClone(notes);
+  s.view.tapAirSameHand=false;
+  command(s,api,'w');
+  s.view.tapAirSameHand=true;
+  assert.equal(normalizeAirHands(notes,s.airLinks),2);
+  const linked=structuredClone(notes);
+  const restore=a=>{
+    const inverse=api.snapshot([...a.ids]);
+    restoreNotes(s,a,inverse);
+    return inverse;
+  };
+  const redo=restore(history.pop());
+  assert.deepEqual(notes,before);
+  assert.deepEqual(redo.ids,[0,1,2]);
+  restore(redo);
+  assert.deepEqual(notes,linked);
   validateLabelDocument(s.doc,s.parsed);
 });
 
@@ -2185,6 +2256,75 @@ test('a mirrored AIR landing travels to a different lane before the final tick',
   const t=synth(m),j=createJudgment(m.pc,t,m.doc);
   assert.deepEqual(j.events.filter(e=>e.tier||e.dropMs),[]);
   checkSpeed(t,'L',atFrame(m.doc.notes[0].ms),atFrame(m.doc.notes[4].endMs));
+});
+
+const stackedAirChart='bpm 0 180\nbeat 0 4/4\nhold 96..384 0-15\n  air up\nflick 384 0-15\n  air up\ntap 672 4-5';
+test('Inspector switches stacked AIR and syncs the other ground family in one undo',async t=>{
+  const {s,api,notes,history,undo}=await linkedEditor(stackedAirChart);
+  const [hold,first,flick,second]=notes;
+  setHand(hold,'L');syncFirst(hold);setHand(first,'L');
+  setHand(flick,'R');setHand(second,'R');
+  const before=structuredClone(notes),nodes=[];
+  globalThis.document={createElement(){
+    const el={append(){},add(){},classList:{add(){},toggle(){}}};
+    nodes.push(el);return el;
+  }};
+  globalThis.Option=class {};
+  t.after(()=>{delete globalThis.document;delete globalThis.Option});
+  api.select=ids=>{s.selected=new Set(ids)};
+  api.select([1]);
+  inspector({replaceChildren(){},append(){}},s,api)();
+  assert.ok(nodes.some(b=>b.textContent==='重叠键'));
+  const keys=nodes.filter(b=>b.textContent?.startsWith('#'));
+  assert.deepEqual(keys.map(b=>b.textContent.split(' · ')[0]),['#1 AIR','#3 AIR']);
+  const sync=nodes.find(b=>b.textContent==='同步重叠键手别');
+  assert.equal(sync.disabled,false);
+  sync.onclick();
+  assert.deepEqual(history.map(a=>a.ids),[[3,2]]);
+  assert.ok(notes.slice(0,4).every(n=>n.hand==='L'));
+  assert.deepEqual(second.airAction,before[3].airAction);
+  validateLabelDocument(s.doc,s.parsed);
+  undo();assert.deepEqual(notes,before);
+  keys[1].onclick();assert.deepEqual([...s.selected],[3]);
+});
+
+test('AIR and AIR-HOLD share a switcher by exact time and span or target, separate from ground motion',async()=>{
+  const {notes,api,history}=await linkedEditor(),[tap,air,down,hold]=notes;
+  assert.deepEqual(notes.filter(n=>sameStack(air,n)),[air,down,hold]);
+  assert.deepEqual(groundStacks(notes),[[tap,notes[4]]]);
+  assert.ok(sameStack(air,{...hold,l:2,r:5}));
+  assert.ok(!sameStack(air,{...hold,l:2,r:5,airAction:{targetX:9}}));
+  assert.ok(!sameStack(air,{...hold,ms:air.ms+.01}));
+  setHand(hold,'R');
+  syncStackHand(api,hold,notes);
+  assert.deepEqual(history.map(a=>a.ids),[[1,2,0]]);
+  assert.ok([tap,air,down,hold].every(n=>n.hand==='R'));
+  assert.equal(notes[4].hand,'L');
+});
+
+test('multi overview keeps a compact AIR stack clickable above a ground head with hit padding',()=>{
+  const air={x:10,r:30,top:11.5,bottom:16.5},ground={...air,top:17.5,bottom:22.5};
+  assert.equal(hitTestMulti([air,ground],[],null,20,14),air);
+  assert.equal(hitTestMulti([ground,air],[],null,20,20),ground);
+});
+
+for(const mode of ['stage3d','single','multi'])test(mode+' stacked AIR badges select directly and the center cycles without hitting the flick',async t=>{
+  const m=await prefill({chartText:stackedAirChart}),{s,el}=mountMulti(t,m);
+  s.now=s.doc.notes[1].ms;s.selected.clear();
+  const labels=[];
+  el.getContext().fillText=(text,x,y)=>{if(String(text).endsWith('挥'))labels.push({x,y})};
+  const view=chartCanvas(el,s,{pause(){},seek(){},select:ids=>{s.selected=new Set(ids)}});
+  view.setMode(mode);labels.length=0;view.draw();
+  assert.equal(labels.length,2);
+  const [a,b]=labels;
+  assert.ok(a.x<b.x);
+  const center=mode==='stage3d'?createStage3DGeometry(el.clientWidth,el.clientHeight).projectLane(8,DEPTH_ORIGIN,AIR_HEIGHT_Z):
+    {x:(a.x+b.x)/2,y:a.y};
+  for(const [p,id] of [[b,3],[a,1],[center,3],[center,1],[center,3]]){
+    el.onpointerdown({button:0,offsetX:p.x,offsetY:p.y});el.onpointerup();
+    assert.deepEqual([...s.selected],[id]);
+    view.draw();
+  }
 });
 
 test('the hand inspector switches stacked Tap/Hold siblings without selecting the attached AIR',async t=>{

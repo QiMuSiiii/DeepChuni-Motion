@@ -1,5 +1,5 @@
-import {prefill} from './core/prefill.mjs';
-import {validateLabelDocument,statistics,sections,verified,sustained,splitRelay,importJSONL} from './core/schema.mjs';
+import {prefill,loadLabelDocument} from './core/prefill.mjs';
+import {validateLabelDocument,statistics,sections,verified,sustained,splitRelay} from './core/schema.mjs';
 import {clamp} from './core/interp.mjs';
 import {nearestRelay,relayCandidates} from './core/relays.mjs';
 import {createPoseSynth} from './core/pose-synth.mjs';
@@ -13,7 +13,7 @@ import {chartCanvas,copyPreset,presetStroke} from './ui/chart-canvas.mjs';
 import {wristCanvas} from './ui/wrist-canvas.mjs';
 import {handPreview} from './ui/hand-preview.mjs';
 import {inspector,command} from './ui/inspector.mjs';
-import {noteTransaction} from './core/note-edits.mjs';
+import {normalizeAirHands,noteTransaction,restoreNotes} from './core/note-edits.mjs';
 import {progressPanel,timecode} from './ui/progress-panel.mjs';
 
 import {isEditingText,loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
@@ -95,10 +95,11 @@ function commit(before){
 function restore(from,to){
   if(!from.length)return;
   pause();
-  const a=from.pop();to.push(snapshot(a.ids));
+  const a=from.pop(),inverse=snapshot([...a.ids]);to.push(inverse);
+  let repaired=0;
   if(a.wrist)s.doc.wristAnchors=a.wrist;
-  else{for(const n of a.notes)s.doc.notes[n.eventIndex]=n;s.selected=new Set(a.selected)}
-  s.anchor=a.anchor;revision=a.revision;rebuild();
+  else{repaired=restoreNotes(s,a,inverse);s.selected=new Set(a.selected)}
+  s.anchor=a.anchor;revision=repaired?++serial:a.revision;rebuild();
 }
 function mark(n){Object.assign(n,{verified:true,source:'human_edited',ambiguous:false})}
 function confirmNote(n,value=true){
@@ -183,7 +184,12 @@ $('seek').oninput=e=>seek(+e.target.value);$('seek').onchange=e=>e.target.blur()
 $('preview').onchange=()=>{if(s.doc)rebuild()};$('overlay').checked=view.overlay;
 $('overlay').onchange=e=>{view.overlay=e.target.checked;saveViewState(view);chart.draw()};
 $('tapAirSameHand').checked=view.tapAirSameHand;
-$('tapAirSameHand').onchange=e=>{view.tapAirSameHand=e.target.checked;saveViewState(view)};
+$('tapAirSameHand').onchange=e=>{
+  view.tapAirSameHand=e.target.checked;saveViewState(view);
+  if(view.tapAirSameHand&&s.doc&&normalizeAirHands(s.doc.notes,s.airLinks)){
+    revision=++serial;rebuild();
+  }
+};
 bind('undo',()=>restore(undo,redo));bind('redo',()=>restore(redo,undo));
 const left=document.querySelector('.left'),root=document.documentElement;
 const asideLimit=()=>Math.min(500,Math.floor(innerWidth*.42));
@@ -289,19 +295,15 @@ async function openChart(spec){
       source=await request('/api/chart/'+(remote?'studio':'catalog')+'/'+id+'/'+d);
     }
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-    // Restores and imports retain their original assignments, including masked JSONL rows.
-    const data=await prefill(source,mode,{tapAirSameHand:!doc&&!spec.jsonl&&view.tapAirSameHand});
-    if(spec.jsonl)doc=importJSONL(spec.jsonl,data.doc);
-    if(doc){
-      validateLabelDocument(doc,data.parsed);
-      if(doc.chart.chartKey!==data.doc.chart.chartKey||doc.chart.durationMs!==data.doc.chart.durationMs)throw Error('工程与谱面不匹配');
-      data.doc=doc;
-    }
+    const data=await prefill(source,mode,view);
+    const labels=spec.jsonl||doc;
+    const repaired=labels&&loadLabelDocument(data,labels,view);
     Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),anchor:null,issues:[],
       index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
     chart.onChartChanged();
-    undo.length=redo.length=0;revision=++serial;saved=(spec.restore||spec.savedKey||!doc&&!spec.reset)?revision:-1;
+    undo.length=redo.length=0;revision=++serial;
     onDisk=!!(spec.restore||spec.savedKey);
+    saved=!repaired&&(onDisk||!labels&&!spec.reset)?revision:-1;
     const c=s.doc.chart;
     $('mode').value=s.doc.prefill.mode;$('song').title=$('song').textContent=c.title+'　'+c.diffName+' '+c.lv;
     $('choose').textContent='曲库 · '+(c.songId??'TXT')+' ▾';$('choose').title='打开曲库 / 上传 .txt / 导入工程';
@@ -389,6 +391,7 @@ function paste(){
 for(const [keys,desc] of [
   ['Space · ← → · ⇧← →','播放 / 暂停，逐帧或 50 ms 移动'],['↑ ↓ · [ ]','上一组 / 下一组'],
   ['N / ⇧N · E / ⇧E','前后定位待核验音符或物理问题'],['点击 · Ctrl · Shift','单选、加减选、首尾连选，空白处拖动框选'],
+  ['重叠键','点击标签单选，重复点击键身或标签间隙轮换，也可在右侧切换并同步手别'],
   ['Ctrl+C · Ctrl+V','复制当前标签 / 粘贴到所有选中音符，Ctrl+Z 整批撤销'],
   ['C · Ctrl+点击或拖动','取样并开关格式刷，按住 Ctrl 连续刷标，每笔可撤销'],
   ['3D 动画','滚轮翻谱，Ctrl+滚轮调 HiSpeed，单击直标，双击定位，右键长条接力'],
