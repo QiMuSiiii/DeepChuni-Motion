@@ -1,12 +1,13 @@
 import {dt} from '../../air-physics/air-sensor-refined.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
-import {windows,easyDifficulty,heavenMs,mineRadiusMs,tailToleranceMs,tapWindow,tierFor} from './arcade-spec.mjs';
+import {windows,arcadeJudgments,easyDifficulty,heavenMs,mineRadiusMs,tapWindow,tierFor} from './arcade-spec.mjs';
 import {adjacent,createSensorStream,lanes,spanMask,warped} from './arcade-sensors.mjs';
 
 export {timingTier} from './arcade-spec.mjs';
 export const tiers=['JUSTICE CRITICAL','JUSTICE','ATTACK','MISS'];
 const weight=[101,100,50,0],gain=[100,80,10,0];
-const gaugeWeight=j=>['hold','slide'].includes(j.kind) ? .5 : 1;
+// HOLD/SLIDE heads count as TAPs, including when the AIR leaves no body.
+const gaugeWeight=j=>j.role==='tick'&&isLong(j) ? .5 : 1;
 
 // A replay is immutable for one synth/anchor revision. Keep cumulative rows
 // so a backwards seek costs the same as a forward seek and never re-scores.
@@ -52,10 +53,9 @@ function add(map,key,value){
 // change the synth's poses, but it cannot route input to a particular note.
 function indexChart(pc){
   const notes=new Map(pc.notes.map(p=>[p.id,p]));
-  const taps=new Map(),air=new Map();
+  const taps=new Map();
   for(const p of pc.notes){
     if(isTap(p))add(taps,p.ms,p);
-    if(p.kind==='air'||airLong(p))add(air,Math.floor(p.ms),p);
   }
   function exHead(j,p){
     return p.isEx||j.isEx||j.kind==='extap'||(isLong(j)&&taps.get(j.ms)?.some(t=>
@@ -67,15 +67,7 @@ function indexChart(pc){
     const down=(p.airDir??j.airDir)?.startsWith('down');
     return (down?'airDown':'airUp')+(tap?'Tap':'');
   }
-  function tailAir(j,p){
-    if(j.ms!==p.endMs)return false;
-    const [l,r]=spanAt(p,p.endMs);
-    for(let i=Math.floor(j.ms-tailToleranceMs);i<=Math.floor(j.ms+tailToleranceMs);i++){
-      if(air.get(i)?.some(a=>Math.abs(a.ms-j.ms)<=tailToleranceMs&&a.l<r&&a.r+1>l))return true;
-    }
-    return false;
-  }
-  return {notes,exHead,waveType,tailAir};
+  return {notes,exHead,waveType};
 }
 
 // The lexer encodes ACTION as a scored endpoint, not an additional combo.
@@ -92,7 +84,10 @@ function source(left,right){
 }
 
 export function createJudgment(pc,synth,doc){
-  const {notes,exHead,waveType,tailAir}=indexChart(pc);
+  const {notes,exHead,waveType}=indexChart(pc);
+  // Attached AIR replaces ground ticks in (endTick - endSt, endTick] in
+  // the lexer. Exclude any such imported rows from combo, score and gauge.
+  const judgments=arcadeJudgments(pc,notes);
   const chart=doc?.chart;
   const easy=easyDifficulty(chart?.diff??chart?.diffName??chart?.difficulty??pc.diff??pc.difficulty);
   const {frame,maxFrame}=createSensorStream(synth);
@@ -186,7 +181,7 @@ export function createJudgment(pc,synth,doc){
   // action rows in imported charts. They can shelter nearby body ticks only
   // on that same sustain, and never substitute for the action grade itself.
   const protections=new Map();
-  for(const j of pc.judgments){
+  for(const j of judgments){
     const p=notes.get(j.noteId)??j;
     if(isAction(j,p)){
       const a=impulse(j.ms,'action');
@@ -220,9 +215,6 @@ export function createJudgment(pc,synth,doc){
       const grace=protections.get(j.noteId)?.find(g=>g.from<=j.ms&&j.ms<=g.to);
       if(grace)return {...result,tier:0,reason:grace.reason};
     }
-    // Protect an early lift within the finite release window. An entirely
-    // unplayed ribbon cannot score its tail solely from an attached arrow.
-    if(!air&&result.tier>0&&result.tier<3&&tailAir(j,p))return {...result,tier:0,reason:'tail-air'};
     return result;
   }
 
@@ -235,7 +227,7 @@ export function createJudgment(pc,synth,doc){
     return {sensor:'slider',tier:0,reason:'avoided'};
   }
 
-  return summarize(pc.judgments.map(j=>{
+  return summarize(judgments.map(j=>{
     const p=notes.get(j.noteId)??j;
     let result;
     if(j.kind==='mine'||j.kind==='damage')result=mine(j);

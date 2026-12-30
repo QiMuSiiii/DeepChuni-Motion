@@ -2921,15 +2921,15 @@ test('HOLD and SLIDE ticks use only the last contact at or before the exact tick
   }
 });
 
-test('tail AIR protects only the overlapping end of the moving ribbon within 2 ms',()=>{
+test('a nearby unlinked AIR never upgrades a ground endpoint, even at the exact time and lane',()=>{
   for(const kind of ['hold','slide']){
     const p={id:0,kind,ms:500,endMs:1125,l:3,r:4};
     if(kind==='slide')p.nodes=[{ms:500,l:0,r:1},{ms:1125,l:3,r:4}];
-    for(const [time,l,tier] of [[-2,3,0],[2,4,0],[2.001,3,2],[0,5,2]]){
+    for(const [time,l] of [[-2,3],[2,4],[0,3],[0,5]]){
       const rows=[rowAt(kind,1100,{role:'tick'}),rowAt(kind,1125,{role:'tick'})];
       const notes=[p,{id:1,kind:'air',ms:1125+time,l,r:l}];
       const events=cabinet(rows,k=>({R:k===120?padsAt(3.5):{}}),{notes});
-      assert.deepEqual(events.map(e=>e.tier),[1,tier]);
+      assert.deepEqual(events.map(e=>e.tier),[1,2]);
       assert.equal(events[1].dtMs,-125);
       assert.equal(cabinet(rows,()=>({}),{notes})[1].tier,3);
     }

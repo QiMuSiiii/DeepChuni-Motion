@@ -6,7 +6,7 @@ import {clamp,mix,wristCurve,cosine} from './interp.mjs';
 import {sides,airborne,gestures,sustained,groundLong} from './schema.mjs';
 import {palmHolds} from './palm-hold.mjs';
 import {groundStacks} from './ground-stacks.mjs';
-import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
+import {airTailPlan,groundTailFlights,headDown,tailMotion} from './air-tails.mjs';
 import {relayContacts} from './relays.mjs';
 
 const floor=.30*IR.zScale;
@@ -47,22 +47,24 @@ const frame=t=>Math.round(t/dt);
 const laneStep=limits.x/(IR.pitch*HZ);
 const flickChainMs=250;
 const airLike=n=>airborne(n)||n.primitive==='CLOTH_AIR';
-function airWindow(n,segment=n){
+function airWindow(n,segment=n,earliest=-Infinity){
   const peak=n.airAction?.peakCm??IR.peak,{up,down}=flightFrames(peak);
   const start=frame(segment.startMs??n.ms),end=frame(segment.endMs);
   const motion=n.subPrimitive==='air_dip'?'dip':n.airAction?.motion??'raise';
   const dip=motion==='dip'||motion==='air_dip',lower=headDown(n);
   // A relay's incoming hand must already be airborne at the handoff.
-  const begin=dip||lower?start-down-up:start>frame(n.ms)?start-up:start;
-  const tail=lower?start-down:Math.max(end,start+up+2);
+  // Shift the whole DOWN arc when the parent still needs contact. Keep
+  // both flight durations intact, even for a one-step HOLD or SLIDE.
+  const begin=dip||lower?Math.max(earliest,start-down-up):start>frame(n.ms)?start-up:start;
+  const tail=lower?begin+up:Math.max(end,start+up+2);
   return {n,peak,up,down,start,end,motion,dip,lower,begin,tail,land:tail+down};
 }
-function clusterAir(notes,h,contacts){
+function clusterAir(notes,h,contacts,earliest){
   const items=[];
   for(const n of notes){
     if(!airLike(n)||isDip(n))continue;
     const parts=n.kind==='airhold'&&n.slideRelays.length?n.slideRelays:[n];
-    for(const part of parts)if(sides(part.hand).includes(h))items.push(airWindow(n,part));
+    for(const part of parts)if(sides(part.hand).includes(h))items.push(airWindow(n,part,earliest.get(n.parentId)));
   }
   items.sort((a,b)=>a.begin-b.begin||a.start-b.start);
   // A terminal DOWN timestamps the landing, not the start of the fall.
@@ -339,7 +341,7 @@ function planFlickTakeoffs(clusters,claims,tips,rawFlick){
     flight.flick=hit;
   }
 }
-function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick){
+function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,earliest){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
@@ -349,7 +351,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick)
   const exits=new Map();
   const suppressed=new Uint8Array(count);
   const direction=sign(h);
-  const contacts=new Map(),clusters=clusterAir(notes,h,contacts);
+  const contacts=new Map(),clusters=clusterAir(notes,h,contacts,earliest);
   const clustered=new Set(clusters.flatMap(c=>c.items.map(i=>i.n)));
   const flickPlans=planFlicks(h,notes,contacts);
   // Simultaneous same-hand palms share one span, grouped or not.
@@ -1216,7 +1218,8 @@ function retimeBlends(mask,at){
 }
 
 export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
-  const count=Math.ceil(doc.chart.durationMs/dt)+1;
+  const {earliest,throughMs}=groundTailFlights(pc,doc.notes);
+  const count=Math.ceil(Math.max(doc.chart.durationMs,throughMs)/dt)+1;
   const masks={L:new Float32Array(count),R:new Float32Array(count)};
   const mask=new Float32Array(count);
   const pure=mode==='annotations_only',original=mode==='solver_only';
@@ -1284,7 +1287,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     const other=h==='L'?'R':'L';
     // Don't duplicate a prefilled stroke still played by the raw opposite hand.
     const rawFlick=(n,k)=>!masks[other][k]&&!isEdited(n)&&solver.tracks?.[other]?.pads?.some(p=>p[k]?.j?.n?.id===n.noteId);
-    tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick);
+    tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick,earliest[h]);
   }
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}

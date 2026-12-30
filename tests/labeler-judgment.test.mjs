@@ -1,5 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {compileChart} from '../web/lexer.mjs';
+import {loadCatalog} from '../tools/labeler-server.mjs';
+import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {prefill} from '../labeler/core/prefill.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,primitives} from '../labeler/core/schema.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
@@ -155,6 +158,189 @@ for(const kind of ['hold','slide'])test(kind+' uses the last contact at the tick
   assert.deepEqual(dropped.events.map(j=>j.tier),[0,3,0]);
   assert.equal(dropped.final.combo,1);
 });
+const compile=(body,bpm=150,options)=>compileChart('bpm 0 '+bpm+'\nbeat 0 4/4\n'+body,options);
+const longHold='hold 96..384 3-4';
+const movingSlide='slide 96 1-2 -> 384 5-6';
+const sharpSlide='slide 96 1-2 -> 216 5-6 -> 336 3-4 -> 360 4-5 -> 384 5-6';
+const bodyTicks=(rows,id=0)=>rows.filter(j=>j.noteId===id&&j.role==='tick').map(j=>j.tick);
+
+// Independent pad and curtain traces isolate the release boundary from
+// motion planning. Follow the moving ribbon only up to the last contact.
+function playTail(pc,lastMs){
+  const p=pc.notes[0],start=Math.round(p.ms/dt),stop=Math.round(lastMs/dt),end=Math.round(p.endMs/dt);
+  const down=pc.notes.some(a=>a.airDir==='down');
+  return createJudgment(pc,{evalPoseAt(ms){
+    const k=Math.round(ms/dt),[l,r]=spanAt(p,ms);
+    const irMask=Number(down?k>=end-9&&k<end:k>=end);
+    return {L:hand(k>=start&&k<=stop?[(l+r)/2]:[]),R:{irMask}};
+  }});
+}
+
+for(const [ground,expected] of [
+  [longHold,[144,192,240,288,336]],
+  [movingSlide,[144,192,240,288,336]],
+  [sharpSlide,[144,192,216,264,312,336]]
+])for(const dir of ['up','down'])test(ground+' + AIR '+dir+' permits release at the last surviving tick or 50 ms earlier',()=>{
+  const pc=compile(ground+'\n  air '+dir);
+  assert.deepEqual(bodyTicks(pc.judgments),expected);
+  assert.equal(pc.notes[1].parentId,0);
+  const last=pc.tickToMs(336);
+  for(const age of [0,50]){
+    const r=playTail(pc,last-age);
+    assert.deepEqual(bodyTicks(r.events),expected);
+    assert.equal(r.events.at(-2).dtMs,age?-age:0);
+    assert.equal(r.events.at(-1).variant,dir==='down'?'airDown':'airUp');
+    assert.deepEqual(r.final.counts,[expected.length+2,0,0,0]);
+    assert.equal(r.final.score,1010000);
+  }
+  // The AIR never upgrades a weak contact on the surviving boundary.
+  for(const [age,tier] of [[75,1],[125,2],[175,3]]){
+    const r=playTail(pc,last-age);
+    assert.equal(r.events.at(-2).tier,tier);
+    assert.equal(r.events.at(-1).tier,0);
+  }
+});
+
+test('one-step and shorter HOLD/SLIDE + AIR score exactly like TAP + AIR',()=>{
+  for(const length of [12,48])for(const ground of [
+    'hold 96..'+(96+length)+' 3-4','slide 96 3-4 -> '+(96+length)+' 4-5'
+  ]){
+    const pc=compile(ground+'\n  air up');
+    assert.deepEqual(pc.judgments.map(j=>j.role),['head','wave']);
+    assert.deepEqual([pc.combo.tap,pc.combo.hold,pc.combo.slide,pc.combo.air],[1,0,0,1]);
+    const r=playTail(pc,pc.notes[0].ms);
+    assert.deepEqual(r.final.counts,[2,0,0,0]);
+    assert.equal(r.at(pc.notes[0].ms).gauge,6000);
+  }
+});
+
+for(const ground of [longHold,movingSlide])test(ground+' keeps its end without a child, and an AIR alone cannot play its body',()=>{
+  const bare=compile(ground),attached=compile(ground+'\n  air up');
+  const unrelated=compile(ground+'\ntap 384 '+(ground===longHold?'3-4':'5-6')+'\n  air up');
+  assert.equal(unrelated.notes.at(-1).parentId,1);
+  for(const pc of [bare,unrelated])for(const [age,tier] of [[50,0],[75,1],[100,1],[125,2],[150,2],[175,3]]){
+    const r=playTail(pc,pc.notes[0].endMs-age);
+    const tail=r.events.findLast(j=>j.noteId===0);
+    assert.equal(tail.tick,384);
+    assert.equal(tail.tier,tier);
+    if(pc===unrelated)assert.equal(r.events.at(-1).tier,0);
+  }
+  const missed=playTail(attached,-Infinity);
+  assert.deepEqual(missed.events.map(j=>j.tier),[3,3,3,3,3,3,0]);
+});
+
+const silent={evalPoseAt:()=>({})};
+test('imported ground ticks use the step just before the tail, including sharp relays and serialized BPM changes',()=>{
+  for(const [bpm,step] of [[119,24],[120,48],[239.9,48],[240,96]])for(const ground of [longHold,sharpSlide]){
+    for(const child of ['air up','airhold -> 576','airslide h4 -> 576 2-4 h5']){
+      const pc=compile('bpm 383 '+bpm+'\nbpm 384 '+(step===48?90:150)+'\n'+ground+'\n  '+child);
+      const cutoff=384-step;
+      // Include a tick exactly on the boundary even if this segment's
+      // usual grid would skip it. The filter must keep it and every AIR row.
+      const ticks=[cutoff-1,cutoff,cutoff+1,383,384];
+      const extra=ticks.map(tick=>({...pc.judgments[1],tick,ms:pc.tickToMs(tick)}));
+      const judgments=[pc.judgments[0],...extra,...pc.judgments.filter(j=>j.noteId===1)];
+      const imported={notes:pc.notes,judgments,bpms:pc.bpms,bpmAt:pc.bpmAt};
+      for(const input of [imported,JSON.parse(JSON.stringify(imported))]){
+        const before=structuredClone(input.judgments);
+        const r=createJudgment(input,silent);
+        assert.deepEqual(bodyTicks(r.events),[cutoff-1,cutoff]);
+        assert.deepEqual(r.events.filter(j=>j.noteId===1).map(j=>j.tick),
+          pc.judgments.filter(j=>j.noteId===1).map(j=>j.tick));
+        assert.equal(r.final.counts[3],judgments.length-3);
+        assert.deepEqual(input.judgments,before);
+      }
+    }
+  }
+});
+
+test('a fixed combo BPM keeps the compiled grid even when the playback BPM has a longer step',()=>{
+  for(const ground of [longHold,sharpSlide]){
+    const pc=compile(ground+'\n  air up',240,{comboBpmOverride:90});
+    const expected=bodyTicks(pc.judgments);
+    assert.equal(expected.at(-1),360);
+    assert.deepEqual(bodyTicks(createJudgment(pc,silent).events),expected);
+    const extra=[361,384].map(tick=>({...pc.judgments[1],tick,ms:pc.tickToMs(tick)}));
+    const imported={...pc,comboBpmOverride:90,judgments:[...pc.judgments.slice(0,-1),...extra,pc.judgments.at(-1)]};
+    assert.deepEqual(bodyTicks(createJudgment(imported,silent).events),expected);
+  }
+});
+
+test('timestamp-only rows use the chart timeline across the final BPM change',()=>{
+  const pc=compile('bpm 360 240\n'+longHold+'\n  air up');
+  const judgments=[288,289,336,384].map(tick=>event(pc.tickToMs(tick),'hold',0,'tick'));
+  const r=createJudgment({...pc,judgments},silent);
+  assert.deepEqual(r.events.map(j=>j.ms),[pc.tickToMs(288)]);
+});
+
+test('unfiltered short ribbons lose all body rows, regardless of whether AIR is played',()=>{
+  for(const ground of ['hold 96..144 3-4','slide 96 3-4 -> 120 4-5 -> 144 5-6']){
+    const pc=compile(ground+'\n  air down'),bare=compile(ground);
+    const imported={...pc,judgments:[...bare.judgments,pc.judgments.at(-1)]};
+    assert.deepEqual(createJudgment(imported,silent).events.map(j=>j.role),['head','wave']);
+    assert.deepEqual(playTail(imported,pc.notes[0].ms).final.counts,[2,0,0,0]);
+    // A non-tail child or a different type cannot erase the ground rows.
+    for(const edit of [{tick:96},{kind:'airaction'},{parentId:null}]){
+      const notes=[pc.notes[0],{...pc.notes[1],...edit}];
+      assert.deepEqual(bodyTicks(createJudgment({...imported,notes},silent).events),bodyTicks(bare.judgments));
+    }
+  }
+});
+
+test('same-hand tail flights keep the last required pad contact and cross IR even at chart end',async()=>{
+  for(const [ground,child,bpm] of [
+    [longHold,'air up',150],[sharpSlide,'air up',150],
+    [longHold,'air down',239.9],[sharpSlide,'air down',239.9],['hold 96..108 3-4','air down',150],
+    [longHold,'airhold -> 576',150],[movingSlide,'airslide h4 -> 396 5-6 h4',150]
+  ]){
+    const m=await prefill({chartText:'bpm 0 '+bpm+'\nbeat 0 4/4\n'+ground+'\n  '+child});
+    for(const n of m.doc.notes)Object.assign(n,{hand:'L',fingers:['L2','L3'],slideRelays:[],verified:true});
+    for(const mode of ['annotations_only','hybrid']){
+      const t=synth(m,mode),r=createJudgment(m.pc,t,m.doc);
+      const wave=r.events.find(j=>j.role==='wave'),lastPad=r.events.findLast(j=>j.noteId===0);
+      assert.deepEqual(r.final.counts,[m.pc.totalCombo,0,0,0],ground+' '+child+' '+mode);
+      assert.ok(wave.enterMask||wave.leaveMask);
+      assert.ok(t.evalPoseAt(lastPad.q*dt).L.contact);
+      assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t),[]);
+    }
+  }
+});
+
+for(const [key,expected] of [
+  ['3-2',{total:1051,tap:599,hold:172,slide:268,air:12,flick:0}],
+  ['710-3',{total:1832,tap:916,hold:119,slide:329,air:390,flick:78}]
+])test(key+' retains the official combo and category counts in both lexer and replay',async()=>{
+  const {parsed:{pc}}=await loadCatalog(key);
+  const before=structuredClone(pc.judgments);
+  const {events}=createJudgment(pc,silent);
+  assert.equal(pc.totalCombo,expected.total);
+  assert.deepEqual(pc.judgments,before);
+  assert.deepEqual(events.map(j=>j.id),before.map(j=>j.id));
+  const counts={total:events.length,tap:0,hold:0,slide:0,air:0,flick:0};
+  for(const j of events){
+    const category=j.kind.startsWith('air')?'air':j.kind==='flick'?'flick':j.role==='head'?'tap':j.kind;
+    counts[category]++;
+  }
+  assert.deepEqual(counts,expected);
+  for(const k of Object.keys(expected))assert.equal(pc.combo[k],expected[k],k);
+  if(key==='710-3'){
+    const parents=new Set(pc.notes.filter(a=>a.kind.startsWith('air')).map(a=>a.parentId));
+    const tails=pc.notes.filter(p=>['hold','slide'].includes(p.kind)&&parents.has(p.id));
+    assert.equal(tails.length,47);
+    assert.equal(tails.filter(p=>!bodyTicks(events,p.id).length).length,10);
+    for(const p of tails)assert.ok(bodyTicks(events,p.id).every(tick=>tick<=p.endTick-48));
+    for(const [id,last] of [[237,8976],[283,10512],[285,undefined],[294,10992]]){
+      assert.ok(parents.has(id));
+      assert.equal(bodyTicks(events,id).at(-1),last);
+    }
+    // These HOLDs share time and lanes with AIRs attached to other notes.
+    for(const id of [974,975]){
+      assert.ok(!parents.has(id));
+      assert.equal(bodyTicks(events,id).at(-1),pc.notes[id].endTick);
+    }
+  }
+});
+
 test('AIR waves, sustained IR breaks, actions and crush use height, not ground touches',()=>{
   for(const kind of ['air','airhold','airslide','airaction','crush']){
     const rows=[event(1000,kind,0,kind==='crush'?'particle':'wave')];
