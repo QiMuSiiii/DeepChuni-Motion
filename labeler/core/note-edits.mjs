@@ -1,14 +1,16 @@
-import {sides,sortFingers} from './schema.mjs';
+import {sides,sortFingers,verified} from './schema.mjs';
 
 // Geometry is immutable, but undo replaces label objects. Keep event indices,
 // resolving chart note IDs separately (mines can leave gaps in those IDs).
-export function airHandLinks(notes){
+export function airHandLinks(notes,{includeSameTimeHolds=false}={}){
   const parents=new Map(),links=new Map();
   for(const n of notes)if(['tap','flick','hold','slide'].includes(n.kind))parents.set(n.noteId,n.eventIndex);
   for(const n of notes){
-    if(n.kind!=='air'||n.parentId==null)continue;
+    // Only ground parents participate. AIR-HOLD -> AIR-HOLD is a mid-air
+    // handoff. Gold also links simultaneous hold heads, never a later relay.
     const i=parents.get(n.parentId);
-    if(i==null)continue;
+    if(i==null||n.parentId==null)continue;
+    if(n.kind!=='air'&&!(includeSameTimeHolds&&n.kind==='airhold'&&n.ms===notes[i].ms))continue;
     const group=links.get(i)??[i];
     group.push(n.eventIndex);
     links.set(i,group);links.set(n.eventIndex,group);
@@ -39,6 +41,9 @@ export function normalizeAirHands(notes,links=airHandLinks(notes),record){
     if((hand==='L'||hand==='R')&&notes[i].hand!==hand){
       record?.(i);
       setHand(notes[i],hand);
+      // Hand repair must not rewrite a segment's own technique.
+      const first=notes[i].slideRelays?.[0];
+      if(first)Object.assign(first,{hand,fingers:[...notes[i].fingers]});
       changed++;
     }
   }
@@ -57,6 +62,31 @@ export function restoreNotes(s,snapshot,inverse){
     inverse.ids.push(i);
     inverse.notes.push(structuredClone(notes[i]));
   });
+}
+
+export function mark(n){
+  Object.assign(n,{verified:true,source:'human_edited',ambiguous:false});
+}
+
+export function verificationTarget(s,measure,shortcut=false){
+  const selection=s.selected.size>1||s.selected.size===1&&(shortcut||!!s.rangeSelected);
+  const ids=selection?[...s.selected]:s.doc.notes.filter(n=>n.measureIndex===measure).map(n=>n.eventIndex);
+  const count=ids.filter(i=>verified(s.doc.notes[i])).length;
+  return {ids,count,selection};
+}
+
+// A review changes no gestures, relay segments, solver baseline or provenance.
+export function reviewNotes(s,api,ids,value){
+  value??=!ids.every(i=>verified(s.doc.notes[i]));
+  const changed=ids.filter(i=>verified(s.doc.notes[i])!==value);
+  if(!changed.length)return;
+  const before=api.snapshot(changed);
+  for(const i of changed){
+    const n=s.doc.notes[i];
+    n.verified=value;
+    if(value)n.ambiguous=false;
+  }
+  api.commit(before);
 }
 
 // A brush stroke can visit a linked note again as a direct target. Snapshot

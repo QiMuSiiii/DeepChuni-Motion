@@ -16,6 +16,7 @@
   <select id="mode" aria-label="求解视野"><option value="full">Full</option><option value="lookahead">650ms</option></select>
   <button id="reload" title="重新生成预填，清除当前工作台上的编辑">载入 / 预填</button>
   <div class="summary"><span id="count">已核验 —</span><progress id="done" max="1" value="0"></progress></div>
+  <small id="reviewCounts"></small>
   <button id="totals" title="显示物理诊断"></button>
   <select id="preview" aria-label="预览模式"><option value="hybrid">混合预览</option><option value="annotations_only">纯标注</option><option value="solver_only">原求解器</option></select>
   <button id="undo" title="撤销 Ctrl+Z">↶</button><button id="redo" title="重做 Ctrl+Y">↷</button>
@@ -27,7 +28,8 @@
   <div class="left">
     <section class="chart">
       <div class="bar">
-        <strong id="song">正在读取谱面…</strong><span id="measure"></span><span class="grow"></span>
+        <strong id="song">正在读取谱面…</strong><span id="measure"></span>
+        <button id="review" disabled>核验本小节</button><span class="grow"></span>
         <label title="预填、载入和开启时，附属 AIR 跟随单手 Tap、Flick、Hold 或 Slide。编辑任一方的左右手时同步整组。双手地键和 AIR-HOLD 保持独立。"><input type="checkbox" id="tapAirSameHand" checked>Tap 与 Air 同手</label>
         <button id="brush" aria-pressed="false" title="C 取样并开启格式刷，按住 Ctrl 点击或拖动刷标">格式刷 C</button>
         <div class="seg" role="group" aria-label="谱面视图">

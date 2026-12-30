@@ -679,7 +679,7 @@ export function chartCanvas(el,s,api){
       }
       if(e.shiftKey&&s.selected.size){
         const a=s.selected.has(anchor)?anchor:[...s.selected][0];
-        api.select(Array.from({length:Math.abs(i-a)+1},(_,j)=>Math.min(a,i)+j));
+        api.select(Array.from({length:Math.abs(i-a)+1},(_,j)=>Math.min(a,i)+j),true);
       }else{
         anchor=i;
         const set=new Set(e.ctrlKey?s.selected:[]);
@@ -732,15 +732,15 @@ export function chartCanvas(el,s,api){
     if(d.box){
       const {x,y,u,v,keep}=d;
       if(stage()){
-        const ids=selectInMarquee3D(scene,d);anchor=ids[0]??null;api.select(ids);
+        const ids=selectInMarquee3D(scene,d);anchor=ids[0]??null;api.select(ids,true);
       }else if(multi()){
         const pt=L.pointToTime(x,y);
         if(Math.hypot(u-x,v-y)<3&&pt.inGutter&&pt.inColumnY){api.seek(pt.ms);return}
         const ids=selectInMarquee(s.doc.notes,shapes,L,d);
-        anchor=ids[0]??null;api.select(ids);
+        anchor=ids[0]??null;api.select(ids,true);
       }else{
         const ids=shapes.filter(q=>q.r>=Math.min(x,u)&&q.x<=Math.max(x,u)&&q.top+15>=Math.min(y,v)&&q.top<=Math.max(y,v)).map(q=>q.n.eventIndex);
-        anchor=ids[0]??null;api.select([...keep,...ids]);
+        anchor=ids[0]??null;api.select([...keep,...ids],true);
       }
     }else if(d.moved)api.commit(d.before);
     draw();

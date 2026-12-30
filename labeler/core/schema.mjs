@@ -12,7 +12,9 @@ export const crosses = ['none','L_over_R','R_over_L','auto'];
 export const digits = hands.slice(0,2).flatMap(h=>[1,2,3,4,5].map(i=>h+i));
 export const sides = h=>h==='BOTH'?['L','R']:[h];
 export const sortFingers = a=>digits.filter(f=>a.includes(f));
-export const verified = n=>n.verified===true && !n.ambiguous;
+// Old projects may omit the flag. Explicit false always wins, even after editing.
+export const verified = n=>!n.ambiguous && (n.verified===undefined
+  ? n.source==='human_edited'||n.source==='human_confirmed' : n.verified===true);
 export const sustained = n=>['hold','slide','airhold','airslide'].includes(n.kind) && n.endMs>n.ms;
 export const airborne = n=>['air','airhold','airslide','airaction','crush'].includes(n.kind);
 export const groundLong = n=>sustained(n)&&(n.kind==='hold'||n.kind==='slide');
@@ -43,9 +45,10 @@ export function statistics(doc,issues) {
   let verifiedCount=0,humanEditedCount=0,humanConfirmedCount=0,ambiguousCount=0;
   for(const n of doc.notes){
     if(n.ambiguous)ambiguousCount++;
+    if(n.source==='human_edited')humanEditedCount++;
     if(!verified(n))continue;
     verifiedCount++;
-    if(n.source==='human_edited')humanEditedCount++;else humanConfirmedCount++;
+    if(n.source!=='human_edited')humanConfirmedCount++;
   }
   const totalNotes=doc.notes.length;
   return {totalNotes,verifiedCount,humanEditedCount,humanConfirmedCount,
@@ -97,6 +100,7 @@ export function validateLabelDocument(doc,expected){
   check(Array.isArray(doc.notes)&&doc.notes.length>0&&doc.notes.length===c.activeNoteCount&&
     (!expected?.notes||expected.notes.length===doc.notes.length),'音符数量不匹配');
   doc.notes.forEach((n,i)=>{
+    if(n.verified===undefined)n.verified=verified(n);
     const ref=expected?.notes?.[i];
     check(n.eventIndex===i&&Number.isFinite(n.ms)&&Number.isFinite(n.endMs)&&n.endMs>=n.ms&&
       (!ref||labelKeys.every(k=>ref[k]===n[k])),'音符几何或索引不匹配 #'+i);
@@ -155,7 +159,7 @@ export function exportJSONL(doc,timeline,{verifiedOnly=false}={}){
     const row=n.row==='auto'?Number(pose[h].fingers[+finger[1]-1].tip.deckV>=.5):rows.indexOf(n.row);
     const parity=n.crossIntent==='auto'?(pose.wristCrossed?(pose.L.palmHeightCm>=pose.R.palmHeightCm?1:2):0):crosses.indexOf(n.crossIntent);
     push('note_label',{event_index:n.eventIndex,note_id:n.noteId,ms:n.ms,end_ms:n.endMs,kind:n.kind,is_ex:n.isEx,l:n.l,r:n.r,
-      train_mask:+ok,verified:n.verified,source:n.source,ambiguous:n.ambiguous,
+      train_mask:+ok,verified:ok,source:n.source,ambiguous:n.ambiguous,
       hand:ok?n.hand:null,hand_id:ok?hands.indexOf(n.hand):-100,primitive:ok?n.primitive:null,primitive_id:ok?primitives.indexOf(n.primitive):-100,
       sub_primitive:ok?n.subPrimitive:null,fingers:ok?n.fingers:[],finger_mask_10:digits.map(f=>+(ok&&n.fingers.includes(f))),
       primary_finger_id:ok?+finger[1]-1:-100,row:ok?n.row:null,row_id:ok?row:-100,contact_x:ok?n.contactX:null,

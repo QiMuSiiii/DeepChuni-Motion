@@ -29,6 +29,8 @@ export function progressPanel(s,api){
     if(!s.doc)return;
     const t=s.doc.stats;
     $('count').textContent='已核验 '+t.verifiedCount+' / '+t.totalNotes+'  ('+(100*t.verifiedRatio).toFixed(1)+'%)';
+    $('reviewCounts').textContent=$('count').title='手改 '+t.humanEditedCount+' · 已核验预填 '+t.humanConfirmedCount+
+      ' · 待核验预填 '+(t.totalNotes-t.humanEditedCount-t.humanConfirmedCount);
     $('done').value=t.verifiedRatio;
     $('totals').innerHTML='<span class="error">错 '+t.errorCount+'</span>　<span class="warn">警 '+t.warnCount+'</span>';
     $('problems').textContent='问题提示 '+t.errorCount+' / '+t.warnCount;

@@ -3,7 +3,7 @@ import {airDefaults} from '../core/prefill.mjs';
 import {sameStack} from '../core/ground-stacks.mjs';
 import {tailMotion} from '../core/air-tails.mjs';
 import {moveRelay,relayCandidates,takeOver,takeoverNotes} from '../core/relays.mjs';
-import {setHand} from '../core/note-edits.mjs';
+import {setHand,reviewNotes} from '../core/note-edits.mjs';
 export {setHand,syncFirst} from '../core/note-edits.mjs';
 
 export function flip(n){
@@ -71,13 +71,13 @@ export function command(s,api,key,shift=false){
       n.holdBodyPosture=wide?'wide_palm':'palm';
     },true,targets.map(n=>n.eventIndex));
   }
-  const all=list.every(verified),amb=list.every(n=>n.ambiguous),group=shift?null:'g_'+crypto.randomUUID();
+  if(key==='v')return reviewNotes(s,api,[...s.selected]);
+  const amb=list.every(n=>n.ambiguous),group=shift?null:'g_'+crypto.randomUUID();
   api.edit(n=>{
     if(key==='reset'){
       for(const k of fields)n[k]=structuredClone(n.solverBaseline[k]??(k==='slideRelays'?[]:null));
       Object.assign(n,{verified:false,ambiguous:false,source:'solver_prefill',comment:''});delete n.primaryFinger;
-    }else if(key==='v')api.confirmNote(n,!all);
-    else if(key==='m'){n.ambiguous=!amb;if(n.ambiguous)n.verified=false}
+    }else if(key==='m'){n.ambiguous=!amb;if(n.ambiguous)n.verified=false}
     else if(key==='g')n.gestureGroupId=group;
     else if(key==='x')flip(n);
     else if(['q','w','b'].includes(key)){
@@ -98,7 +98,7 @@ export function command(s,api,key,shift=false){
         Object.assign(a,{primitive:n.primitive,subPrimitive:n.subPrimitive,fingers:temp.fingers});
       }
     }
-  },!['v','m','reset'].includes(key),undefined,{assignHand:['q','w','reset'].includes(key)});
+  },!['m','reset'].includes(key),undefined,{assignHand:['q','w','reset'].includes(key)});
 }
 function node(tag,parent,text,cls){
   const n=document.createElement(tag);if(cls)n.className=cls;
@@ -211,6 +211,9 @@ export function inspector(el,s,api){
       n.kind.toUpperCase()+'  #'+n.eventIndex+'  ·  '+n.ms.toFixed(1)+' ms  ·  M'+(n.measureIndex+1),'grow');
     title.title=title.textContent;
     if(!n){node('small',el,'单击选中，Ctrl 加减选，Shift 连选，拖动空白处框选。按 N 定位下个未核验音符。');return}
+    const origin=n.source==='human_edited'?'手改':'预填';
+    node('small',r,list.length>1?'已核验 '+list.filter(verified).length+'/'+list.length:
+      origin+' · '+(n.ambiguous?'？模糊':verified(n)?'✓ 已核验':'待核验'));
     if(list.length===1){
       const stack=s.doc.notes.filter(o=>sameStack(n,o));
       if(stack.length>1){
@@ -224,7 +227,6 @@ export function inspector(el,s,api){
     }
     const same=k=>list.every(a=>JSON.stringify(a[k])===JSON.stringify(n[k]));
     if(!['hand','subPrimitive','row','fingers','crossIntent','contactX'].every(same))node('span',r,'混合','mixed');
-    node('small',r,n.ambiguous?'？模糊':verified(n)?'✓ 已核验':'待核验');
     r=row('手别');
     for(const [h,k,t] of [['L','q','L 左手 Q'],['R','w','R 右手 W'],['BOTH','b','双手 B']])
       button(r,t,()=>run(k),same('hand')&&n.hand===h,h);
@@ -288,7 +290,7 @@ export function inspector(el,s,api){
       node('small',r,'峰 cm');input(r,'峰值',a.peakCm,v=>change('peakCm',v??17.25),0,40);
       node('small',r,'目标 X');input(r,'自动',a.targetX,v=>change('targetX',v),0,16);
     }
-    r=row();button(r,list.every(verified)?'取消核验 V':'✓ 已核验 V',()=>run('v'),list.every(verified));
+    r=row();button(r,list.every(verified)?'取消核验 V':'核验 V',()=>run('v'),list.every(verified));
     button(r,'? 模糊跳过 M',()=>run('m'),list.every(a=>a.ambiguous));button(r,'重置为预填',()=>run('reset'));
     r=row();input(r,'备注',same('comment')?n.comment:'',v=>api.edit(a=>a.comment=v));
     const b=n.solverBaseline;node('small',r,'预填 '+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));

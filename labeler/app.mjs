@@ -13,7 +13,7 @@ import {chartCanvas,copyPreset,presetStroke} from './ui/chart-canvas.mjs';
 import {wristCanvas} from './ui/wrist-canvas.mjs';
 import {handPreview} from './ui/hand-preview.mjs';
 import {inspector,command} from './ui/inspector.mjs';
-import {normalizeAirHands,noteTransaction,restoreNotes} from './core/note-edits.mjs';
+import {mark,reviewNotes,verificationTarget,normalizeAirHands,noteTransaction,restoreNotes} from './core/note-edits.mjs';
 import {progressPanel,timecode} from './ui/progress-panel.mjs';
 
 import {isEditingText,loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
@@ -46,7 +46,7 @@ function previewStroke(){
     inspect();draw();
   });
 }
-const api={rate:()=>parseFloat($('rate').value),previewStroke,select,seek,draw,edit,commit,snapshot,mark,confirmNote,split,verifyRange,pause,gotoIssue,
+const api={rate:()=>parseFloat($('rate').value),previewStroke,select,seek,draw,edit,commit,snapshot,mark,split,verifyRange,pause,gotoIssue,
   inspect:()=>inspect(),remove:()=>wrist.remove(),editAnchors:fn=>{if(!s.doc)return;const before=snapshot([]);fn();commit(before)}};
 const chart=chartCanvas($('chart'),s,api),wrist=wristCanvas($('wrist'),s,api);
 const hands=handPreview($('hands'),s),inspect=inspector($('inspector'),s,api),panel=progressPanel(s,api);
@@ -66,7 +66,19 @@ function draw(){
   $('judgment').title='最高连击 '+live.maxCombo+' · 全谱 '+s.judgment.final.score+' 分';
   chart.draw();wrist.draw();hands();
   $('clock').textContent=timecode(s.now);$('seek').value=s.now;
-  $('measure').textContent='M'+(measure()+1);
+  updateReview();
+}
+let reviewCache;
+function updateReview(){
+  const m=measure();
+  if(reviewCache?.m===m&&reviewCache.revision===revision&&reviewCache.selected===s.selected)return;
+  reviewCache={m,revision,selected:s.selected};
+  const {ids,count,selection}=verificationTarget(s,m);
+  const button=$('review'),scope=selection?'选区':'本小节';
+  $('measure').textContent='M'+(m+1)+(selection?' · 选区':'')+' ✓ '+count+'/'+ids.length;
+  button.textContent=(ids.length&&count===ids.length?'取消核验':'核验')+scope;
+  button.disabled=!ids.length;
+  button.title='切换'+scope+'核验 · V 切换所选音符，无选择时切换本小节 · Shift+V 核验本小节';
 }
 function measure(){return s.pc.tickToMeasure(s.pc.msToTick(s.now)).measureIndex}
 function state(){
@@ -86,7 +98,7 @@ function rebuild(){
   state();inspect();panel.render();draw();
 }
 function snapshot(ids=[...s.selected]){
-  return {ids,revision,selected:[...s.selected],notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
+  return {ids,revision,selected:[...s.selected],rangeSelected:s.rangeSelected,notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
 }
 function commit(before){
   cancelAnimationFrame(strokeFrame);strokeFrame=null;
@@ -98,25 +110,23 @@ function restore(from,to){
   const a=from.pop(),inverse=snapshot([...a.ids]);to.push(inverse);
   let repaired=0;
   if(a.wrist)s.doc.wristAnchors=a.wrist;
-  else{repaired=restoreNotes(s,a,inverse);s.selected=new Set(a.selected)}
+  else{repaired=restoreNotes(s,a,inverse);s.selected=new Set(a.selected);s.rangeSelected=a.rangeSelected}
   s.anchor=a.anchor;revision=repaired?++serial:a.revision;rebuild();
 }
-function mark(n){Object.assign(n,{verified:true,source:'human_edited',ambiguous:false})}
-function confirmNote(n,value=true){
-  n.verified=value;n.ambiguous=false;
-  if(n.source!=='human_edited')n.source=value?'human_confirmed':'solver_prefill';
+function toggleReview(shortcut=false){
+  reviewNotes(s,api,verificationTarget(s,measure(),shortcut).ids);
 }
 function edit(...args){
   const tx=noteTransaction(s,api);
   tx.apply(...args);
   tx.finish();
 }
-function select(ids){
-  s.selected=new Set(ids);s.anchor=null;$('inspector').scrollTop=0;inspect();chart.draw();
+function select(ids,rangeSelected=false){
+  s.rangeSelected=rangeSelected;s.selected=new Set(ids);updateReview();s.anchor=null;$('inspector').scrollTop=0;inspect();chart.draw();
 }
 function verifyRange(start,end){
   const ids=s.doc.notes.filter(n=>n.measureIndex>=start&&n.measureIndex<=end).map(n=>n.eventIndex);
-  edit(n=>confirmNote(n),false,ids);
+  reviewNotes(s,api,ids,true);
 }
 function split(ms){
   const cuts=new Map();
@@ -168,7 +178,7 @@ function step(type,back=false){
     const start=i!=null&&Math.abs(list[i].ms-s.now)<1?i:back?list.findLastIndex(n=>n.ms<s.now)+1:list.findLastIndex(n=>n.ms<s.now);
     for(let j=1;j<=list.length;j++){
       const n=list[(start+(back?-j:j)+list.length*2)%list.length];
-      if(!n.verified&&!n.ambiguous){seek(n.ms);select([n.eventIndex]);return}
+      if(!verified(n)&&!n.ambiguous){seek(n.ms);select([n.eventIndex]);return}
     }
     return toast('没有待核验音符');
   }
@@ -190,6 +200,7 @@ $('tapAirSameHand').onchange=e=>{
     revision=++serial;rebuild();
   }
 };
+bind('review',()=>toggleReview());
 bind('undo',()=>restore(undo,redo));bind('redo',()=>restore(redo,undo));
 const left=document.querySelector('.left'),root=document.documentElement;
 const asideLimit=()=>Math.min(500,Math.floor(innerWidth*.42));
@@ -298,7 +309,7 @@ async function openChart(spec){
     const data=await prefill(source,mode,view);
     const labels=spec.jsonl||doc;
     const repaired=labels&&loadLabelDocument(data,labels,view);
-    Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),anchor:null,issues:[],
+    Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),rangeSelected:false,anchor:null,issues:[],
       index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
     chart.onChartChanged();
     undo.length=redo.length=0;revision=++serial;
@@ -407,7 +418,7 @@ for(const [keys,desc] of [
   ['1–5 · Shift+1–5','拇、食、中、无名、小指，按 Shift 增删'],['U D','切换上排、下排，再按恢复自动'],
   ['G / ⇧G · H','合并或解散动作组，在长条悬停处或播放头切分换手'],
   ['K · 双击 · Delete','添加、定位添加、删除腕轨锚点，拖动时 Shift 锁时间、Alt 锁数值'],
-  ['V / ⇧V · M','切换核验 / 核验当前小节，模糊跳过'],['Alt+Backspace','恢复求解器预填'],
+  ['V / ⇧V · M','切换所选核验（无选择时为本小节）/ 核验本小节，模糊跳过'],['Alt+Backspace','恢复求解器预填'],
   ['Ctrl+Z · Ctrl+Y / ⇧Ctrl+Z','撤销 / 重做'],['Ctrl+S · ?','保存工程 / 快捷键帮助']
 ]){
   const k=document.createElement('kbd'),d=document.createElement('span');k.textContent=keys;d.textContent=desc;$('keys').append(k,d);
@@ -420,7 +431,7 @@ document.addEventListener('keydown',e=>{
   const key=e.key.toLowerCase(),shift=e.shiftKey;
   const run=k=>command(s,api,k,shift);
   let action;
-  if(e.ctrlKey||e.metaKey)action=({c:copy,v:paste,s:()=>save().catch(report),a:()=>select(chart.visible()),
+  if(e.ctrlKey||e.metaKey)action=({c:copy,v:paste,s:()=>save().catch(report),a:()=>select(chart.visible(),true),
     z:()=>shift?restore(redo,undo):restore(undo,redo),y:()=>restore(redo,undo)})[key];
   else if(e.altKey)action=key==='backspace'?()=>run('reset'):null;
   else if(/^Digit[1-5]$/.test(e.code))action=()=>run(e.code.at(-1));
@@ -429,7 +440,7 @@ document.addEventListener('keydown',e=>{
     c:()=>{if(!e.repeat)toggleBrush()},' ':play,arrowleft:()=>seek(s.now-(shift?50:dt)),arrowright:()=>seek(s.now+(shift?50:dt)),
     arrowup:()=>step('group',true),arrowdown:()=>step('group'),'[':()=>step('group',true),']':()=>step('group'),
     n:()=>step('note',shift),e:()=>step('issue',shift),escape:()=>{select([]);$('context').hidden=true},
-    h:()=>split(chart.splitTime()),k:wrist.add,delete:()=>wrist.remove(),v:()=>shift?verifyRange(measure(),measure()):run('v')
+    h:()=>split(chart.splitTime()),k:wrist.add,delete:()=>wrist.remove(),v:()=>{if(!e.repeat)shift?verifyRange(measure(),measure()):toggleReview(true)}
   })[key];
   if(action){e.preventDefault();action()}
 });

@@ -67,7 +67,7 @@ export async function parseRaw(data){
     lv:fields.get('lv_'+diff)??'',artist:fields.get('artist')??'',weOrigin:+fields.get('we_origin')||null,
     base:Number(fields.get('base_'+diff))||null,chartTextSha256,geometrySha256,count:notes.length,durationMs,sourceKind:data.sourceKind==='studio'?'studio':'raw'};
 }
-async function verify(doc,key){
+export async function verify(doc,key){
   if(!doc?.chart||doc.chart.chartKey!==key)fail('文件名与 chartKey 不一致');
   let input,parsed;
   if(tracks.has(key)){
