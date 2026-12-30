@@ -13,7 +13,9 @@ import {noteTransaction} from '../labeler/core/note-edits.mjs';
 import {validateLabelDocument,exportJSONL,importJSONL,splitRelay,segment,primitives,sections} from '../labeler/core/schema.mjs';
 import {wristCurve,pchip} from '../labeler/core/interp.mjs';
 import {createPoseSynth,deckHeightCm} from '../labeler/core/pose-synth.mjs';
-import {createJudgment} from '../labeler/core/judgment.mjs';
+import {createJudgment,timingTier} from '../labeler/core/judgment.mjs';
+import {tierFor,windows} from '../labeler/core/arcade-spec.mjs';
+import {readSensors,sensorFrame,spanMask,warped} from '../labeler/core/arcade-sensors.mjs';
 import {moveRelay,nearestRelay,relayCandidates,relayContacts,takeOver,takeoverNotes} from '../labeler/core/relays.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
@@ -1969,9 +1971,12 @@ test('AIR-HOLD into DOWN crosses IR then lands on the stacked Hold at its exact 
     for(const mode of ['hybrid','annotations_only']){
       const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
       assert.deepEqual(j.events.slice(0,7).map(e=>e.tier),Array(7).fill(0));
-      assert.deepEqual(j.events.slice(0,7).filter(e=>e.role==='tick').map(e=>e.dropMs),[0,0]);
+      assert.equal(j.events[2].variant,'action');
+      assert.equal(j.events[6].dropMs,0);
       const wave=j.events.find(e=>e.noteId===down.noteId);
-      assert.ok(wave.q<k&&wave.q>=k-9&&t.evalPoseAt(wave.q*dt).R.irMask);
+      assert.ok(wave.q<k&&wave.q>=k-9&&wave.leaveMask);
+      assert.equal(wave.q,j.events[2].q);
+      assert.ok(t.evalPoseAt((wave.q-1)*dt).R.irMask);
       assert.equal(j.events.find(e=>e.noteId===hold.noteId).q,k);
       assert.equal(t.evalPoseAt((k-1)*dt).R.contact,false);
       for(let f=k;f<=atFrame(hold.endMs);f++)
@@ -1982,11 +1987,11 @@ test('AIR-HOLD into DOWN crosses IR then lands on the stacked Hold at its exact 
     joined(tap,'R'); // in-memory edit of the previously hidden Tap
     const t=synth(m);
     assert.deepEqual(downIds(t.evalPoseAt(down.ms).L),[]);
-    assert.deepEqual(createJudgment(m.pc,t,m.doc).events.slice(0,7).map(e=>e.hand),Array(7).fill('R'));
+    assert.deepEqual(createJudgment(m.pc,t,m.doc).events.slice(0,7).map(e=>e.hand),['R',null,null,'R',null,'R','R']);
   }
 });
 
-test('a terminal DOWN cannot excuse an early IR dropout or a teleport to the deck',async()=>{
+test('terminal DOWN uses the actual curtain transition, with impossible motion checked independently',async()=>{
   const m=await justYouOpening(),t=synth(m,'annotations_only'),k=atFrame(m.doc.notes[3].ms);
   for(const early of [true,false]){
     const fake={mode:t.mode,count:t.count,evalPoseAt(ms){
@@ -1995,7 +2000,13 @@ test('a terminal DOWN cannot excuse an early IR dropout or a teleport to the dec
       if(!early&&f>=k-10&&f<k-5)Object.assign(p.R,{irMask:1,palmHeightCm:IR.peak});
       return p;
     }};
-    assert.equal(createJudgment(m.pc,fake,m.doc).events[2].tier,3);
+    const action=createJudgment(m.pc,fake,m.doc).events[2];
+    // A past gap no longer invalidates an observed ACTION. The pose still
+    // contains a detectable warp even when the curtain cannot identify it.
+    assert.equal(action.tier,0);
+    assert.ok(action.enterMask||action.leaveMask);
+    const f=early?k-17:k-5;
+    assert.ok(warped(readSensors(fake.evalPoseAt((f-1)*dt)).R,readSensors(fake.evalPoseAt(f*dt)).R));
   }
 });
 
@@ -2015,11 +2026,12 @@ test('Solstånd 710-3 combo 244: untouched L AIR-HOLD lands on L Flick, with R T
     const t=synth(m,mode),events=createJudgment(m.pc,t,m.doc).events;
     const rows=events.filter(e=>[223,224,225,226].includes(e.noteId));
     assert.deepEqual(rows.map(e=>[e.noteId,e.role,e.hand]),[
-      [223,'wave','L'],[223,'tick','L'],[224,'head','L'],[225,'head','R'],[226,'wave','R'],[226,'tick','R']
+      [223,'wave',null],[223,'tick',null],[224,'head','L'],[225,'head','R'],[226,'wave',null],[226,'tick',null]
     ]);
     for(const e of rows){
       assert.equal(e.judgment,'JUSTICE CRITICAL',JSON.stringify(e));
-      assert.equal(e.dropMs??e.offsetMs,0);
+      if(e.sensor==='ir')assert.ok(e.enterMask||e.leaveMask);
+      else assert.ok(Math.abs(e.offsetMs)<=dt/2);
     }
     assert.equal(rows[2].q,k);
     const down=Math.ceil(flightTime(deckHeightCm,air.airAction.peakCm,deckHeightCm).fall/dt);
@@ -2078,17 +2090,20 @@ test('free AIR-HOLD tail and legacy lower descend at the end only, without maski
       assert.ok(Math.abs(t.sample('L',air.endMs).zCm-deckHeightCm)<1e-5);
       assert.equal(t.evalPoseAt(air.endMs).L.contact,false,'no phantom key press');
       assert.deepEqual(rows.filter(e=>e.tier||e.dropMs),[]);
-      assert.equal(rows.at(-1).dropMs,0);
-      for(const fault of ['dropout','hover','jump']){
+      assert.equal(rows.at(-1).variant,'action');
+      for(const fault of ['dropout','hover','jump','no-transition']){
         const fake={mode,count:t.count,evalPoseAt(ms){
           const p=t.evalPoseAt(ms),f=atFrame(ms);
           if(fault==='dropout'&&f>=k-19&&f<k-12)Object.assign(p.L,{palmHeightCm:1,irMask:0});
           if(fault==='hover'&&f===k)p.L.palmHeightCm=1.1;
           if(fault==='jump'&&f>=k-10&&f<k-5)Object.assign(p.L,{palmHeightCm:IR.peak,irMask:1});
+          if(fault==='no-transition'&&Math.abs(f-k)<35)p.L.irMask=0;
           return p;
         }};
         const tail=createJudgment(m.pc,fake,m.doc).events.findLast(e=>e.noteId===air.noteId);
-        assert.equal(tail.judgment,'MISS',fault);
+        // Only the absence of a transition across the whole ACTION window
+        // loses the tick. Deck height alone cannot disprove an IR crossing.
+        assert.equal(tail.judgment,fault==='no-transition'?'MISS':'JUSTICE CRITICAL',fault);
       }
     }
   }
@@ -2283,7 +2298,8 @@ function criticalContacts(m,t,notes){
     for(const e of rows){
       assert.equal(e.tier,0,JSON.stringify(e));
       assert.equal(e.hand,n.hand);
-      assert.equal(e.dropMs??e.offsetMs,0,JSON.stringify(e));
+      if(e.role==='tick')assert.equal(e.dropMs,0,JSON.stringify(e));
+      else assert.ok(Math.abs(e.offsetMs)<=dt/2+.001,JSON.stringify(e));
     }
   }
 }
@@ -2397,7 +2413,9 @@ test('Solstånd fresh hybrid prefill holds through the last sample, preserving t
   const raw=synth(m,'solver_only'),end=atFrame(n.endMs);
   assert.deepEqual([end-2,end-1,end].map(k=>downIds(raw.evalPoseAt(k*dt).R)),[['R4'],[],[]]);
   const last=createJudgment(m.pc,raw,m.doc).events[42];
-  assert.equal(last.noteId,n.noteId);assert.equal(last.tier,1);assert.equal(last.dropMs,2*dt);
+  // Two empty nearest samples still leave the last real pad inside 50 ms.
+  assert.equal(last.noteId,n.noteId);assert.equal(last.tier,0);
+  assert.equal(last.q,end-2);assert.ok(last.dtMs<0&&last.dtMs>=-50);
   for(const mode of ['hybrid','annotations_only']){
     const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
     assert.equal(j.at(j.events[41].ms).score,23155);
@@ -2449,8 +2467,11 @@ test('Solstånd 710-3 relay sweeps and both flick landings stay critical with sa
       assert.deepEqual(j.events.filter(e=>e.tier!==0),[]);
       for(const [i,h] of [[297,'L'],[299,'L'],[300,'L'],[301,'R'],[302,'R'],[303,'L'],[305,'L'],[307,'R']]){
         const n=a[i],e=j.events.find(e=>e.noteId===i);
-        assert.equal(e.hand,h);assert.equal(e.judgment,'JUSTICE CRITICAL');
-        if(n.kind==='air')continue;
+        assert.equal(e.judgment,'JUSTICE CRITICAL');
+        if(n.kind==='air'){assert.equal(e.hand,null);assert.ok(e.enterMask||e.leaveMask);continue}
+        // The other hand's outgoing sweep can hit the same key first.
+        const contact=t.evalPoseAt(e.q*dt);
+        assert.ok(['L','R'].some(side=>contact[side].fingers.some(f=>onDeck(f)&&f.tip.x>=n.l&&f.tip.x<n.r+1)));
         const pose=t.evalPoseAt(n.ms)[h];
         assert.ok(pose.fingers.some(f=>onDeck(f)&&f.tip.x>=n.l&&f.tip.x<n.r+1),'missing pad #'+i);
         if(n.kind==='flick')assert.ok(pose.swipe);
@@ -2476,7 +2497,9 @@ test('Solstånd 710-3 at 78.088s lands both AIR-HOLDs, swipes on deck, then rais
     const hits=j.events.filter(e=>atFrame(e.ms)===k);
     assert.deepEqual(hits.map(e=>e.noteId),[639,641,646,647,648,649]);
     assert.deepEqual(hits.map(e=>e.tier),[0,0,0,0,0,0],mode);
-    assert.deepEqual(hits.slice(0,2).map(e=>e.dropMs),[0,0]);
+    assert.deepEqual(hits.slice(0,2).map(e=>e.variant),['action','action']);
+    assert.equal(hits[0].q,hits[1].q);
+    assert.equal(hits[3].q,hits[5].q);
     for(const [h,flick,raise] of [['L',646,647],['R',648,649]]){
       const hand=i=>t.evalPoseAt(i*dt)[h];
       assert.equal(hand(k-1).contact,false);
@@ -2485,7 +2508,7 @@ test('Solstånd 710-3 at 78.088s lands both AIR-HOLDs, swipes on deck, then rais
       assert.ok((hand(k+5).wrist.x-hand(k).wrist.x)*(h==='L'?-1:1)>=.45);
       assert.equal(hand(k+6).contact,false);
       const wave=hits.find(e=>e.noteId===raise);
-      assert.equal(wave.hand,h);
+      assert.equal(wave.hand,null);
       assert.ok(wave.q>k+5&&hand(wave.q).irMask);
       checkSpeed(t,h,k-10,wave.q+2);
     }
@@ -2509,23 +2532,29 @@ test('a standalone flick finishes on deck before a same-hand AIR-HOLD without a 
   }
 });
 
-test('a real drop through a relay, a lost landing or an early unheld slide still misses',async()=>{
+test('a relay tick uses the latest covering pad, with MISS only after 150 ms',async()=>{
   const m=await solstandRelay(),a=m.doc.notes,bar=a[294],k=atFrame(a[301].ms);
   const pc={...m.pc,judgments:m.pc.judgments.filter(e=>e.noteId===294)};
   const t=synth(m,'annotations_only');
-  for(const [from,to] of [[k-6,k-1],[k,k+6],[k+10,k+16]]){
+  for(const [from,to,expected] of [[k-6,k-1,0],[k,k+6,0],[k+10,k+16,0],[k-20,k+1,3]]){
     const fake={mode:t.mode,count:t.count,evalPoseAt(ms){
       const p=t.evalPoseAt(ms);
       if(atFrame(ms)>=from&&atFrame(ms)<=to)for(const h of ['L','R'])p[h].fingers=[];
       return p;
     }};
     const ticks=createJudgment(pc,fake,m.doc).events;
-    assert.ok(ticks.some(e=>e.role==='tick'&&e.tier===3&&e.dropMs>=6*dt));
+    const tick=ticks.find(e=>e.role==='tick'&&e.ms===a[301].ms);
+    assert.equal(tick.tier,expected,JSON.stringify(tick));
+    if(expected===3)assert.ok(tick.dropMs>150);
+    else assert.ok(tick.dtMs>=-50&&tick.dtMs<=0);
   }
   moveRelay(bar,1,49619);
-  const early=createJudgment({...pc,judgments:m.pc.judgments.filter(e=>[294,301].includes(e.noteId))},
-    synth(m,'annotations_only'),m.doc);
-  assert.equal(early.events.find(e=>e.noteId===294&&e.ms===a[301].ms).judgment,'MISS');
+  const jumped=synth(m,'annotations_only');
+  const early=createJudgment({...pc,judgments:m.pc.judgments.filter(e=>[294,301].includes(e.noteId))},jumped,m.doc);
+  const tick=early.events.find(e=>e.noteId===294&&e.ms===a[301].ms);
+  assert.equal(tick.judgment,'JUSTICE CRITICAL');
+  const [l,r]=spanAt(m.activeNotes[294],tick.q*dt);
+  assert.ok(readSensors(jumped.evalPoseAt(tick.q*dt)).padMask&spanMask(l,r));
   assert.equal(early.events.find(e=>e.noteId===301).tier,0);
 });
 
@@ -2595,5 +2624,303 @@ test('an independent Hold keeps its exact finger unless the user explicitly sele
     const body=t.evalPoseAt(n.ms+250).R;
     assert.equal(body.posture,posture);assert.ok(body.palmSpan&&downIds(body).length>=3);
     criticalContacts(m,t,[n]);
+  }
+});
+
+// A fixed physical input at frame 120 lets us move the chart by a fraction
+// of a frame and check the decimal thresholds without rounding the target.
+const pad=(x,v=.25,z=0)=>({tip:{x,deckV:v,z}});
+const padsAt=(...xs)=>({fingers:xs.map(x=>pad(x))});
+const rowAt=(kind,ms=1000,extra={})=>({noteId:0,kind,ms,l:3,r:4,role:'head',...extra});
+function cabinet(rows,pose,{notes,diff=3,hands=[]}={}){
+  const geometry=notes??rows.map(j=>({...j,id:j.noteId}));
+  const doc={chart:{diff},notes:geometry.map((p,i)=>({...p,noteId:p.id,hand:hands[i]??'L',verified:true}))};
+  return createJudgment({notes:geometry,judgments:rows},{count:300,mode:'annotations_only',
+    evalPoseAt:ms=>pose(Math.round(ms/dt))},doc).events;
+}
+
+// Each triplet names the outer FAST, LATE endpoints of a grade. Probe the
+// inclusive endpoints and one microsecond on either side of every boundary.
+function boundaries(grade,ranges){
+  for(const [i,[lo,hi]] of ranges.entries()){
+    for(const [d,expected] of [[lo,i],[hi,i],[lo-.001,ranges[i+1]?i+1:3],[hi+.001,ranges[i+1]?i+1:3]]){
+      assert.equal(grade(+d.toFixed(3)),expected,'offset '+d+' ms');
+    }
+  }
+}
+const symmetricRows=(...radii)=>radii.map(r=>[-r,r]);
+
+test('arcade TAP, ExTAP and long heads use inclusive standard and Easy boundaries',()=>{
+  for(const easy of [false,true]){
+    const outer=easy?100:83.333;
+    for(const ex of [false,true]){
+      const expected=ex?symmetricRows(outer):symmetricRows(33.333,66.667,outer);
+      boundaries(d=>timingTier(d,ex,easy),expected);
+      for(const kind of ['tap','hold','slide']){
+        boundaries(d=>cabinet([rowAt(kind,1000-d,{isEx:ex})],k=>({R:k===120?padsAt(3.2):{}}),
+          {diff:easy?1:2})[0].tier,expected);
+      }
+    }
+  }
+  for(const diff of [0,1,'Basic','ADVANCED',2,3,4,'Ultima']){
+    const [e]=cabinet([rowAt('tap',900)],k=>({R:k===120?padsAt(3.2):{}}),{diff});
+    assert.equal(e.tier,[0,1,'Basic','ADVANCED'].includes(diff)?2:3);
+  }
+  for(const d of [-16.668,-16.667,0,16.667,16.668]){
+    const [e]=cabinet([rowAt('tap',1000-d)],k=>({L:k===120?padsAt(4):{}}));
+    assert.equal(e.heaven,Math.abs(d)<=16.667);
+  }
+});
+
+test('only an exact ExTAP stack protects a HOLD or SLIDE head and never its body',()=>{
+  for(const kind of ['hold','slide'])for(const sign of [-1,1]){
+    const ms=1000+sign*75;
+    const tap=rowAt('tap',ms,{isEx:true});
+    const rows=[tap,rowAt(kind,ms,{noteId:1}),rowAt(kind,ms,{noteId:2,l:2}),
+      rowAt(kind,1125,{noteId:1,role:'tick'})];
+    const events=cabinet(rows,k=>({R:k===120?padsAt(3.2):{}}),{notes:rows.slice(0,3).map((p,id)=>({...p,id}))});
+    assert.deepEqual(events.map(e=>e.tier),[0,0,2,2]);
+    assert.deepEqual(events.slice(0,3).map(e=>e.q),[120,120,120]);
+    const head=rowAt(kind,ms);
+    const [other]=cabinet([head],k=>({L:k===120?padsAt(4):{}}),
+      {notes:[{...head,id:0},{...tap,id:1,ms:ms+.01}]});
+    assert.equal(other.tier,2);
+  }
+});
+
+test('slider maps all 32 unsigned bits including lane 15, palm spans and independent row edges',()=>{
+  for(let i=0;i<32;i++){
+    const hand={fingers:[pad((i>>1)+.5,i%2?.75:.25)]};
+    assert.equal(readSensors({R:hand}).padMask,2**i);
+  }
+  const a=readSensors({L:{fingers:[pad(0,.5),pad(7,.2,.2),pad(6,-.1)]},R:{palmSpan:[14,16]}});
+  assert.equal(a.padMask,0xf0000002);
+  assert.equal(spanMask(0,16),0xffffffff);
+  assert.equal(spanMask(-4,0)|spanMask(16,17),0);
+  const b=readSensors({R:{fingers:[pad(.1,1),pad(.1,0)]}});
+  assert.equal(sensorFrame(a,b).pressedMask,1);
+  assert.equal(sensorFrame(b,readSensors({L:{palmSpan:[0,1]}})).pressedMask,0);
+});
+
+test('simultaneous hits share real edges, jacks require a fresh row, cell or re-press across both hands',()=>{
+  const rows=[rowAt('tap'),rowAt('tap',1000,{noteId:1,l:4,r:6}),rowAt('tap',1050,{noteId:2,l:4,r:4})];
+  for(const change of ['same','swap','row','release']){
+    const e=cabinet(rows,k=>{
+      if(k<120||change==='release'&&k===125)return {};
+      if(k>=126&&change==='swap')return {L:padsAt(4.2)};
+      return {R:{fingers:[pad(4.2),...(k>=126&&change==='row'?[pad(4.2,.8)]:[])]}};
+    },{hands:['L','L','L']});
+    assert.deepEqual(e.map(a=>a.tier),[0,0,['same','swap'].includes(change)?3:0]);
+    assert.deepEqual(e.slice(0,2).map(a=>[a.q,a.hand]),[[120,'R'],[120,'R']]);
+  }
+  const jacks=[rowAt('tap'),rowAt('tap',1050,{noteId:1})];
+  const e=cabinet(jacks,k=>({L:k<120?{}:k<126?padsAt(3.5):padsAt(3.5,4.5)}));
+  assert.deepEqual(e.map(a=>a.q),[120,126]);
+  assert.deepEqual(cabinet(jacks,k=>({L:k===118?padsAt(4):{}})).map(a=>a.tier),[0,3]);
+  assert.equal(cabinet([rowAt('tap')],()=>({L:padsAt(4)}))[0].tier,3);
+});
+
+test('only an actual slider contributor can invalidate a strike by teleporting',()=>{
+  for(const valid of [true,false]){
+    const [e]=cabinet([rowAt('tap')],k=>({
+      L:{wrist:{x:k<120?14:4},fingers:k===120?[pad(4)]:[]},
+      R:{wrist:{x:4},fingers:valid&&k===120?[pad(4)]:[]}
+    }));
+    assert.equal(e.tier,valid?0:3);
+    assert.equal(e.hand,valid?'R':null);
+  }
+});
+
+test('FLICK tap and slide windows, sweep entry, worse phase and Late ATTACK fallback',()=>{
+  boundaries(d=>tierFor(windows.flickTap,d),symmetricRows(33.333,83.333));
+  boundaries(d=>tierFor(windows.flickSlide,d),symmetricRows(83.333,166.67));
+  const flick=(tap,shift,ms=1000)=>cabinet([rowAt('flick',ms)],k=>
+    ({R:k<tap?{}:padsAt(k<shift?4.4:5.4)}))[0];
+  assert.equal(flick(110,112).tier,1); // Fast JUSTICE, no fast ATTACK
+  assert.equal(flick(109,112).tier,3);
+  assert.equal(flick(120,130).tier,0);
+  assert.equal(flick(120,131).tier,1);
+  assert.equal(flick(120,140).tier,1);
+  assert.equal(flick(120,141).tier,2);
+  // A sweep can enter before the tap window and remain on deck until the
+  // other row is pressed. Its earlier shift still has a finite window.
+  for(const [q,tier] of [[100,1],[99,2]]){
+    const [e]=cabinet([rowAt('flick')],k=>({R:{fingers:[
+      pad(k<q?2.2:3.2),...(k>=120?[pad(3.2,.75)]:[])
+    ]}}));
+    assert.equal(e.tier,tier);
+    if(tier===1)assert.equal(e.slideQ,q);
+  }
+  assert.equal(flick(130,131).tier,1);
+  assert.equal(flick(131,132).tier,3);
+  const [sweep]=cabinet([rowAt('flick')],k=>({R:padsAt(k<120?2.5:3.5)}));
+  assert.equal(sweep.tier,0);assert.equal(sweep.slideQ,120);
+  const [early]=cabinet([rowAt('flick')],k=>({R:k<111?{}:padsAt(k<120?3.5:4.5)}));
+  assert.equal(early.tier,1);assert.equal(early.tapOffsetMs,-75);
+  for(const pose of [
+    k=>({R:k<120?{}:padsAt(3,4)}),
+    k=>({L:{fingers:k<120?[]:[pad(3,k<123?.25:.75)]}}),
+    k=>({R:k===120?padsAt(4):{},L:k>=121?padsAt(12):{}})
+  ]){
+    const [e]=cabinet([rowAt('flick')],pose);
+    assert.equal(e.tier,2);assert.ok(e.offsetMs>0);assert.equal(e.reason,'late-no-slide');
+  }
+  assert.equal(cabinet([rowAt('flick')],()=>({L:padsAt(4)}))[0].tier,3);
+});
+
+test('HOLD and SLIDE ticks use only the last contact at or before the exact tick',()=>{
+  for(const kind of ['hold','slide']){
+    for(const [age,tier] of [[0,0],[50,0],[50.001,1],[100,1],[100.001,2],[150,2],[150.001,3]]){
+      const [e]=cabinet([rowAt(kind,1000+age,{role:'tick'})],k=>({R:k===120?padsAt(3.2):{}}));
+      assert.equal(e.tier,tier,kind+' '+age);
+    }
+    const [late]=cabinet([rowAt(kind,999.9,{role:'tick'})],k=>({L:k>=120?padsAt(4):{}}));
+    assert.equal(late.tier,3);
+    const [recovered]=cabinet([rowAt(kind,1000,{role:'tick'})],k=>({R:k<105||k>=119?padsAt(4):{}}));
+    assert.equal(recovered.tier,0);assert.equal(recovered.dtMs,0);
+  }
+});
+
+test('tail AIR protects only the overlapping end of the moving ribbon within 2 ms',()=>{
+  for(const kind of ['hold','slide']){
+    const p={id:0,kind,ms:500,endMs:1125,l:3,r:4};
+    if(kind==='slide')p.nodes=[{ms:500,l:0,r:1},{ms:1125,l:3,r:4}];
+    for(const [time,l,tier] of [[-2,3,0],[2,4,0],[2.001,3,2],[0,5,2]]){
+      const rows=[rowAt(kind,1100,{role:'tick'}),rowAt(kind,1125,{role:'tick'})];
+      const notes=[p,{id:1,kind:'air',ms:1125+time,l,r:l}];
+      const events=cabinet(rows,k=>({R:k===120?padsAt(3.5):{}}),{notes});
+      assert.deepEqual(events.map(e=>e.tier),[1,tier]);
+      assert.equal(events[1].dtMs,-125);
+      assert.equal(cabinet(rows,()=>({}),{notes})[1].tier,3);
+    }
+  }
+});
+
+test('the six-beam curtain unions hands before computing transitions and centroid direction',()=>{
+  const a=readSensors({L:{irMask:1},R:{irMask:34}});
+  const b=readSensors({L:{irMask:32},R:{irMask:3}});
+  assert.equal(a.irMask,35);
+  const still=sensorFrame(a,b);
+  assert.ok(still.irActive);
+  assert.deepEqual([still.enterMask,still.leaveMask,still.beamDir],[0,0,0]);
+  const moved=sensorFrame(b,readSensors({L:{irMask:32},R:{irMask:128}}));
+  assert.deepEqual([moved.irMask,moved.enterMask,moved.leaveMask,moved.beamDir],[32,0,3,1]);
+  assert.equal(sensorFrame(moved,a).beamDir,-1);
+  assert.equal(readSensors({R:{palmHeightCm:IR.peak,irMask:0}}).irMask,0);
+  assert.equal(readSensors({L:{palmHeightCm:IR.beams[4].z}}).irMask,16);
+  const {y,z}=IR.beams[2];
+  assert.equal(readSensors({R:{palm:{x:15,deckV:y/IR.depth,z:z/IR.zScale}}}).irMask,4);
+});
+
+const airCases=[
+  ['up',false,[[0,200],[-83.333,283.333],[-166.667,366.667]]],
+  ['upleft',true,[[0,150],[-83.333,233.333],[-166.667,316.667]]],
+  ['downright',false,[[-100,150],[-183.333,233.333],[-266.667,316.667]]],
+  ['down',true,[[-100,100],[-183.333,183.333],[-266.667,266.667]]]
+];
+for(const [dir,tap,ranges] of airCases)test('AIR '+dir+(tap?' + Tap':' without Tap')+' accepts either crossing at every boundary',()=>{
+  for(const raise of [true,false])boundaries(d=>{
+    const wave=rowAt('air',1000-d,{role:'wave',airDir:dir,parentId:1});
+    const notes=[{...wave,id:0},{id:1,ms:wave.ms,kind:tap?'tap':'flick',l:3,r:4,isEx:true}];
+    const [e]=cabinet([wave],k=>({R:{irMask:(k>=120)===raise?32:0}}),{notes});
+    assert.equal(e.sensor,'ir');assert.equal(e.hand,null);
+    if(e.tier!==3)assert.equal(e.offsetMs,d);
+    return e.tier;
+  },ranges);
+});
+
+test('shared AIR never splits simultaneous arrows by lane, labels, hand swaps or an unrelated warp',()=>{
+  const rows=['up','upleft','upright'].map((airDir,i)=>rowAt('air',1000,{role:'wave',noteId:i,airDir,l:7*i,r:7*i+1}));
+  for(const hands of [['L','R','BOTH'],['R','L','L']])for(const [q,tier] of [[105,2],[115,1],[129,0],[180,3]]){
+    const events=cabinet(rows,k=>({
+      L:{wrist:{x:k<q?1:14},irMask:0},R:{irMask:k<q?0:2}
+    }),{hands});
+    assert.deepEqual(events.map(e=>e.tier),[tier,tier,tier]);
+    assert.equal(new Set(events.map(e=>e.q)).size,1);
+    assert.equal(new Set(events.map(e=>e.offsetMs)).size,1);
+  }
+});
+
+test('only a vertical teleport that produced the entire IR edge can invalidate it',()=>{
+  const rows=[rowAt('air',1000,{role:'wave'}),rowAt('air',1000,{role:'wave',noteId:1})];
+  const tracked=(z,irMask,x=4)=>({palm:{z:z/IR.zScale},wrist:{x},palmHeightCm:z,irMask});
+  for(const other of [false,true]){
+    const results=cabinet(rows,k=>({
+      L:k>=120?tracked(17,2):tracked(1,0),
+      R:k>=120?tracked(15,other?2:0,14):tracked(14,0)
+    }),{hands:['L','R']});
+    assert.deepEqual(results.map(e=>e.tier),other?[0,0]:[3,3]);
+    if(!other)assert.ok(results.every(e=>e.reason==='warp'));
+  }
+});
+
+test('Solstånd 50.735 s resolves slide, tap and flick AIR from a single full-width beam stream',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input);
+  const ids=[309,311,313];
+  const rows=m.pc.judgments.filter(j=>ids.includes(j.noteId));
+  assert.deepEqual(rows.map(j=>j.noteId),ids);
+  assert.equal(new Set(rows.map(j=>j.ms)).size,1);
+  const q=atFrame(rows[0].ms)+9;
+  for(const hands of [['R','L','R'],['L','R','L']]){
+    const doc={notes:ids.map((noteId,i)=>({noteId,hand:hands[i],verified:true}))};
+    const t={mode:'annotations_only',evalPoseAt:ms=>({L:{irMask:atFrame(ms)>=q?2:0},R:{irMask:0}})};
+    const events=createJudgment({...m.pc,judgments:rows},t,doc).events;
+    assert.deepEqual(events.map(e=>e.variant),['airUp','airUpTap','airDown']);
+    assert.deepEqual(events.map(e=>[e.tier,e.q,e.enterMask]),Array(3).fill([0,q,2]));
+  }
+});
+
+test('AIR-HOLD and AIR-SLIDE grace is measured from the last shared IR sample, never a future one',()=>{
+  for(const kind of ['airhold','airslide']){
+    for(const [age,tier] of [[0,0],[200,0],[200.001,1],[400,1],[400.001,2],[600,2],[600.001,3]]){
+      const [e]=cabinet([rowAt(kind,1000+age,{role:'tick'})],k=>({R:{irMask:k===120?16:0}}));
+      assert.equal(e.tier,tier,kind+' '+age);
+    }
+    const [e]=cabinet([rowAt(kind,999.99,{role:'tick'})],k=>({L:{irMask:k>=120?1:0}}));
+    assert.equal(e.tier,3);
+  }
+});
+
+test('AIR-ACTION requires a shared transition, while AIR-CRUSH particles accept occupancy',()=>{
+  for(const raise of [false,true])boundaries(d=>{
+    const [e]=cabinet([rowAt('airaction',1000-d,{role:'action'})],k=>({L:{irMask:(k>=120)===raise?8:2}}));
+    return e.tier;
+  },symmetricRows(100,183.333,266.667));
+  boundaries(d=>cabinet([rowAt('crush',1000-d,{role:'particle'})],
+    k=>({R:{irMask:k===120?8:0}}))[0].tier,symmetricRows(266.667));
+  const rows=['air','airaction','crush','aircrush'].map((kind,i)=>rowAt(kind,1000,{noteId:i,role:i<2?'wave':'particle'}));
+  for(const pose of [()=>({R:{irMask:4}}),k=>({L:{irMask:k<120?4:0},R:{irMask:k>=120?4:0}})]){
+    assert.deepEqual(cabinet(rows,pose).map(e=>e.tier),[3,3,0,0]);
+  }
+  assert.deepEqual(cabinet(rows,()=>({L:padsAt(4)})).map(e=>e.tier),[3,3,3,3]);
+});
+
+test('compiled AIR-HOLD ends and sharp AIR-SLIDE knots require ACTION, curve knots remain sustain ticks',()=>{
+  const notes=[{id:0,kind:'airhold',endTick:96},{id:1,kind:'airslide',
+    nodes:[{tick:48,joinType:'curve'},{tick:96,joinType:'sharp'}]}];
+  const rows=[48,96].flatMap(tick=>notes.map(p=>rowAt(p.kind,1000+tick,{tick,role:'tick',noteId:p.id})));
+  assert.deepEqual(cabinet(rows,()=>({L:{irMask:1}}),{notes}).map(e=>e.tier),[0,0,3,3]);
+});
+
+test('takeoff and ACTION grace protect only ticks on the corresponding AIR-HOLD',()=>{
+  for(const takeoff of [true,false]){
+    const tick=rowAt('airhold',950,{role:'tick'});
+    const trigger=takeoff?rowAt('airhold',900,{role:'wave'}):rowAt('airaction',1000,{noteId:2,role:'action',parentId:0});
+    const rows=[tick,{...tick,noteId:1},trigger].sort((a,b)=>a.ms-b.ms);
+    const events=cabinet(rows,k=>({R:{irMask:k>=120?1:0}}));
+    const body=events.filter(e=>e.role==='tick');
+    assert.deepEqual(body.map(e=>e.tier),[0,3]);
+    assert.equal(body[0].reason,takeoff?'takeoff':'action-grace');
+    assert.deepEqual(cabinet(rows,()=>({})).map(e=>e.tier),[3,3,3]);
+  }
+});
+
+test('MINE and DAMAGE check both rows and palms, without off-deck wraparound',()=>{
+  for(const kind of ['mine','damage']){
+    const rows=[rowAt(kind),rowAt(kind,1000,{l:-1,r:-1,noteId:1})];
+    for(const hand of [{palmSpan:[2,3.1]},{fingers:[pad(4,.9)]},padsAt(3.2)]){
+      assert.deepEqual(cabinet(rows,k=>({R:k===125?hand:{}})).map(e=>e.tier),[3,0]);
+      assert.equal(cabinet(rows,k=>({L:k===126?hand:{}}))[0].tier,0);
+    }
   }
 });

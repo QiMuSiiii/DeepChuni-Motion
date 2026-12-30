@@ -1,15 +1,10 @@
-import {IR,dt,HZ,onDeck} from '../../air-physics/air-sensor-refined.mjs';
-import {limits} from '../../runtime/v2/motion-limits.mjs';
+import {dt} from '../../air-physics/air-sensor-refined.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
-import {airborne,sides} from './schema.mjs';
-import {airTailPlan,headDown,tailMotion} from './air-tails.mjs';
-import {relayContacts} from './relays.mjs';
+import {windows,easyDifficulty,heavenMs,mineRadiusMs,tailToleranceMs,tapWindow,tierFor} from './arcade-spec.mjs';
+import {adjacent,createSensorStream,lanes,spanMask,warped} from './arcade-sensors.mjs';
 
+export {timingTier} from './arcade-spec.mjs';
 export const tiers=['JUSTICE CRITICAL','JUSTICE','ATTACK','MISS'];
-const both=['L','R'];
-const step=ms=>Math.round(ms/dt);
-const beamFrames=9;
-const sweepFrames=4; // at most one critical window at 120 Hz
 const weight=[101,100,50,0],gain=[100,80,10,0];
 const gaugeWeight=j=>['hold','slide'].includes(j.kind) ? .5 : 1;
 
@@ -38,208 +33,218 @@ export function summarize(events){
   return {events,at,final:at(Infinity)};
 }
 
-// Compress each 120 Hz pose to physical sensor contacts. Target lanes, labels
-// and solver note IDs alone never count as hits.
-function sampleHand(hand){
-  if(!hand)return {pads:[],x:0,z:0,air:false};
-  const down=(hand.fingers??[]).filter(onDeck);
-  const pads=down.map(f=>f.tip.x);
-  const x=hand.wrist?.x??hand.palm?.x??pads[0]??0;
-  const z=hand.palmHeightCm??(hand.palm?.z??0)*IR.zScale;
-  const palm=hand.palmSpan??(hand.control==='palm'&&pads.length>=3?
-    [Math.min(...pads)-.3,Math.max(...pads)+.3]:null);
-  return {x,z,pads,palm,air:!!hand.irMask||z>=IR.beams[0].z};
-}
-function covers(hand,l,r){
-  return hand.pads.some(x=>x>=l&&x<r)||!!(hand.palm&&hand.palm[1]>l&&hand.palm[0]<r);
-}
-function strain(a,b){
-  const dx=Math.abs(a.x-b.x)*IR.pitch*HZ,dz=(b.z-a.z)*HZ;
-  const ratio=Math.max(dx/limits.x,Math.hypot(dx,dz)/limits.arm,dz/IR.up,-dz/IR.down);
-  return ratio>2?3:ratio>1.35?2:ratio>1.01?1:0;
-}
-export function timingTier(offsetMs,ex=false){
-  const d=Math.abs(offsetMs);
-  return d<=(ex?50:1000/30)+1e-6?0:d<=50+1e-6?1:d<=1000/12+1e-6?2:3;
+// Use the real time of each sample. Express differences at the table's µs
+// precision (e.g. four 120 Hz intervals = 33.333 ms), never snap note times.
+const offset=(q,ms)=>Math.round((q*dt-ms)*1000)/1000||0;
+const keyMask=j=>spanMask(j.l,j.r+1);
+const isTap=n=>n.kind==='tap'||n.kind==='extap';
+const isLong=n=>n.kind==='hold'||n.kind==='slide';
+const airLong=n=>n.kind==='airhold'||n.kind==='airslide';
+const overlaps=(a,b)=>a.l<b.r+1&&b.l<a.r+1;
+const miss=sensor=>({sensor,tier:3,hand:null,offsetMs:null,q:null,reason:'no-input'});
+
+function add(map,key,value){
+  if(!map.has(key))map.set(key,[]);
+  map.get(key).push(value);
 }
 
-// Synth tracks are immutable during an anchor drag. Reuse only unanchored
-// samples, and re-check both curves before reuse so moving or deleting an
-// anchor also restores every affected frame. Bound retention on long charts.
-const baseSamples=new WeakMap();
-export function createJudgment(pc,synth,doc){
-  const labels=new Map(doc?.notes.map(n=>[n.noteId,n]));
-  const geometry=new Map(pc.notes.map(n=>[n.id,n]));
-  const downstrokes=new Set(),transfers=new Map();
-  const assigned=n=>n&&synth.mode!=='solver_only'&&(synth.mode!=='hybrid'||n.verified||n.source==='human_edited');
-  for(const n of labels.values()){
-    if(n.slideRelays?.length&&assigned(n)){
-      const cuts=relayContacts(n,doc.notes);
-      if(cuts.some(c=>c?.landing))transfers.set(n,cuts);
-    }
-    if(n.kind==='airhold'){
-      for(const h of airTailPlan(n,doc.notes).hands)downstrokes.add(h+'/'+step(n.endMs));
-    }else if(airborne(n)&&headDown(n)){
-      for(const h of sides(n.hand))downstrokes.add(h+'/'+step(n.ms));
-    }
+// Geometry and attachments come from the compiled chart. A hand label can
+// change the synth's poses, but it cannot route input to a particular note.
+function indexChart(pc){
+  const notes=new Map(pc.notes.map(p=>[p.id,p]));
+  const taps=new Map(),air=new Map();
+  for(const p of pc.notes){
+    if(isTap(p))add(taps,p.ms,p);
+    if(p.kind==='air'||airLong(p))add(air,Math.floor(p.ms),p);
   }
-  const cache=new Map(),last=new Map(),strikes=new Map();
-  const maxFrame=(synth.count??Infinity)-1;
-  let base=baseSamples.get(synth);
-  if(!base&&synth.sample&&synth.anchorRevision!=null&&maxFrame<=45000){
-    base=new Array(maxFrame+1);
-    baseSamples.set(synth,base);
+  function exHead(j,p){
+    return p.isEx||j.isEx||j.kind==='extap'||(isLong(j)&&taps.get(j.ms)?.some(t=>
+      (t.isEx||t.kind==='extap')&&t.l===j.l&&t.r===j.r));
   }
-  function sample(k){
-    k=Math.min(maxFrame,Math.max(0,k));
-    let a=cache.get(k);
-    if(!a){
-      if(base?.[k]&&!synth.sample('L',k*dt,k).anchored&&!synth.sample('R',k*dt,k).anchored){
-        a=base[k];
-      }else{
-        const p=synth.evalPoseAt(k*dt);
-        a={L:sampleHand(p.L),R:sampleHand(p.R)};
-        if(base&&!p.L?.anchored&&!p.R?.anchored)base[k]=a;
-      }
-      cache.set(k,a);
-      if(cache.size>512)cache.delete(cache.keys().next().value);
-    }
-    return a;
+  function waveType(j,p){
+    const parent=notes.get(p.parentId);
+    const tap=parent?isTap(parent)&&parent.ms===j.ms:taps.get(j.ms)?.some(t=>overlaps(t,j));
+    const down=(p.airDir??j.airDir)?.startsWith('down');
+    return (down?'airDown':'airUp')+(tap?'Tap':'');
   }
-  function owners(n,ms){
-    if(!assigned(n))return both;
-    const cuts=transfers.get(n);
-    if(cuts){
-      const k=step(ms);
-      const seg=n.slideRelays.findLast((s,j)=>cuts[j]?.landing?k>=step(cuts[j].ms):ms>=s.startMs);
-      return sides(seg?.hand??n.hand);
-    }
-    const relay=n.slideRelays?.find(a=>ms>=a.startMs&&ms<a.endMs)??(ms>=n.endMs?n.slideRelays?.at(-1):null);
-    return sides(relay?.hand??n.hand);
-  }
-  function speed(h,k){
-    let penalty=0;
-    for(let i=k-2;i<=k;i++)penalty=Math.max(penalty,strain(sample(i-1)[h],sample(i)[h]));
-    return penalty;
-  }
-  function swipe(h,k){
-    const a=sample(k)[h];
-    for(let j=-5;j<=5;j++){
-      const b=sample(k+j)[h];
-      if(b.pads.length&&Math.abs(a.x-b.x)>=.45)return true;
+  function tailAir(j,p){
+    if(j.ms!==p.endMs)return false;
+    const [l,r]=spanAt(p,p.endMs);
+    for(let i=Math.floor(j.ms-tailToleranceMs);i<=Math.floor(j.ms+tailToleranceMs);i++){
+      if(air.get(i)?.some(a=>Math.abs(a.ms-j.ms)<=tailToleranceMs&&a.l<r&&a.r+1>l))return true;
     }
     return false;
   }
-  function head(j,p,n,k){
-    const air=airborne(j),down=j.kind!=='airhold'&&(headDown(n)||p.airDir?.startsWith('down'));
-    let best={tier:3,offsetMs:null,hand:null};
-    // The synth starts an upstroke at onset and ends a downstroke there.
-    // Allow the physical flight to/from the first IR beam (up to 9 frames).
-    for(const h of owners(n,j.ms)){
-      arrival: for(let d=0;d<=10;d++)for(const sign of d?[1,-1]:[1]){
-        let q=k+sign*d;
-        if(q<0||q>maxFrame)continue;
-        const a=sample(q)[h];
-        let offset=q-k;
-        if(air){
-          if(!a.air)continue;
-          offset-=Math.sign(offset)*Math.min(d,sign===(down?-1:1)?beamFrames:0);
-        }else{
-          if(!covers(a,j.l,j.r+1))continue;
-          if(j.kind==='flick'&&!swipe(h,q))continue;
-          // A contact that began early and stayed down has one arrival,
-          // even when its release occurs after the nominal hit time.
-          if(q<=k&&j.kind!=='flick'){
-            let edge=q;
-            while(edge>0&&edge>=k-10&&covers(sample(edge-1)[h],j.l,j.r+1))edge--;
-            if(edge>=k-10){q=edge;offset=q-k}
-          }
-          // One uninterrupted contact cannot replay a same-lane jack.
-          const previous=strikes.get(h+'/'+j.l+'/'+j.r);
-          if(previous!=null&&previous.k<k){
-            let fresh=false;
-            for(let f=q;f>previous.q;f--)if(!covers(sample(f-1)[h],j.l,j.r+1)){fresh=true;break}
-            if(!fresh)continue;
-          }
-        }
-        const tier=Math.max(timingTier(offset*dt,p.isEx),speed(h,q));
-        if(tier<best.tier)best={tier,offsetMs:offset*dt,hand:h,q};
-        // Grade arrival once. Waiting on the same pad cannot erase a warp.
-        break arrival;
-      }
-      if(best.tier===0)break;
+  return {notes,exHead,waveType,tailAir};
+}
+
+// The lexer encodes ACTION as a scored endpoint, not an additional combo.
+// A curved AIR-SLIDE knot can coincide with a normal sustain tick.
+function isAction(j,p){
+  if(j.kind==='airaction'||j.role==='action')return true;
+  if(j.role!=='tick')return false;
+  if(j.kind==='airhold')return p.endTick!=null&&j.tick===p.endTick;
+  return j.kind==='airslide'&&p.nodes?.some(u=>u.tick===j.tick&&(u.joinType??u.join)==='sharp');
+}
+
+function source(left,right){
+  return left?(right?'BOTH':'L'):right?'R':null;
+}
+
+export function createJudgment(pc,synth,doc){
+  const {notes,exHead,waveType,tailAir}=indexChart(pc);
+  const chart=doc?.chart;
+  const easy=easyDifficulty(chart?.diff??chart?.diffName??chart?.difficulty??pc.diff??pc.difficulty);
+  const {frame,maxFrame}=createSensorStream(synth);
+  const first=ms=>Math.max(0,Math.floor(ms/dt));
+  const last=ms=>Math.min(maxFrame,Math.ceil(ms/dt));
+
+  // Keep simultaneous heads in the same input group. A later jack must use
+  // an edge newer than the previous strike on its lanes, even if the note
+  // width, selected hand, or physical row changes.
+  const used=new Int32Array(16).fill(-1),group=new Int32Array(16).fill(-1);
+  let groupMs;
+  function strike(j,ranges){
+    if(groupMs!==j.ms){used.set(group);groupMs=j.ms}
+    const mask=keyMask(j),[early,late]=ranges.at(-1);
+    let hit=miss('slider');
+    for(let q=first(j.ms+early);q<=last(j.ms+late);q++){
+      const ms=offset(q,j.ms),tier=tierFor(ranges,ms);
+      if(tier===3)continue;
+      const f=frame(q);
+      let fresh=f.pressedMask&mask;
+      if(!fresh)continue;
+      for(let i=0;i<16;i++)if(used[i]>=q)fresh&=~(3<<(i*2));
+      if(!fresh)continue;
+      const prev=q?frame(q-1):f;
+      const hand=source((f.L.padMask&fresh)&&!warped(prev.L,f.L),(f.R.padMask&fresh)&&!warped(prev.R,f.R));
+      if(!hand){hit.reason='warp';continue}
+      hit={tier,offsetMs:ms,hand,q,sensor:'slider',pressedMask:fresh>>>0,heaven:Math.abs(ms)<=heavenMs};
+      // The initial tap fixes the grade. A later shift cannot retime it.
+      break;
     }
-    if(best.hand&&!air)strikes.set(best.hand+'/'+j.l+'/'+j.r,{k,q:best.q});
+    if(hit.q!=null)for(let i=0;i<16;i++)if(mask&(3<<(i*2)))group[i]=Math.max(group[i],hit.q);
+    return hit;
+  }
+
+  // Follow the cells that registered the tap in both directions. This also
+  // admits a sweep into a lane followed by a fresh tap on its other row.
+  // A disconnected strike elsewhere, a static chord or just a row change
+  // cannot supply lateral motion.
+  function slideFrame(j,tap,dir){
+    const [early,late]=windows.flickSlide.at(-1);
+    let trail=lanes(tap.pressedMask);
+    const limit=dir<0?first(j.ms+early):last(j.ms+late);
+    for(let q=tap.q;trail&&(dir<0?q>=limit:q<=limit);q+=dir){
+      const curr=lanes(frame(q).padMask),prev=q?lanes(frame(q-1).padMask):0;
+      const entered=curr&~prev&adjacent(prev);
+      if(entered&(dir<0||q===tap.q?trail:adjacent(trail)))return q;
+      trail&=dir<0?prev:curr;
+    }
+    return null;
+  }
+
+  function flick(j){
+    const tap=strike(j,windows.flickTap);
+    if(tap.tier===3)return tap;
+    const tapOffsetMs=tap.offsetMs;
+    const candidates=[slideFrame(j,tap,1),slideFrame(j,tap,-1)].filter(q=>q!=null);
+    const slideQ=candidates.sort((a,b)=>Math.abs(a*dt-j.ms)-Math.abs(b*dt-j.ms))[0];
+    const slideOffsetMs=slideQ==null?null:offset(slideQ,j.ms);
+    const slideTier=slideQ==null?3:tierFor(windows.flickSlide,slideOffsetMs);
+    if(slideTier===3)return {...tap,tapOffsetMs,tier:2,offsetMs:windows.flickSlide.at(-1)[1],
+      reason:'late-no-slide',heaven:false};
+    return {...tap,tapOffsetMs,slideOffsetMs,slideQ,heaven:tap.heaven&&slideTier===0,
+      tier:Math.max(slideTier,tap.tier),offsetMs:slideTier>tap.tier?slideOffsetMs:tapOffsetMs};
+  }
+
+  // A curtain event has no lane and no owner. Share the actual result,
+  // including the selected frame, across every equal-time/equal-window row.
+  const airCache=new Map();
+  function impulse(ms,type){
+    const key=type+'/'+ms;
+    if(airCache.has(key))return airCache.get(key);
+    const ranges=windows[type],[early,late]=ranges.at(-1);
+    let best=miss('ir');
+    for(let q=first(ms+early);q<=last(ms+late);q++){
+      const d=offset(q,ms),tier=tierFor(ranges,d);
+      if(tier===3||tier>best.tier||tier===best.tier&&Math.abs(d)>=Math.abs(best.offsetMs))continue;
+      const f=frame(q);
+      if(type==='crush'?!f.irActive:!(f.enterMask||f.leaveMask||f.beamDir))continue;
+      if(type!=='crush'&&f.irWarp){
+        if(best.q==null)best.reason='warp';
+        continue;
+      }
+      best={tier,q,offsetMs:d,sensor:'ir',hand:null,irMask:f.irMask,enterMask:f.enterMask,leaveMask:f.leaveMask,beamDir:f.beamDir};
+    }
+    best.variant=type;
+    airCache.set(key,best);
     return best;
   }
-  // At a shared HOLD end / DOWN, the last beam crossing completes the
-  // sustain. Require an actual uninterrupted fall from IR to the deck
-  // within the same flight budget as the wave. Still grade every velocity.
-  function descent(h,k,n){
-    if(!downstrokes.has(h+'/'+k))return k;
-    // A free downward swing ends at deck height without pressing a key.
-    const end=sample(k)[h];
-    if(!end.pads.length&&!(n?.kind==='airhold'&&tailMotion(n)==='lower'&&Math.abs(end.z-.30*IR.zScale)<=.01))return k;
-    for(let f=k;f>Math.max(0,k-beamFrames);f--){
-      const a=sample(f-1)[h],b=sample(f)[h];
-      if(a.z<=b.z||strain(a,b))break;
-      if(a.air)return f-1;
+
+  // Index successful takeoffs and actions by sustain, including explicit
+  // action rows in imported charts. They can shelter nearby body ticks only
+  // on that same sustain, and never substitute for the action grade itself.
+  const protections=new Map();
+  for(const j of pc.judgments){
+    const p=notes.get(j.noteId)??j;
+    if(isAction(j,p)){
+      const a=impulse(j.ms,'action');
+      const [early,late]=windows.action[0];
+      if(a.tier===0)add(protections,j.kind==='airaction'?p.parentId??j.noteId:j.noteId,
+        {from:j.ms+early,to:j.ms+late,reason:'action-grace'});
+    }else if(airLong(j)&&j.role==='wave'){
+      const wave=impulse(j.ms,waveType(j,p));
+      if(wave.tier===0&&wave.offsetMs>0)add(protections,j.noteId,
+        {from:j.ms,to:wave.q*dt,reason:'takeoff'});
     }
-    return k;
   }
-  // Bridge only a continuous deck sweep out of a held ribbon into a
-  // simultaneous strike. Both real contacts must bracket the transfer.
-  function sweepBridge(p,cut){
-    const {from,to,outgoing,landing,ms}=cut,k=step(ms);
-    if(!outgoing||step(outgoing.ms)!==k)return k;
-    const hit=outgoing.note,end=sample(k);
-    if(!covers(end[from],hit.l,hit.r+1)||!covers(end[to],...spanAt(p,k*dt)))return k;
-    if(landing.ground&&!covers(end[to],landing.note.l,landing.note.r+1))return k;
-    for(let f=k;f>=k-sweepFrames;f--){
-      const a=sample(f-1),b=sample(f);
-      if(strain(a[from],b[from])||strain(a[to],b[to]))return k;
-      if(!b[from].pads.some(x=>a[from].pads.some(y=>Math.abs(x-y)*IR.pitch*HZ<=limits.tip)))return k;
-      if(covers(a[from],...spanAt(p,(f-1)*dt)))return f;
+
+  function body(j,p){
+    const air=airLong(j),ranges=air?windows.airBody:windows.groundBody;
+    const end=Math.floor(j.ms/dt+1e-9);
+    const start=first(j.ms+ranges.at(-1)[0]);
+    let result={...miss(air?'ir':'slider'),dtMs:null,dropMs:(end-start+1)*dt};
+    // A tick looks backwards only. A recovered interruption doesn't spoil
+    // it, and a future re-press cannot retrospectively repair it.
+    for(let q=Math.min(end,maxFrame);q>=start;q--){
+      const f=frame(q);
+      const mask=air?0:spanMask(...spanAt(p,q*dt));
+      if(air?!f.irActive:!(f.padMask&mask))continue;
+      const dtMs=offset(q,j.ms);
+      result={sensor:air?'ir':'slider',tier:tierFor(ranges,dtMs),q,dtMs,offsetMs:dtMs,
+        dropMs:(end-q)*dt,hand:air?null:source(f.L.padMask&mask,f.R.padMask&mask)};
+      break;
     }
-    return k;
-  }
-  function body(j,p,n,k,from){
-    const air=airborne(j);
-    const landing=air&&k===step(p.endMs)?{L:descent('L',k,n),R:descent('R',k,n)}:null;
-    let gap=0,drop=0,penalty=0,hand=null;
-    for(let f=Math.min(k,from+1);f<=k;f++){
-      const ms=f*dt,[l,r]=spanAt(p,ms);
-      let best=3;
-      for(const h of owners(n,ms)){
-        const a=sample(f)[h];
-        if(!(air?a.air||f>landing?.[h]:covers(a,l,r)))continue;
-        const cost=strain(sample(f-1)[h],a);
-        if(cost<best){best=cost;hand=h}
-      }
-      if(best===3&&transfers.has(n)){
-        const cut=transfers.get(n).find(c=>c?.landing&&f<step(c.ms)&&f>=step(c.ms)-sweepFrames);
-        if(cut&&f>=(cut.bridge??=sweepBridge(p,cut))){best=0;hand=cut.from}
-      }
-      if(best===3){gap++;drop=Math.max(drop,gap)}
-      else{gap=0;penalty=Math.max(penalty,best)}
+    if(air&&result.tier){
+      const grace=protections.get(j.noteId)?.find(g=>g.from<=j.ms&&j.ms<=g.to);
+      if(grace)return {...result,tier:0,reason:grace.reason};
     }
-    return {hand,dropMs:drop*dt,tier:Math.max(penalty,drop>=6||gap>=4?3:drop>=4?2:drop>=2?1:0)};
+    // Protect an early lift within the finite release window. An entirely
+    // unplayed ribbon cannot score its tail solely from an attached arrow.
+    if(!air&&result.tier>0&&result.tier<3&&tailAir(j,p))return {...result,tier:0,reason:'tail-air'};
+    return result;
   }
-  const events=pc.judgments.map(j=>{
-    const k=step(j.ms),p=geometry.get(j.noteId)??j,n=labels.get(j.noteId);
-    const prev=last.get(j.noteId);
-    last.set(j.noteId,k);
+
+  function mine(j){
+    const mask=keyMask(j);
+    for(let q=first(j.ms-mineRadiusMs);q<=last(j.ms+mineRadiusMs);q++){
+      if(Math.abs(q*dt-j.ms)<=mineRadiusMs+1e-7&&(frame(q).padMask&mask))
+        return {sensor:'slider',tier:3,q,offsetMs:offset(q,j.ms),reason:'damage'};
+    }
+    return {sensor:'slider',tier:0,reason:'avoided'};
+  }
+
+  return summarize(pc.judgments.map(j=>{
+    const p=notes.get(j.noteId)??j;
     let result;
-    if(j.kind==='mine'){
-      let hit=false;
-      for(let f=k-5;f<=k+5&&!hit;f++)hit=both.some(h=>covers(sample(f)[h],j.l,j.r+1));
-      result={tier:hit?3:0};
-    }else if(j.role==='tick'){
-      const start=prev??step(p.ms);
-      const grace=airborne(j)&&start===step(p.ms)?beamFrames:0;
-      result=body(j,p,n,k,start+grace);
-    }else result=head(j,p,n,k);
+    if(j.kind==='mine'||j.kind==='damage')result=mine(j);
+    else if(j.kind==='crush'||j.kind==='aircrush')result=impulse(j.ms,'crush');
+    else if(isAction(j,p))result=impulse(j.ms,'action');
+    else if(j.role==='tick')result=body(j,p);
+    else if(j.kind==='air'||airLong(j))result=impulse(j.ms,waveType(j,p));
+    else if(j.kind==='flick')result=flick(j);
+    else result=strike(j,tapWindow(exHead(j,p),easy));
     return {...j,...result,judgment:tiers[result.tier]};
-  });
-  return summarize(events);
+  }));
 }
