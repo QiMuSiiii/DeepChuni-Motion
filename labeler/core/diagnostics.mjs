@@ -127,6 +127,7 @@ export function diagnose(pc,activeNotes,doc,synth){
   }
   for(let k=0;k<synth.count;k++){
     const ms=k*dt;
+    let blendedPose;
     while(first<mines.length&&ms>mines[first].ms+72)first++;
     for(const state of states){
       const {h,prev,xs,vs,ids}=state,w=synth.sample(h,ms,k),t=synth.tracks[h];
@@ -144,7 +145,8 @@ export function diagnose(pc,activeNotes,doc,synth){
       }
       state.prev=w;
       let size=0,min=Infinity,max=-Infinity,leftId,rightId;
-      const raw=!(synth.masks?.[h]?.[k]??synth.mask[k])&&!w.anchored?synth.solver.tracks?.[h]:null;
+      const weight=synth.masks?.[h]?.[k]??synth.mask[k];
+      const raw=!weight&&!w.anchored?synth.solver.tracks?.[h]:null;
       const bits=raw?state.bits[k]:0;
       for(let i=0;i<5;i++){
         if(raw){
@@ -181,7 +183,17 @@ export function diagnose(pc,activeNotes,doc,synth){
         if(raw)solverSpan(state,k,ms,size);
         else if(leftId!==rightId)add('FINGER_SPAN_OVERFLOW',ms,h,[leftId,rightId]);
       }
-      state.size=size;state.exact=!!raw;
+      // A partially blended finger may already be lifted or still touching
+      // a solver key. Synthetic IK alone cannot tell which pads are down.
+      const mixed=weight>0&&weight<1&&!w.anchored;
+      if(mixed){
+        blendedPose??=synth.evalPoseAt(ms);
+        size=0;
+        for(const f of blendedPose[h].fingers)if(onDeck(f)){
+          xs[size]=f.tip.x;vs[size]=f.tip.deckV;ids[size++]=f.noteId;
+        }
+      }
+      state.size=size;state.exact=!!raw||mixed;
       if(!size||!mines[first]||mines[first].ms>ms+72)continue;
       for(let j=first;j<mines.length&&mines[j].ms<=ms+72;j++){
         const mine=mines[j];

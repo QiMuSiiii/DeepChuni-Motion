@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {fork,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtempSync,rmSync,readdirSync} from 'node:fs';
+import {existsSync,mkdtempSync,readFileSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {catalog,loadCatalog,parseRaw} from '../tools/labeler-server.mjs';
@@ -19,6 +19,7 @@ import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
 import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {onDeck,IR,dt,flightTime} from '../air-physics/air-sensor-refined.mjs';
 import {FREE_LEN} from '../runtime/v2/digit-ik.mjs';
+import {limits} from '../runtime/v2/motion-limits.mjs';
 
 // CI normally allocates a free port. A constrained local run can pin both
 // sequential labeler instances to the allowed loopback port.
@@ -1554,6 +1555,159 @@ test('edited L并 diagonal slide tracks full path and never drops when an unedit
     subPrimitive:'join',fingers:['L2','L3'],slideRelays:[],row:'auto'});
   const t2=synth(m,'hybrid'),j2=createJudgment(m.pc,t2,m.doc);
   for(const e of j2.events.filter(e=>e.noteId===86))assert.equal(e.tier,0,'both-edited slide 86 dropped at '+Math.round(e.ms)+'ms');
+});
+
+function joined(n,h){
+  const fingers=(h==='BOTH'?['L','R']:[h]).flatMap(s=>[s+'2',s+'3']);
+  Object.assign(n,{hand:h,fingers,primitive:'PALM_JOIN',subPrimitive:'join',verified:true,
+    source:'human_edited',slideRelays:[],gestureGroupId:null,contactX:null,row:'auto'});
+}
+function checkSpeed(t,h,from=0,to=t.count-1){
+  let prev=t.evalPoseAt(from*dt)[h],vx=0;
+  for(let k=from+1;k<=to;k++){
+    const p=t.evalPoseAt(k*dt)[h],w=t.sample(h,k*dt);
+    assert.ok(Math.abs(p.wrist.x-w.x)<1e-5&&Math.abs(p.palmHeightCm-w.zCm)<1e-5);
+    const dx=(p.wrist.x-prev.wrist.x)*IR.pitch*1000/dt;
+    const dy=(p.wrist.deckV-prev.wrist.deckV)*IR.depth*1000/dt;
+    const dz=(p.palmHeightCm-prev.palmHeightCm)*1000/dt;
+    assert.ok(Math.abs(dx)<=limits.x&&Math.hypot(dx,dy,dz)<=limits.arm&&dz<=IR.up&&-dz<=IR.down,h+' speed at '+k);
+    if(k>from+1)assert.ok(Math.abs(dx-vx)<=limits.armDxChange,h+' abrupt turn at '+k);
+    prev=p;vx=dx;
+  }
+}
+
+test('hybrid releases an obsolete slide relay and stages the free hand above the crossing',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\nslide 384 0-3 -> 768 12-15\nslide 768 0-3 -> 1152 12-15\ntap 1400 8-10'});
+  const [a,b]=m.doc.notes;
+  assert.ok(a.slideRelays.some(s=>s.hand==='R'));
+  assert.ok(m.timeline.tracks.R.pads.some(p=>p.some(q=>q?.j?.n?.id===a.noteId)));
+  joined(a,'L');joined(b,'R');
+  // Exercise both baseline metadata and a later solve with different owners.
+  for(const baseline of [a.solverBaseline,undefined]){
+    a.solverBaseline=baseline;
+    const t=synth(m,'hybrid'),first=Math.round(a.ms/dt),hit=Math.round(b.ms/dt);
+    let crossed=false;
+    for(let k=first;k<hit;k++){
+      const {L,R}=t.evalPoseAt(k*dt);
+      const [l,r]=spanAt(m.activeNotes[0],k*dt);
+      assert.ok(L.fingers.some(f=>onDeck(f)&&f.tip.x>=l&&f.tip.x<r));
+      assert.ok(!R.contact&&!R.irMask&&R.palmHeightCm>.30*IR.zScale);
+      assert.ok(R.fingers.every(f=>!onDeck(f)&&f.noteId!==a.noteId));
+      if(Math.abs(L.wrist.x-R.wrist.x)<1.5){
+        crossed=true;
+        assert.ok(R.palmHeightCm-L.palmHeightCm>=3.5);
+      }
+    }
+    assert.ok(crossed);
+    assert.ok(t.evalPoseAt(b.ms-250).R.wrist.x<4);
+    assert.ok(t.evalPoseAt(b.ms).R.fingers.some(f=>onDeck(f)&&f.tip.x<4));
+    assert.ok(t.masks.R.some(u=>u>0&&u<1)&&t.masks.R.includes(0));
+    for(const h of ['L','R'])checkSpeed(t,h);
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity!=='info'),[]);
+    assert.equal(createJudgment(m.pc,t,m.doc).final.score,1010000);
+  }
+});
+
+test('an isolated opposite-edge edit budgets the entry and exit blends in physical units',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\ntap 96 0-3\ntap 384 12-15\ntap 672 0-3'});
+  const [a,b,c]=m.doc.notes;
+  joined(b,'L');
+  const t=synth(m),hit=Math.round(b.ms/dt);
+  assert.equal(t.masks.L[Math.round(a.ms/dt)],0);
+  assert.equal(t.masks.L[Math.round(c.ms/dt)],0);
+  assert.equal(t.masks.L[hit],1);
+  assert.ok(t.masks.L.slice(0,hit).some(u=>u>0&&u<1));
+  assert.ok(t.masks.L.slice(hit).some(u=>u>0&&u<1));
+  checkSpeed(t,'L');
+  assert.equal(createJudgment(m.pc,t,m.doc).final.score,1010000);
+});
+
+test('a slide reversal and tap transitions round the wrist path while keeping the ribbon covered',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\nslide 192 0-3 -> 336 12-15 -> 480 0-3\ntap 576 12-15\ntap 768 0-3'});
+  for(const n of m.doc.notes)joined(n,'L');
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(m,mode),p=m.activeNotes[0];
+    checkSpeed(t,'L');
+    for(let k=Math.round(p.ms/dt);k<=Math.round(p.endMs/dt);k++){
+      const [l,r]=spanAt(p,k*dt);
+      assert.ok(t.evalPoseAt(k*dt).L.fingers.some(f=>onDeck(f)&&f.tip.x>=l&&f.tip.x<r));
+    }
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.code==='RAPID_REV'),[]);
+    assert.equal(createJudgment(m.pc,t,m.doc).final.score,1010000);
+  }
+});
+
+test('BOTH uses distinct halves of a shared tap and still reports forced collisions',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\ntap 96 6-9\ntap 288 4-6'});
+  const n=m.doc.notes[0];
+  joined(n,'BOTH');
+  for(const mode of ['annotations_only','hybrid']){
+    const t=synth(m,mode),{L,R}=t.evalPoseAt(n.ms);
+    assert.ok(R.wrist.x-L.wrist.x>=1.5);
+    assert.ok(L.fingers.some(f=>onDeck(f)&&f.tip.x>=6&&f.tip.x<8));
+    assert.ok(R.fingers.some(f=>onDeck(f)&&f.tip.x>=8&&f.tip.x<10));
+    assert.ok(!diagnose(m.pc,m.activeNotes,m.doc,t).some(i=>i.code==='HAND_COLLISION'));
+  }
+  n.contactX=8;
+  assert.ok(issues(m).some(i=>i.code==='HAND_COLLISION'));
+});
+
+// output/ is deliberately ignored by Git. Keep the same compact assignment
+// fixture runnable in a clean checkout. Lowercase denotes untouched prefill.
+function replayAssignments(doc){
+  const hands=
+    'LRLRLRLRLRLRLLLLLRLRLRLRLRLRLRLRLRLRLRLRLRLRLLLRLRLRLRLRLRLRLRLRLRLRLRLRRLRRLRLRLLLRLRLRRLRRRRRR'+
+    'RRRRRRRRRRRLLLLLLLLLLLLLLLLRRRRRRRRLLLLLLLLRRRRLLLLRRRRRRRRLLLLLRRRRRLLLLLRRRRRRLLLLLRRRRRLLLLLR'+
+    'RRRRRLRLRLRLRLRLRLRLRLRLRLRLRLRLRLRLRLRRLRRLRRLRRLRRLRRLRRLRRLRLRLRLRLRLRLRLRrLLRRRLLRLLRRRLLRLL'+
+    'RRRLLRLLRRRLLRLRLRRRLllRLRLrrRLllRLRLRRRLLLRLLRLRLRLRLRLRLrrRllLrrRllLrrRllLrrRllLrrRRRllLLLrrRR'+
+    'RllLLLrrrrRlllllrlrRLRlrlrBLRRRLLLRRRLLLrrRllLrrRllLLRRLRLLRRLRLLRRLRLLRRLRLRRRLLLRRRLLLLRRLRLLR'+
+    'RLRLRRRLLLrrRllLLRRLRLLRRLRLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRRRLLLRR'+
+    'RLLLRRRLLLRRRLLLLRLRLLRRLLRR';
+  assert.equal(hands.length,doc.notes.length);
+  for(const [i,n] of doc.notes.entries()){
+    const h=hands[i];
+    if(h===h.toLowerCase())continue;
+    joined(n,h==='B'?'BOTH':h);
+    if([14,15,152,153].includes(i)){n.subPrimitive='beat';n.fingers.push(h+'4')}
+    if(i>=600){n.subPrimitive='palm';n.fingers.push(h+'4',h+'5')}
+  }
+  label(doc.notes[115],'L','press');
+  label(doc.notes[87],'R','glide',['R5']);
+  assert.ok(splitRelay(doc.notes[87],34409.38271317421));
+  return doc;
+}
+
+test('3-2 full hybrid replay preserves 1051 criticals, relay clearance and bounded motion',async()=>{
+  const {input}=await loadCatalog('3-2'),m=await prefill(input);
+  const file=new URL('../output/labels/3-2.label.json',import.meta.url);
+  const docs=[replayAssignments(m.doc)];
+  if(existsSync(file))docs.push(JSON.parse(readFileSync(file,'utf8')));
+  for(const doc of docs){
+    assert.equal(doc.notes.length,604);
+    const t=createPoseSynth(m.pc,m.activeNotes,m.timeline,doc,'hybrid');
+    const diag=diagnose(m.pc,m.activeNotes,doc,t);
+    assert.deepEqual(diag.filter(i=>['HAND_COLLISION','OVERSPEED_X','OVERSPEED_ARM','RAPID_REV'].includes(i.code)),[]);
+    const j=createJudgment(m.pc,t,doc),result=j.at(doc.chart.durationMs+500);
+    assert.equal(result.score,1010000);
+    assert.equal(result.maxCombo,1051);
+    assert.deepEqual(result.counts,[1051,0,0,0]);
+    // A one-frame dropout can still receive CRITICAL. Check contact too.
+    assert.deepEqual(j.events.filter(e=>['slide','hold'].includes(e.kind)&&e.dropMs>0),[]);
+    for(const ms of [2400,2500,2600,2700,2800]){
+      const {L,R}=t.evalPoseAt(ms);
+      assert.ok(L.contact&&!R.contact&&!R.irMask&&R.wrist.x<L.wrist.x-4);
+    }
+    assert.ok(t.evalPoseAt(2824).R.fingers.some(f=>onDeck(f)&&f.tip.x<4));
+    for(let k=Math.round(34392/dt);k<=Math.round(34558/dt);k++){
+      const {L,R}=t.evalPoseAt(k*dt);
+      assert.ok(R.wrist.x-L.wrist.x>=1.5);
+      for(const [hand,i] of [[L,87],[R,88]]){
+        const [l,r]=spanAt(m.activeNotes[i],k*dt);
+        assert.ok(hand.fingers.some(f=>onDeck(f)&&f.tip.x>=l&&f.tip.x<r));
+      }
+    }
+    for(const h of ['L','R'])checkSpeed(t,h,Math.round(120000/dt),Math.round(124300/dt));
+  }
 });
 
 test('prefill defaults all hold and slide heads (and relay segments) to PALM_JOIN/join (并)',async()=>{

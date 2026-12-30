@@ -1,5 +1,5 @@
 import {IR,ease,flightTime,sampleHand,onDeck,dt,HZ} from '../../air-physics/air-sensor-refined.mjs';
-import {solveRigidDigitChain,U_ROOT,V_ROOT,STRIKE_ROW,REST_OFF} from '../../runtime/v2/digit-ik.mjs';
+import {solveRigidDigitChain,U_ROOT,V_ROOT,STRIKE_ROW,REST_OFF,ABD_CAP} from '../../runtime/v2/digit-ik.mjs';
 import {spanAt,mid} from '../../runtime/v2/group-planner.mjs';
 import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {clamp,mix,wristCurve,cosine} from './interp.mjs';
@@ -202,6 +202,9 @@ function targets(h,count,notes,active,mask){
         }
         const depth=rowDepth(shape,row,i);
         let tx=n.contactX==null?(l+r)/2:n.contactX+(l+r)/2-mid(p);
+        // Divide a shared key into two contact zones. Keep explicit contact
+        // overrides exact so a forced overlap is still diagnosable.
+        if(s.hand==='BOTH'&&n.contactX==null)tx+=direction*Math.min(1.4,(r-l)/4);
         if(k<start){
           const u=(k-prev.end)/(start-prev.end);
           tx=mix(prev.x,center,u)+(rub&&Math.abs(prev.x-center)<1?.26*Math.sin(2*Math.PI*u):0);
@@ -385,7 +388,7 @@ function targets(h,count,notes,active,mask){
       air[k]=n;
     }
   }
-  let last=-1,prevGround=NaN,catchUp=0;
+  let prevGround=NaN,catchUp=0;
   for(let k=0;k<count;k++){
     let sum=0,num=0;
     for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*refOffAt(k,i);num++}
@@ -403,15 +406,7 @@ function targets(h,count,notes,active,mask){
       const shift=x[k]-raw;
       if(Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
     }else{prevGround=NaN;catchUp=0}
-    if(!Number.isFinite(x[k]))continue;
-    const idle=h==='L'?4:12;
-    for(let j=last+1;j<k;j++){
-      const t=last<0?0:last;
-      x[j]=mix(last<0?idle:x[last],x[k],ease((j-t)/(k-t)));
-    }
-    last=k;
   }
-  x.fill(last<0?(h==='L'?4:12):x[last],last+1);
   // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
   // would snap sideways on the first airborne frame.
   for(let k=1;k<count;k++){
@@ -419,6 +414,33 @@ function targets(h,count,notes,active,mask){
     const shift=x[k-1]-x[k];
     if(Math.abs(shift)<1e-4)continue;
     for(let j=k;j<count&&z[j]>floor+.01;j++)if(Number.isFinite(x[j]))x[j]+=shift;
+  }
+  // On a quick return to the same side, strike nearer the inside edge of
+  // a wide key. Translate the entire joined grip and keep it still through
+  // the hold. Chords, explicit offsets and moving targets are constrained.
+  for(let k=0;k<count;k++){
+    const n=claims[k][0]?.n;
+    if(!n||k!==frame(n.ms)||n.hand==='BOTH'||n.contactX!=null||n.holdBodyPosture||
+       n.subPrimitive!=='join'||!['tap','hold'].includes(n.kind)||n.r-n.l<3)continue;
+    const end=Math.max(frame(n.endMs),k+2);
+    if(end>=count||claims.slice(k,end+1).some((list,i)=>list.length!==1||list[0].n!==n||air[k+i]))continue;
+    let a=k-1,b=end+1;
+    while(a>=0&&!Number.isFinite(x[a]))a--;
+    while(b<count&&!Number.isFinite(x[b]))b++;
+    if(a<0||b===count||(x[a]-x[k])*(x[b]-x[k])<=0)continue;
+    const d=Math.sign(x[b]-x[k]);
+    const demand=Math.max(Math.abs(x[a]-x[k])/(k-a),Math.abs(x[b]-x[k])/(b-end));
+    // Start using spare width at a quarter of the lateral speed budget
+    // and use the whole margin at half speed (before easing).
+    const bias=clamp(4*demand/laneStep-1,0,1);
+    if(!bias)continue;
+    let room=Infinity;
+    for(const p of tips)if(p.note[k])room=Math.min(room,d>0?n.r+1-p.x[k]:p.x[k]-n.l);
+    const shift=d*bias*clamp(room-.5,0,1.2);
+    for(let j=k;j<=end;j++){
+      x[j]+=shift;
+      for(const p of tips)if(p.note[j])p.x[j]+=shift;
+    }
   }
   // Build continuous per-frame hand posture tracks so consecutive strikes lock
   // hand spread/flatness and only morph on real posture changes or long idle.
@@ -547,6 +569,118 @@ function targets(h,count,notes,active,mask){
   return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape};
 }
 
+// A relay can split two coincident slide bodies. Use the free width of
+// each ribbon to make room for the arriving hand without lifting either
+// contact. Ease the outgoing hand aside before the overlap starts.
+function separateRelays({L,R},active){
+  const n=L.x.length,offset=new Float32Array(n);
+  const slide=(t,k)=>t.tips.find(p=>p.note[k]?.kind==='slide')?.note[k];
+  for(let k=0;k<n;k++){
+    if(!Number.isFinite(L.x[k]+R.x[k])||Math.abs(L.x[k]-R.x[k])>=2.4)continue;
+    const a=slide(L,k),b=slide(R,k);
+    if(!a||!b||!(a.slideRelays.length||b.slideRelays.length))continue;
+    const left=spanAt(active[a.eventIndex],k*dt),right=spanAt(active[b.eventIndex],k*dt);
+    if(left[0]>right[1]||right[0]>left[1])continue;
+    const order=midSpan(left)<=midSpan(right)?1:-1;
+    const shift=order*(2.4-order*(R.x[k]-L.x[k]))/2;
+    for(let j=Math.max(0,k-10);j<=Math.min(n-1,k+10);j++){
+      const value=shift*cosine(1-Math.abs(k-j)/10);
+      if(Math.abs(value)>Math.abs(offset[j]))offset[j]=value;
+    }
+  }
+  for(const [t,d] of [[L,-1],[R,1]])for(let k=0;k<n;k++){
+    if(!offset[k]||!Number.isFinite(t.x[k])||t.air[k]||t.holds[k])continue;
+    let shift=d*offset[k];
+    for(const p of t.tips){
+      const note=p.note[k];
+      if(!note)continue;
+      if(note.kind!=='slide'||note.contactX!=null){shift=0;break}
+      const [l,r]=spanAt(active[note.eventIndex],k*dt);
+      const room=shift<0?p.x[k]-l:r-p.x[k];
+      shift=Math.sign(shift)*Math.min(Math.abs(shift),Math.max(0,room-.1));
+    }
+    t.x[k]+=shift;
+    for(const p of t.tips)if(p.note[k])p.x[k]+=shift;
+  }
+}
+const midSpan=([l,r])=>(l+r)/2;
+
+// Integral of a cosine acceleration ramp, cruise, and symmetric braking.
+// Long ramps soften turns. Shorten the ramp when the travel needs more
+// cruise time, without clipping the endpoint or delaying the strike.
+function travel(a,b,frames,i,required=Math.abs(b-a)/(laneStep*.995)){
+  const ramp=clamp(1-required/frames,.001,.46);
+  const u=Math.min(i,frames-i)/frames;
+  const s=(u<ramp?(u-ramp/Math.PI*Math.sin(Math.PI*u/ramp))/2:u-ramp/2)/(1-ramp);
+  return mix(a,b,i*2<=frames?s:1-s);
+}
+function stageHand(t,h){
+  const {x,z}=t,n=x.length;
+  const neutral=h==='L'?4:12;
+  const idle=new Uint8Array(n);
+  for(let k=0;k<n;){
+    if(Number.isFinite(x[k])){k++;continue}
+    const a=k-1;
+    while(k<n&&!Number.isFinite(x[k]))k++;
+    const b=k,gap=b-a;
+    // At a chart boundary there is no obligation to rush from or back to
+    // neutral. A short pickup starts ready, a short tail stays in place.
+    const from=a>=0?x[a]:gap<=IDLE_TIMEOUT&&b<n?x[b]:neutral;
+    const to=b<n?x[b]:gap<=IDLE_TIMEOUT?from:neutral;
+    const stage=mix(neutral,(from+to)/2,.45);
+    // Settle near neutral during long breaks and start the approach well
+    // before the hit. Never spend a whole break drifting across the deck.
+    const approach=Math.min(Math.ceil(950/dt),Math.floor(gap*.6));
+    const settle=Math.min(Math.ceil(600/dt),gap-approach);
+    for(let j=a+1;j<b;j++){
+      const d=Math.min(a<0?Infinity:j-a,b===n?Infinity:b-j);
+      idle[j]=Math.min(255,d);
+      if(gap<=IDLE_TIMEOUT)x[j]=travel(from,to,gap,j-a);
+      else if(j<a+settle)x[j]=travel(from,stage,settle,j-a);
+      else if(j>b-approach)x[j]=travel(stage,to,approach,j-b+approach);
+      else x[j]=stage;
+      const hover=gap>IDLE_TIMEOUT?1.65*cosine(d/12):.35*cosine(d/6);
+      z[j]=Math.max(z[j],floor+hover);
+    }
+  }
+  // Round wrist corners over neighbouring samples. Keep the labelled
+  // pads fixed, using only a small amount of finger reach at contacts.
+  const path=x.slice();
+  for(let k=2;k<n-2;k++){
+    const mean=(path[k-2]+2*path[k-1]+3*path[k]+2*path[k+1]+path[k+2])/9;
+    if(Math.abs(mean-path[k])<.001)continue;
+    let target=mean;
+    if(!idle[k])for(let i=0;i<5;i++){
+      const p=t.tips[i];
+      if(!p.note[k])continue;
+      const root=p.x[k]-sign(h)*U_ROOT[i];
+      // Never move an already extended finger farther out of reach.
+      target=clamp(target,Math.min(path[k],root-ABD_CAP[i]),Math.max(path[k],root+ABD_CAP[i]));
+    }
+    x[k]=target;
+  }
+  return idle;
+}
+function planClearance(tracks,active){
+  const {L,R}=tracks,n=L.x.length;
+  separateRelays(tracks,active);
+  const left=stageHand(L,'L'),right=stageHand(R,'R');
+  // The hand with more free time passes above the working hand. Spread
+  // clearance in time so the lift anticipates the crossing even at speed.
+  for(let k=0;k<n;k++){
+    if(!left[k]&&!right[k])continue;
+    const distance=Math.abs(L.x[k]-R.x[k]);
+    if(distance>=4)continue;
+    const liftLeft=left[k]>right[k],t=liftLeft?L:R,idle=liftLeft?left:right;
+    const height=5.2*cosine((4-distance)/1.8);
+    for(let j=Math.max(0,k-10);j<=Math.min(n-1,k+10);j++){
+      if(!idle[j])continue;
+      const u=Math.min(idle[j]/7,1-Math.abs(k-j)/10);
+      t.z[j]=Math.max(t.z[j],floor+height*cosine(u));
+    }
+  }
+}
+
 // Evaluate one chain for collision candidates without building an entire pose.
 function digit(dir,i,track,k,x,rock,lift){
   const tip=track.tips[i],n=tip.note[k];
@@ -603,18 +737,26 @@ function blendJoint(a,b,u,floorZ=false){
   const z=mix(a.z,b.z,u);
   return {x:mix(a.x,b.x,u),deckV:mix(a.deckV,b.deckV,u),z:floorZ?Math.max(0,z):z,p:mix(a.p??0,b.p??0,u)};
 }
-function blendHand(raw,syn,u,t,k){
+function blendHand(raw,syn,u,t,k,bridge){
   const pick=u>=.5?syn:raw;
   const rawDeckV=raw.deckV??(raw.wrist.deckV-1.08);
-  const deckV=mix(rawDeckV,syn.deckV,u);
+  const deckV=bridge?.deckV??mix(rawDeckV,syn.deckV,u);
   const palm=blendJoint(raw.palm,syn.palm,u);
   const wrist=blendJoint(raw.wrist,syn.wrist,u);
   const elbow=blendJoint(raw.elbow,syn.elbow,u);
   const shoulder=blendJoint(raw.shoulder,syn.shoulder,u);
+  // Blend articulation in wrist-local coordinates on a retimed transfer.
+  const dx=bridge?bridge.x-wrist.x:0,dz=bridge?bridge.zCm/IR.zScale-palm.z:0;
+  const dv=deckV-mix(rawDeckV,syn.deckV,u);
+  function translate(q){
+    q.x+=dx;q.deckV+=dv;q.z=Math.max(0,q.z+dz);
+  }
+  if(bridge){translate(palm);translate(wrist)}
   const fingers=syn.fingers.map((sf,i)=>{
     const rf=raw.fingers[i],pf=u>=.5?sf:rf;
     const mcp=blendJoint(rf.mcp,sf.mcp,u),pip=blendJoint(rf.pip,sf.pip,u);
     const dip=blendJoint(rf.dip,sf.dip,u),tip=blendJoint(rf.tip,sf.tip,u,true);
+    if(bridge){translate(mcp);translate(pip);translate(dip);translate(tip)}
     const pressure=mix(rf.pressure??0,sf.pressure??0,u);
     const f={...pf,mcp,pip,dip,tip,pressure,
       targetLane:rf.targetLane!=null&&sf.targetLane!=null?mix(rf.targetLane,sf.targetLane,u):pf.targetLane};
@@ -629,6 +771,84 @@ function blendHand(raw,syn,u,t,k){
   Object.assign(hand,sampleHand(hand,IR));
   hand.airPhase=hand.contact?'触板':hand.irMask?'滞空':isAir?(t.z[k]>t.z[k-1]?'上升':'回落'):'悬停';
   return hand;
+}
+
+function bridgeEdits(notes,solver,masks,markRange){
+  const edited=new Map(notes.filter(isEdited).map(n=>[n.noteId,n]));
+  if(!edited.size)return;
+  for(const h of ['L','R']){
+    const m=masks[h],barrier=new Uint8Array(m.length),stale=new Set();
+    // Source labels may predate the running solver. Check the actual pad
+    // owners as well as the saved hand and relay assignment.
+    const pads=solver.tracks?.[h]?.pads??[];
+    for(const pad of pads)for(let k=0;k<m.length;k++){
+      const n=edited.get(pad[k]?.j?.n?.id);
+      if(!n||m[k]===1)continue;
+      const owner=n.slideRelays.find(s=>frame(s.startMs)<=k&&k<frame(s.endMs))?.hand??n.hand;
+      if(!sides(owner).includes(h)){
+        stale.add(n);
+        // Pad attack and release may extend beyond the nominal note.
+        if(k<frame(n.ms)||k>frame(n.endMs)+5)markRange(h,k,k);
+      }
+    }
+    for(const n of notes){
+      const base=n.solverBaseline;
+      if(!isEdited(n)){
+        for(const s of n.slideRelays.length?n.slideRelays:[n]){
+          if(sides(s.hand).includes(h))barrier.fill(1,frame(s.startMs??n.ms),frame(s.endMs)+1);
+        }
+      }else if(base&&(sides(base.hand).includes(h)||base.slideRelays?.some(s=>sides(s.hand).includes(h)))){
+        if(!sides(n.hand).includes(h)||n.slideRelays.length)stale.add(n);
+      }
+    }
+    for(const n of stale)markRange(h,frame(n.ms),frame(n.endMs)+5);
+    // A gap between owned strokes is one trajectory. Only return to the
+    // solver when an independent unedited stroke actually intervenes.
+    let last=-1,initial=true;
+    for(let k=0;k<m.length;k++){
+      if(m[k]===1){
+        if((initial||last>=0)&&k>last+1)m.fill(1,last+1,k);
+        last=k;
+      }else if(barrier[k]){last=-1;initial=false}
+    }
+    if(last>=0)m.fill(1,last+1);
+  }
+}
+
+// A cosine crossfade adds a velocity proportional to the separation of
+// the two paths. When that term exceeds the budget, plan the transfer in
+// physical space. Preserve ordinary fades and both authored endpoints.
+function retimeBlends(mask,at){
+  const bridge=new Map();
+  function required(a,b){
+    const x=(b.x-a.x)*IR.pitch,y=(b.deckV-a.deckV)*IR.depth,z=b.zCm-a.zCm;
+    return HZ*Math.max(Math.abs(x)/limits.x,Math.hypot(x,y,z)/limits.arm,z/IR.up,-z/IR.down);
+  }
+  for(let k=0;k<mask.length;k++){
+    if(!mask[k]||mask[k]===1)continue;
+    let a=Math.max(0,k-1),unsafe=false,prev=at(a);
+    while(k<mask.length&&mask[k]>0&&mask[k]<1){
+      const next=at(k++);
+      if(required(prev,next)>1)unsafe=true;
+      prev=next;
+    }
+    let b=Math.min(mask.length-1,k);
+    if(!unsafe&&required(prev,at(b))<=1)continue;
+    // Borrow more time from the raw side for a long reach.
+    while(required(at(a),at(b))>.6*(b-a)){
+      if(a>0&&!mask[a]&&!mask[a-1])a--;
+      else if(b+1<mask.length&&!mask[b]&&!mask[b+1])b++;
+      else break;
+    }
+    const from=at(a),to=at(b),duration=required(from,to)*1.01;
+    for(let j=a+1;j<b;j++){
+      const u=travel(0,1,b-a,j-a,duration);
+      bridge.set(j,{x:mix(from.x,to.x,u),zCm:mix(from.zCm,to.zCm,u),deckV:mix(from.deckV,to.deckV,u)});
+      if(mask[a]!==mask[b])mask[j]=mix(mask[a],mask[b],cosine((j-a)/(b-a)));
+    }
+    k=b;
+  }
+  return bridge;
 }
 
 export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
@@ -666,6 +886,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
       }
       for(const h of sides(n.hand))markRange(h,start,end);
     }
+    bridgeEdits(doc.notes,solver,masks,markRange);
   }
   const tracks={},curves={};
   let anchorRevision=0;
@@ -675,10 +896,10 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   }
   updateAnchors();
   for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h]);
+  planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
-  for(let k=0;k<count;k++)mask[k]=Math.max(masks.L[k],masks.R[k]);
   const index=ms=>clamp(frame(ms),0,count-1);
-  function sample(h,ms,k=index(ms)){
+  function baseWrist(h,k){
     const a=tracks[h],u=masks[h][k];
     let x=a.x[k],zCm=a.z[k],deckV=a.v[k];
     if(u<1){
@@ -688,7 +909,13 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
       zCm=mix((t?t.z[k]+.3:w.z-.06)*IR.zScale,zCm,u);
       deckV=mix(t ? .62+(t.rock?.[k]??0) : w.deckV-1.08,deckV,u);
     }
-    const base={x,zCm,deckV};
+    return {x,zCm,deckV};
+  }
+  const bridges={};
+  for(const h of ['L','R'])bridges[h]=retimeBlends(masks[h],k=>baseWrist(h,k));
+  for(let k=0;k<count;k++)mask[k]=Math.max(masks.L[k],masks.R[k]);
+  function sample(h,ms,k=index(ms)){
+    const base=bridges[h].get(k)??baseWrist(h,k);
     const w=doc.wristAnchors[h].length&&!original?curves[h](ms,base):base;
     if(w.anchored)w.zCm=Math.max(floor,w.zCm);
     return w;
@@ -706,7 +933,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
       if(w.anchored||u>=1)return rigid(h,w,tracks[h],k,xBody);
       if(u<=0)return {...raw[h]};
       const tr=tracks[h],synW={x:tr.x[k],zCm:tr.z[k],deckV:tr.v[k],anchored:false};
-      return blendHand(raw[h],rigid(h,synW,tr,k,synXBody),u,tr,k);
+      return blendHand(raw[h],rigid(h,synW,tr,k,synXBody),u,tr,k,bridges[h].get(k));
     };
     const L=evalSide('L',a,uL),R=evalSide('R',b,uR);
     const wristCrossed=L.wrist.x>R.wrist.x;
