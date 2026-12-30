@@ -50,7 +50,7 @@ async function jacket(id,signal){
 const SOUND_MODES=new Set(['all','judgments','guides','']);
 export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   let key,seq=0,life,cabinet,runtime,lastJudgment,lastMs,frame,lost=false,failed=false;
-  let audioCtx,sfxGain,sfxPlayer,sfxLibrary,sfxBytes;
+  let audioCtx,sfxGain,sfxPlayer,sfxLibrary,sfxBytes,soundPromise=null;
   const sim={};
   const soundMode=()=>{
     if(s.view.muted)return '';
@@ -65,21 +65,27 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
     return audioCtx??=s.audioContext=new Ctor({latencyHint:'interactive'});
   }
   async function ensureSound(){
+    if(sfxPlayer||soundPromise)return soundPromise;
     const ctx=context();
     if(!ctx||!cabinet)return;
-    if(ctx.state==='suspended')await ctx.resume().catch(()=>{});
-    sfxGain??=s.sfxGain=ctx.createGain();
-    sfxGain.gain.value=s.view.muted?0:s.view.volume;
-    try{sfxGain.connect(ctx.destination)}catch{/* Already connected. */}
-    await cabinet.host?.ensureSound?.();
-    const engine=runtime?.engine;
-    if(!engine?.createSfxPlayer||!engine?.loadSfxLibrary)return;
-    try{
-      sfxBytes??=await (await fetch(new URL('chunithm-sfx.bin',runtime.base))).arrayBuffer();
-      sfxLibrary??=await engine.loadSfxLibrary(ctx,sfxBytes);
-      const timeline=cabinet.host?.timeline??cabinet.timeline;
-      if(timeline&&!sfxPlayer)sfxPlayer=engine.createSfxPlayer({context:ctx,destination:sfxGain,library:sfxLibrary,timeline});
-    }catch{/* Preview host playback still runs when the local SFX graph is unavailable. */}
+    soundPromise=(async()=>{
+      try{
+        if(ctx.state==='suspended')await ctx.resume().catch(()=>{});
+        sfxGain??=s.sfxGain=ctx.createGain();
+        sfxGain.gain.value=s.view.muted?0:s.view.volume;
+        try{sfxGain.connect(ctx.destination)}catch{/* Already connected. */}
+        const hostReady=await cabinet.host?.ensureSound?.();
+        if(hostReady)return;
+        const engine=runtime?.engine;
+        if(!engine?.createSfxPlayer||!engine?.loadSfxLibrary)return;
+        sfxBytes??=await (await fetch(new URL('chunithm-sfx.bin',runtime.base))).arrayBuffer();
+        sfxLibrary??=await engine.loadSfxLibrary(ctx,sfxBytes);
+        const timeline=cabinet.host?.timeline??cabinet.timeline;
+        if(timeline&&!sfxPlayer)sfxPlayer=engine.createSfxPlayer({context:ctx,destination:sfxGain,library:sfxLibrary,timeline});
+      }catch{/* Preview host playback still runs when the local SFX graph is unavailable. */}
+      finally{soundPromise=null;}
+    })();
+    return soundPromise;
   }
   function syncSfx(anchor){
     if(sfxGain)sfxGain.gain.value=s.view.muted?0:s.view.volume;
@@ -101,7 +107,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   function dispose(){
     seq++;life?.abort();life=null;
     cabinet?.dispose();cabinet=null;key=null;s.extraResults=null;lastJudgment=null;lastMs=undefined;
-    sfxPlayer?.dispose?.();sfxPlayer=null;
+    sfxPlayer?.dispose?.();sfxPlayer=null;soundPromise=null;
     cancelAnimationFrame(frame);frame=null;
   }
   function failure(reason){

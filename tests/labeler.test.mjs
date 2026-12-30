@@ -1391,3 +1391,137 @@ test('hybrid mode smoothly blends joints across mask 0 -> 0.05 -> 0.5 -> 1 -> 0 
     prev=hyb;
   }
 });
+
+test('audioController never double-plays HTML <audio> alongside WebAudio master clock',async()=>{
+  const {audioController}=await import('../labeler/ui/audio-controller.mjs');
+  const makeDom=()=>{
+    const els=new Map();
+    const get=id=>{
+      if(!els.has(id)){
+        const el={id,dataset:{},value:id==='rate'?'1':id==='volume'?'0.8':'0',
+          textContent:'',title:'',attributes:{},
+          setAttribute(k,v){this.attributes[k]=v},click(){},blur(){}};
+        els.set(id,el);
+      }
+      return els.get(id);
+    };
+    return get;
+  };
+  class MockAudio{
+    constructor(){
+      this.paused=true;this.seeking=false;this.readyState=4;this.duration=120;
+      this.currentTime=0;this.volume=1;this.muted=false;this.playbackRate=1;
+      this.preservesPitch=true;this.src='';this.playCalls=0;this.pauseCalls=0;
+      MockAudio.instances.push(this);
+    }
+    play(){this.playCalls++;this.paused=false;return Promise.resolve()}
+    pause(){this.pauseCalls++;this.paused=true}
+    load(){}
+    removeAttribute(k){if(k==='src')this.src=''}
+  }
+  MockAudio.instances=[];
+
+  class MockAudioContext{
+    constructor(){this.state='running';this.currentTime=0}
+    resume(){this.state='running';return Promise.resolve()}
+    async decodeAudioData(){return {duration:120}}
+  }
+
+  let clockCreated=0,clockPlayCalls=0,clockPauseCalls=0;
+  function createMockClock(){
+    clockCreated++;
+    let attachedAudio=null,hasBuf=false,playing=false,ms=0,vol=1,muted=false;
+    return {
+      attachAudioElement(el){attachedAudio=el;if(el&&!el.paused)el.pause()},
+      attachAudioBuffer(_ctx,buf){
+        hasBuf=Boolean(buf);
+        if(hasBuf&&attachedAudio&&!attachedAudio.paused)attachedAudio.pause();
+      },
+      detachAudioBuffer(){hasBuf=false},
+      setOffsetMs(){},
+      setPlaybackRate(){},
+      setVolume(v,m){vol=v;if(m!==undefined)muted=Boolean(m);if(attachedAudio){attachedAudio.volume=vol;attachedAudio.muted=muted}},
+      seek(next){ms=next;return ms},
+      play(){
+        clockPlayCalls++;playing=true;
+        if(hasBuf){if(attachedAudio&&!attachedAudio.paused)attachedAudio.pause();}
+        else if(attachedAudio&&!muted&&vol>0){attachedAudio.play();}
+      },
+      pause(){clockPauseCalls++;playing=false;if(attachedAudio&&!attachedAudio.paused)attachedAudio.pause()},
+      tick(dtMs){if(playing)ms+=dtMs;return ms},
+      getSyncDiagnostics(){return {mode:hasBuf?'webaudio':'html5',hasAudioBuffer:hasBuf,playing}},
+      get currentMs(){return ms},
+      get isPlaying(){return playing},
+    };
+  }
+
+  const s={now:0,playing:false,doc:{chart:{durationMs:120000}},view:{volume:.8,muted:false,audioOffsetMs:0}};
+  let resolveDecode;
+  const decodeGate=new Promise(r=>{resolveDecode=r});
+  class GatedAudioContext extends MockAudioContext{
+    async decodeAudioData(){await decodeGate;return {duration:120}}
+  }
+  const ctrl=audioController(s,async()=>({available:true,url:'/api/music/1',source:'lxns'}),{
+    Audio:MockAudio,
+    AudioContext:GatedAudioContext,
+    $:makeDom(),
+    fetch:async()=>({arrayBuffer:async()=>new ArrayBuffer(8)}),
+    loadStudioAudioSync:async()=>{
+      await new Promise(r=>setTimeout(r,5));
+      return {createAudioMasterClock:createMockClock};
+    },
+  });
+  const htmlAudio=MockAudio.instances.at(-1);
+
+  // Concurrent startup ensureClock + load() must create only one master clock.
+  await ctrl.load(1,1);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(clockCreated,1,'exactly one master clock should be created');
+
+  // Start playing BEFORE WebAudio decode completes (HTML5 fallback inside master clock).
+  s.playing=true;
+  ctrl.seek(0);
+  assert.equal(clockPlayCalls,1);
+  assert.equal(htmlAudio.playCalls,1,'master clock starts HTML5 audio once while buffer decodes');
+  assert.equal(htmlAudio.paused,false);
+
+  // Now WebAudio buffer finishes decoding: HTML5 <audio> must pause immediately and NEVER restart.
+  resolveDecode();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(htmlAudio.paused,true,'HTML <audio> must be paused once WebAudio buffer attaches');
+
+  for(let i=0;i<5;i++)s.now=ctrl.step(16);
+  assert.ok(s.now>0,'master clock advances chart time');
+  assert.equal(htmlAudio.paused,true,'HTML <audio> stays paused across animation frames');
+  assert.equal(htmlAudio.playCalls,1,'HTML <audio>.play() must NOT be called again once WebAudio is active');
+
+  // Late metadata event and seek during WebAudio playback must not restart HTML <audio>.
+  htmlAudio.onloadedmetadata?.();
+  ctrl.seek(1000);
+  s.now=ctrl.step(16);
+  assert.equal(htmlAudio.paused,true);
+  assert.equal(htmlAudio.playCalls,1);
+
+  ctrl.pause();
+  s.playing=false;
+  assert.ok(clockPauseCalls>=1);
+  assert.equal(htmlAudio.paused,true);
+
+  // Fallback mode when audioSync is unavailable: HTML <audio> plays as sole BGM source.
+  const s2={now:0,playing:false,doc:{chart:{durationMs:120000}},view:{volume:.8,muted:false,audioOffsetMs:0}};
+  const ctrl2=audioController(s2,async()=>({available:true,url:'/api/music/2',source:'lxns'}),{
+    Audio:MockAudio,
+    AudioContext:MockAudioContext,
+    $:makeDom(),
+    fetch:async()=>({arrayBuffer:async()=>new ArrayBuffer(8)}),
+    loadStudioAudioSync:async()=>null,
+  });
+  const htmlAudio2=MockAudio.instances.at(-1);
+  await ctrl2.load(2,2);
+  s2.playing=true;
+  ctrl2.seek(500);
+  assert.equal(htmlAudio2.playCalls,1,'fallback plays HTML <audio> when audioSync is absent');
+  assert.equal(htmlAudio2.paused,false);
+  ctrl2.pause();
+  assert.equal(htmlAudio2.paused,true);
+});

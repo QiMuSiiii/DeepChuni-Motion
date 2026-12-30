@@ -43,11 +43,15 @@ function clockMs(clock){
   return Number.isFinite(value)?value:null;
 }
 
-export function audioController(s,request){
-  const audio=new Audio(),$=id=>document.getElementById(id),view=s.view;
+export function audioController(s,request,deps={}){
+  const AudioCtor=deps.Audio??globalThis.Audio;
+  const AudioCtx=deps.AudioContext??globalThis.AudioContext??globalThis.webkitAudioContext;
+  const fetchImpl=deps.fetch??globalThis.fetch;
+  const loadSync=deps.loadStudioAudioSync??(()=>loadStudioAudioSync(fetchImpl));
+  const $=deps.$??(id=>document.getElementById(id));
+  const audio=new AudioCtor(),view=s.view;
   let generation=0,blob,hasSource=false,rate=1,blocked=false,sourceUrl=null;
-  let audioSync=null,clock=null,audioCtx=null,decoded=null;
-  const AudioCtx=globalThis.AudioContext||globalThis.webkitAudioContext;
+  let audioSync=null,clock=null,clockPromise=null,audioCtx=null,decoded=null;
   function status(key,text){
     $('audioStatus').dataset.state=key;
     $('audioStatus').textContent=$('audioStatus').title=text;
@@ -59,31 +63,70 @@ export function audioController(s,request){
     s.audioContext=audioCtx;
     return audioCtx;
   }
+  function hasClockBuffer(){
+    return Boolean(decoded||clock?.getSyncDiagnostics?.()?.hasAudioBuffer);
+  }
+  function pauseHtmlAudio(){
+    if(!audio.paused)audio.pause();
+  }
+  function syncClock(ms,force){
+    if(!clock)return;
+    const target=Number.isFinite(ms)?ms:s.now;
+    if(force)clock.seek?.(target);
+    if(s.playing){
+      context()?.resume?.().catch(()=>{});
+      if(!clock.isPlaying)clock.play?.();
+    }else{
+      clock.pause?.();
+    }
+    if(hasClockBuffer())pauseHtmlAudio();
+  }
   async function ensureClock(){
     if(clock)return clock;
-    audioSync??=await loadStudioAudioSync();
-    if(!audioSync?.createAudioMasterClock)return null;
-    clock=audioSync.createAudioMasterClock({offsetMs:view.audioOffsetMs,sampleRate:48000});
-    clock.attachAudioElement?.(audio);
-    clock.setOffsetMs?.(view.audioOffsetMs);
-    clock.setPlaybackRate?.(rate);
-    clock.setVolume?.(view.muted?0:view.volume);
-    s.audioClock=clock;
-    return clock;
+    if(clockPromise)return clockPromise;
+    clockPromise=(async()=>{
+      try{
+        audioSync??=await loadSync();
+        if(!audioSync?.createAudioMasterClock)return null;
+        const created=audioSync.createAudioMasterClock({offsetMs:view.audioOffsetMs,sampleRate:48000});
+        pauseHtmlAudio();
+        created.attachAudioElement?.(audio);
+        created.setOffsetMs?.(view.audioOffsetMs);
+        created.setPlaybackRate?.(rate);
+        created.setVolume?.(view.volume,view.muted);
+        created.seek?.(s.now);
+        clock=created;
+        s.audioClock=clock;
+        if(s.playing){
+          context()?.resume?.().catch(()=>{});
+          clock.play?.();
+        }
+        return clock;
+      }finally{
+        clockPromise=null;
+      }
+    })();
+    return clockPromise;
   }
   async function attachDecoded(url,token){
     const ctx=context(),master=await ensureClock();
-    if(!ctx||!master?.attachAudioBuffer||!url)return;
+    if(!ctx||!master?.attachAudioBuffer||!url||token!==generation)return;
     try{
       if(ctx.state==='suspended')await ctx.resume().catch(()=>{});
-      const bytes=await (await fetch(url)).arrayBuffer();
+      const bytes=await (await fetchImpl(url)).arrayBuffer();
       if(token!==generation)return;
-      decoded=await ctx.decodeAudioData(bytes.slice(0));
+      const nextDecoded=await ctx.decodeAudioData(bytes.slice(0));
       if(token!==generation)return;
+      decoded=nextDecoded;
+      pauseHtmlAudio();
       master.attachAudioBuffer(ctx,decoded);
       master.setOffsetMs?.(view.audioOffsetMs);
       master.setPlaybackRate?.(rate);
-    }catch{decoded=null}
+      master.setVolume?.(view.volume,view.muted);
+      pauseHtmlAudio();
+    }catch{
+      if(token===generation)decoded=null;
+    }
   }
   function clear(){
     generation++;hasSource=blocked=false;sourceUrl=null;decoded=null;
@@ -99,30 +142,38 @@ export function audioController(s,request){
     audio.playbackRate=rate;
     clock?.setPlaybackRate?.(rate);
   }
-  function align(ms,force){
+  function alignFallback(ms,force){
+    if(clock)return syncClock(ms,force);
     if(!hasSource||audio.readyState===0||!Number.isFinite(audio.duration))return;
     const t=(ms+view.audioOffsetMs)/1000;
     const play=s.playing&&!view.muted&&t>=0&&t<audio.duration-.05;
     if(!play&&!audio.paused)audio.pause();
     const resume=play&&audio.paused&&!audio.seeking&&!blocked;
-    if(force||resume){
-      audio.currentTime=clamp(t,0,audio.duration);
-      clock?.seek?.(ms);
-    }
+    if(force||resume)audio.currentTime=clamp(t,0,audio.duration);
     if(resume){
       const token=generation;
       context()?.resume?.().catch(()=>{});
-      clock?.play?.();
       audio.play().catch(e=>{
         if(token===generation&&e.name!=='AbortError')blocked=true;
       });
-    }else if(!play)clock?.pause?.();
+    }
   }
-  const seek=ms=>{blocked=false;align(ms,true)};
-  audio.onloadedmetadata=()=>{setRate();seek(s.now)};
+  const seek=ms=>{blocked=false;if(clock)syncClock(ms,true);else alignFallback(ms,true)};
+  audio.onloadedmetadata=()=>{
+    setRate();
+    if(clock){
+      if(!hasClockBuffer())syncClock(s.now,true);
+      else pauseHtmlAudio();
+    }else{
+      seek(s.now);
+    }
+  };
   audio.onerror=()=>{if(hasSource&&audio.error)clear()};
   function use(url,key,text){
-    hasSource=true;sourceUrl=url;audio.preload='auto';audio.src=url;audio.load();setRate();status(key,text);
+    hasSource=true;sourceUrl=url;decoded=null;
+    clock?.pause?.();clock?.detachAudioBuffer?.();
+    pauseHtmlAudio();
+    audio.preload='auto';audio.src=url;audio.load();setRate();status(key,text);
     const token=generation;
     void ensureClock().then(()=>attachDecoded(url,token));
   }
@@ -144,11 +195,15 @@ export function audioController(s,request){
     clear();blob=URL.createObjectURL(file);use(blob,'local',file.name);e.target.value='';
   };
   function controls(){
-    $('volume').value=audio.volume=view.volume;
+    $('volume').value=view.volume;
     $('audioOffset').value=view.audioOffsetMs;
-    audio.muted=view.muted;
-    clock?.setVolume?.(view.muted?0:view.volume);
-    clock?.setOffsetMs?.(view.audioOffsetMs);
+    if(clock){
+      clock.setVolume?.(view.volume,view.muted);
+      clock.setOffsetMs?.(view.audioOffsetMs);
+    }else{
+      audio.volume=view.volume;
+      audio.muted=view.muted;
+    }
     if(s.sfxGain)s.sfxGain.gain.value=view.muted?0:view.volume;
     $('mute').textContent=view.muted?'🔇':'🔊';
     $('mute').setAttribute('aria-pressed',view.muted);
@@ -156,7 +211,7 @@ export function audioController(s,request){
   controls();setRate();status('none','无音频');
   void ensureClock();
   $('mute').onclick=()=>{view.muted=!view.muted;controls();seek(s.now);saveViewState(view)};
-  $('volume').oninput=e=>{audio.volume=view.volume=+e.target.value;controls();saveViewState(view,true)};
+  $('volume').oninput=e=>{view.volume=+e.target.value;controls();saveViewState(view,true)};
   $('audioOffset').onchange=e=>{
     view.audioOffsetMs=clamp(Math.round(+e.target.value/5)*5,-500,500);
     controls();seek(s.now);saveViewState(view);e.target.blur();
@@ -168,23 +223,26 @@ export function audioController(s,request){
     }));
   }
   s.audio={sfxAnchor,clock:()=>clock,context,sourceUrl:()=>sourceUrl};
-  return {load,seek,sfxAnchor,pause(){audio.pause();clock?.pause?.()},step(elapsedMs){
+  return {load,seek,sfxAnchor,pause(){clock?.pause?.();pauseHtmlAudio()},step(elapsedMs){
     if(clock){
+      if(s.playing&&!clock.isPlaying){
+        context()?.resume?.().catch(()=>{});
+        clock.play?.();
+      }
       const tick=clock.tick??clock.step;
       let next=null;
       try{
         const stepped=typeof tick==='function'?tick.call(clock,elapsedMs,s.now):null;
         next=Number.isFinite(stepped)?stepped:clockMs(clock);
       }catch{next=clockMs(clock)}
+      if(hasClockBuffer())pauseHtmlAudio();
       if(Number.isFinite(next)){
-        next=clamp(next,0,s.doc.chart.durationMs);
-        align(next,false);
-        return next;
+        return clamp(next,0,s.doc.chart.durationMs);
       }
     }
     const next=stepAudioClock({currentMs:s.now,durationMs:s.doc.chart.durationMs},
       {audio,hasSource,muted:view.muted,offsetMs:view.audioOffsetMs,rate,elapsedMs});
-    align(next,false);
+    alignFallback(next,false);
     return next;
   }};
 }
