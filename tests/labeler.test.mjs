@@ -1555,3 +1555,36 @@ test('edited L并 diagonal slide tracks full path and never drops when an unedit
   const t2=synth(m,'hybrid'),j2=createJudgment(m.pc,t2,m.doc);
   for(const e of j2.events.filter(e=>e.noteId===86))assert.equal(e.tier,0,'both-edited slide 86 dropped at '+Math.round(e.ms)+'ms');
 });
+
+test('prefill defaults all hold and slide heads (and relay segments) to PALM_JOIN/join (并)',async()=>{
+  const chart='bpm 0 180\nbeat 0 4/4\nhold 96..288 1-4\nslide 384 10-13 -> 576 2-5\ntap 672 6-7';
+  const raw=await prefill({chartText:chart});
+  const longRaw=raw.doc.notes.filter(n=>n.kind==='hold'||n.kind==='slide');
+  assert.equal(longRaw.length,2);
+  for(const n of longRaw){
+    assert.equal(n.primitive,'PALM_JOIN');
+    assert.equal(n.subPrimitive,'join');
+    assert.deepEqual(n.fingers,n.hand==='BOTH'?['L2','L3','R2','R3']:[n.hand+'2',n.hand+'3']);
+    assert.equal(n.solverBaseline.primitive,'PALM_JOIN');
+    assert.equal(n.solverBaseline.subPrimitive,'join');
+  }
+  const sRaw=synth(raw,'hybrid'),jRaw=createJudgment(raw.pc,sRaw,raw.doc);
+  assert.ok(jRaw.events.length>0);
+  assert.equal(jRaw.final.counts[3],0,'prefilled hold/slide should not MISS');
+  const {input}=await loadCatalog('3-2'),cat=await prefill(input);
+  const catLongs=cat.doc.notes.filter(n=>n.kind==='hold'||n.kind==='slide');
+  assert.ok(catLongs.length>=50);
+  for(const n of catLongs){
+    assert.equal(n.primitive,'PALM_JOIN','note '+n.noteId+' ('+n.kind+') should default to PALM_JOIN');
+    assert.equal(n.subPrimitive,'join','note '+n.noteId+' ('+n.kind+') should default to join');
+    const expectedFingers=n.hand==='BOTH'?['L2','L3','R2','R3']:[n.hand+'2',n.hand+'3'];
+    assert.deepEqual(n.fingers,expectedFingers,'note '+n.noteId+' fingers');
+    for(const seg of n.slideRelays){
+      assert.equal(seg.primitive,'PALM_JOIN');
+      assert.equal(seg.subPrimitive,'join');
+      const segFingers=seg.hand==='BOTH'?['L2','L3','R2','R3']:[seg.hand+'2',seg.hand+'3'];
+      assert.deepEqual(seg.fingers,segFingers);
+    }
+  }
+  validateLabelDocument(cat.doc,cat.doc.chart);
+});

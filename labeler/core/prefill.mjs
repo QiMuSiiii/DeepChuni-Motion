@@ -3,7 +3,7 @@ import {extractNoteFeatures} from '../../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../../runtime/v2/contacts.mjs';
 import {IR} from '../../air-physics/air-sensor-refined.mjs';
 import {mid} from '../../runtime/v2/group-planner.mjs';
-import {VERSION,gestures,primitives,sortFingers,sides,airborne,sustained,sections,statistics,segment} from './schema.mjs';
+import {VERSION,gestures,primitives,sortFingers,sides,airborne,sustained,groundLong,sections,statistics,segment} from './schema.mjs';
 
 async function digest(...parts){
   const buf=await new Blob(parts).arrayBuffer();
@@ -24,6 +24,7 @@ export function technique(n,e){
   const c=e.control;
   if(e.airDip||c==='airDip')return 'air_dip';
   if(airborne(n))return n.kind==='air'?'air_wave':'air_hold';
+  if(groundLong(n)||n.kind==='hold'||n.kind==='slide')return 'join';
   if(n.kind==='flick'||c==='precision'||c==='flick')return 'flick';
   if(c==='rub'||(!c&&e.role==='RUB'))return n.isEx?'rub_ex':'rub_protect';
   const sub={join:'join',palm:'palm',spread:'palm',beat:'beat',red:'sweep',stair:'sweep',glide:'glide',
@@ -50,7 +51,8 @@ function relays(n,timeline){
     const startMs=Math.max(ms-50,last.startMs+1);
     if(startMs>=n.endMs)break;
     last.endMs=startMs;
-    list.push({...segment(n),startMs,hand,fingers:sortFingers(holding(hand).map(f=>f.id)),handoffMode:'overlap_relay'});
+    const relayFingers=groundLong(n)?sortFingers(sides(hand).flatMap(h=>[h+'2',h+'3'])):sortFingers(holding(hand).map(f=>f.id));
+    list.push({...segment(n),startMs,hand,fingers:relayFingers,handoffMode:'overlap_relay'});
     candidate=null;count=0;
   }
   return list.length>1?list:[];
@@ -76,10 +78,12 @@ export async function prefill(input,mode='full'){
     const e=timeline.noteFingerMap[base.noteId]??{};
     const subPrimitive=technique(base,e),primitive=primitives.find(k=>Object.hasOwn(gestures[k],subPrimitive));
     const hand=['BOTH','LR','RL','L+R'].includes(e.hand)?'BOTH':['L','R'].includes(e.hand)?e.hand:mid(base)<8?'L':'R';
-    const fingers=sortFingers(sides(hand).flatMap(h=>{
-      const a=e.fingers?.filter(f=>f[0]===h);
-      return a?.length?a:[h+'3'];
-    }));
+    const fingers=groundLong(base)||base.kind==='hold'||base.kind==='slide'
+      ?sortFingers(sides(hand).flatMap(h=>[h+'2',h+'3']))
+      :sortFingers(sides(hand).flatMap(h=>{
+        const a=e.fingers?.filter(f=>f[0]===h);
+        return a?.length?a:[h+'3'];
+      }));
     const n={...base,hand,primitive,subPrimitive,fingers,row:'auto',contactX:null,crossIntent:'auto',
       gestureGroupId:e.gestureId==null?null:String(e.gestureId),airAction:airborne(base)?airDefaults(base):null,
       verified:false,source:'solver_prefill',ambiguous:false,comment:''};
