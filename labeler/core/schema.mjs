@@ -120,7 +120,7 @@ export function validateLabelDocument(doc,expected){
     n.slideRelays.forEach(s=>checkGesture(s,i));
     check(crosses.includes(n.crossIntent)&&(n.contactX===null||range(n.contactX,0,16))&&nullableString(n.gestureGroupId)&&
       typeof n.verified==='boolean'&&typeof n.ambiguous==='boolean'&&typeof n.comment==='string'&&
-      ['solver_prefill','human_edited','human_confirmed'].includes(n.source),'无效标注属性 #'+i);
+      ['solver_prefill','model_prefill','human_edited','human_confirmed'].includes(n.source),'无效标注属性 #'+i);
     const a=n.airAction;
     check(a===null||(['raise','hold','lower','wave','dip','air_dip'].includes(a.motion)&&nullableString(a.dir)&&
       range(a.peakCm,0,40)&&(a.targetX===null||range(a.targetX,0,16))),'无效 AIR 参数 #'+i);

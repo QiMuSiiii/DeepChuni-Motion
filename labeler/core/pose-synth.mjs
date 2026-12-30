@@ -367,7 +367,8 @@ function planPalmFlicks(claims,tips,shapes,dir){
     if(chord.length===1&&!wideFlick(hit.s,r-l,hit.ids.length))continue;
     // Keep explicitly chosen pads for a solo stroke. Chords can have
     // duplicate labels on every key, so allocate the spread only once.
-    const ids=chord.length===1&&hit.n.source==='human_edited'?hit.ids:[0,1,2,3,4];
+    const explicit=hit.n.source!=='solver_prefill'||hit.n.verified;
+    const ids=chord.length===1&&explicit?hit.ids:[0,1,2,3,4];
     const off=flickOffsets(ids,r-l);
     const mean=ids.reduce((sum,i)=>sum+off[i],0)/ids.length;
     const center=ids.length===4?clamp((l+r)/2,2,14):(l+r)/2;
@@ -1458,7 +1459,13 @@ function retimeBlends(mask,at){
   return bridge;
 }
 
-export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
+export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid',{ignoreProvenance=false}={}){
+  // Work on a private view so review flags never resolve competing pads
+  // during a model evaluation, including nested solo/compound strokes.
+  if(ignoreProvenance){
+    if(mode!=='annotations_only')throw Error('Neutral evaluation requires annotations_only');
+    doc={...doc,notes:doc.notes.map(n=>({...n,source:'model_prefill',verified:false}))};
+  }
   const {tails,throughMs}=groundTailFlights(pc,doc.notes);
   // Keep playback duration unchanged. A final TAP can start an UP flight
   // on the very last chart frame, before any beam has been crossed.
@@ -1629,5 +1636,5 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   function evalDigit(h,k,i,w){
     return digit(sign(h),i,tracks[h],k,w.x,w.deckV-.62,Math.max(0,w.zCm/IR.zScale-.30));
   }
-  return {mode,count,mask,masks,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors,get anchorRevision(){return anchorRevision}};
+  return {mode,ignoreProvenance,count,mask,masks,tracks,solver,evalPoseAt,sample,evalDigit,updateAnchors,get anchorRevision(){return anchorRevision}};
 }
