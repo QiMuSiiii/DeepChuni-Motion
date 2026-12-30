@@ -103,7 +103,12 @@ test('a moving slide flattens on its moving body and obeys wrist height',async()
   m.doc.wristAnchors.R.push({ms:1200,x:6,zCm:20,deckV:.62,interp:'pchip'});
   t.updateAnchors();assert.ok(t.anchorRevision>before);
   assert.ok(!t.evalPoseAt(1200).R.palmSpan);
-  assert.ok(createJudgment(m.pc,t,m.doc).events.some(j=>j.role==='tick'&&j.tier===3));
+  // The isolated anchor leaves a 125 ms gap, within the ATTACK grace.
+  const lifted=createJudgment(m.pc,t,m.doc).events.find(j=>j.ms===1200);
+  assert.deepEqual([lifted.dtMs,lifted.tier],[-125,2]);
+  m.doc.wristAnchors.R.unshift({...m.doc.wristAnchors.R[0],ms:1100});
+  t.updateAnchors();
+  assert.equal(createJudgment(m.pc,t,m.doc).events.find(j=>j.ms===1200).tier,3);
   m.doc.wristAnchors.R.length=0;t.updateAnchors();
   assert.equal(createJudgment(m.pc,t,m.doc).final.score,1010000);
 });
@@ -116,7 +121,8 @@ function simulate(judgments,pose,notes=[]){
 }
 test('120 Hz timing, EX window, score, gauge, seek and MISS combo break',()=>{
   const rows=[1,2,3,4,5].map(i=>event(i*1000,'tap',i));
-  const hits=new Set([120,245,368,600]);
+  // Eight frames (66.667 ms) are still JUSTICE. Nine give ATTACK.
+  const hits=new Set([120,245,369,600]);
   const r=simulate(rows,k=>hand(hits.has(k)?[4]:[]));
   assert.deepEqual(r.events.map(j=>j.judgment),[...tiers,tiers[0]]);
   assert.equal(r.at(999).score,0);assert.equal(r.at(1000).score,202000);
@@ -130,28 +136,38 @@ test('120 Hz timing, EX window, score, gauge, seek and MISS combo break',()=>{
 test('ground contact uses actual geometry, detects a wrist warp, requires motion for flicks',()=>{
   const single=(pose,kind)=>simulate([event(1000,kind)],pose).events[0].tier;
   assert.equal(single(()=>hand([5])),3);
-  assert.equal(single(k=>hand(k>=112?[4]:[])),2);
-  assert.equal(single(()=>({...hand(),palmSpan:[2,5]})),0);
+  assert.equal(single(k=>hand(k>=112?[4]:[])),1);
+  assert.equal(single(k=>({...hand(),palmSpan:k>=120?[2,5]:null})),0);
   assert.equal(single(k=>hand(k>=120?[4]:[],k>=120?4:14)),3);
   assert.equal(single(()=>hand([4]),'flick'),3);
-  assert.equal(single(k=>hand([4],4+(k-120)*.15),'flick'),0);
-  const jacks=simulate([event(1000),event(1100,'tap',1)],()=>hand([4]));
+  // The slider sees physical cells, not wrist motion above fixed tips.
+  assert.equal(single(k=>hand(k>=120?[4]:[],4+(k-120)*.15),'flick'),2);
+  assert.equal(single(k=>hand(k<120?[]:[k<123?4:5]),'flick'),0);
+  const jacks=simulate([event(1000),event(1100,'tap',1)],k=>hand(k>=120?[4]:[]));
   assert.deepEqual(jacks.final.counts,[1,0,0,1]);
 });
-for(const kind of ['hold','slide'])test(kind+' catches mid-interval drops despite recovered tick contact',()=>{
+for(const kind of ['hold','slide'])test(kind+' uses the last contact at the tick after a mid-interval release',()=>{
   const rows=[event(1000,kind),event(1200,kind,0,'tick'),event(1400,kind,0,'tick')];
-  const r=simulate(rows,k=>hand(k>=127&&k<136?[]:[4]));
-  assert.deepEqual(r.events.map(j=>j.tier),[0,3,0]);
-  assert.equal(r.events[1].dropMs,75);assert.equal(r.final.combo,1);
+  const r=simulate(rows,k=>hand(k<120||k>=127&&k<136?[]:[4]));
+  assert.deepEqual(r.events.map(j=>j.tier),[0,0,0]);
+  assert.equal(r.events[1].dropMs,0);assert.equal(r.final.combo,3);
+  const dropped=simulate(rows,k=>hand(k===120||k>=145?[4]:[]));
+  assert.deepEqual(dropped.events.map(j=>j.tier),[0,3,0]);
+  assert.equal(dropped.final.combo,1);
 });
 test('AIR waves, sustained IR breaks, actions and crush use height, not ground touches',()=>{
   for(const kind of ['air','airhold','airslide','airaction','crush']){
     const rows=[event(1000,kind,0,kind==='crush'?'particle':'wave')];
     assert.equal(simulate(rows,()=>hand([4])).final.score,0);
-    assert.equal(simulate(rows,()=>hand([],4,IR.peak)).final.score,1010000);
+    // Static occupancy sustains a ribbon or crush particle, but only a
+    // transition through the shared curtain can start a wave or action.
+    assert.equal(simulate(rows,()=>hand([],4,IR.peak)).final.score,kind==='crush'?1010000:0);
+    assert.equal(simulate(rows,k=>hand([],4,k<120?1:IR.peak)).final.score,1010000);
     if(kind==='airhold'||kind==='airslide'){
       rows.push(event(1400,kind,0,'tick'));
-      assert.equal(simulate(rows,k=>hand([],4,k>130&&k<150?1:IR.peak)).events[1].tier,3);
+      assert.equal(simulate(rows,k=>hand([],4,k>130&&k<150?1:IR.peak)).events[1].tier,0);
+      assert.equal(simulate(rows,k=>hand([],4,k===120?IR.peak:1)).events[1].tier,1);
+      assert.equal(simulate(rows,()=>hand()).events[1].tier,3);
     }
   }
 });
