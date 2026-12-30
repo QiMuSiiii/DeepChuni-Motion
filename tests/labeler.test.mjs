@@ -2332,6 +2332,54 @@ test('Solstånd 710-3 relay sweeps and both flick landings stay critical with sa
   }
 });
 
+test('Solstånd 710-3 at 78.088s lands both AIR-HOLDs, swipes on deck, then raises both hands',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input);
+  const note=id=>m.doc.notes.find(n=>n.noteId===id);
+  // Reproduce the saved hand assignments without depending on a local label file.
+  for(const [id,h] of [[639,'L'],[643,'R'],[645,'R'],[649,'R']])
+    Object.assign(note(id),{hand:h,fingers:[h+'3'],verified:id!==649,source:'human_edited'});
+  for(const id of [639,645])note(id).airAction.tailMotion='lower';
+  for(const id of [646,648])Object.assign(note(id),{verified:true,source:'human_edited'});
+  const k=atFrame(note(646).ms);
+  assert.equal(k,9371);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+    const hits=j.events.filter(e=>atFrame(e.ms)===k);
+    assert.deepEqual(hits.map(e=>e.noteId),[639,641,646,647,648,649]);
+    assert.deepEqual(hits.map(e=>e.tier),[0,0,0,0,0,0],mode);
+    assert.deepEqual(hits.slice(0,2).map(e=>e.dropMs),[0,0]);
+    for(const [h,flick,raise] of [['L',646,647],['R',648,649]]){
+      const hand=i=>t.evalPoseAt(i*dt)[h];
+      assert.equal(hand(k-1).contact,false);
+      assert.equal(hits.find(e=>e.noteId===flick).q,k);
+      for(let i=k;i<=k+5;i++)assert.deepEqual(downIds(hand(i)),[h+'2',h+'3']);
+      assert.ok((hand(k+5).wrist.x-hand(k).wrist.x)*(h==='L'?-1:1)>=.45);
+      assert.equal(hand(k+6).contact,false);
+      const wave=hits.find(e=>e.noteId===raise);
+      assert.equal(wave.hand,h);
+      assert.ok(wave.q>k+5&&hand(wave.q).irMask);
+      checkSpeed(t,h,k-10,wave.q+2);
+    }
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>
+      i.severity!=='info'&&i.ms<=(k+15)*dt&&i.endMs>=(k-10)*dt),[]);
+  }
+});
+
+test('a standalone flick finishes on deck before a same-hand AIR-HOLD without a separate raise',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nflick 192 8-15\n  airhold -> 384\ntap 576 2-4'});
+  const [flick,hold]=m.doc.notes,k=atFrame(flick.ms);
+  label(flick,'R','flick',['R2','R3']);
+  Object.assign(hold,{hand:'R',fingers:['R3'],verified:true,source:'human_edited',slideRelays:[]});
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),events=createJudgment(m.pc,t,m.doc).events;
+    assert.equal(events[0].q,k);
+    assert.deepEqual(events.filter(e=>e.ms<=hold.endMs&&e.tier!==0),[]);
+    for(let i=k;i<=k+5;i++)assert.deepEqual(downIds(t.evalPoseAt(i*dt).R),['R2','R3']);
+    assert.ok(t.evalPoseAt((k+10)*dt).R.irMask);
+    checkSpeed(t,'R',k-1,k+15);
+  }
+});
+
 test('a real drop through a relay, a lost landing or an early unheld slide still misses',async()=>{
   const m=await solstandRelay(),a=m.doc.notes,bar=a[294],k=atFrame(a[301].ms);
   const pc={...m.pc,judgments:m.pc.judgments.filter(e=>e.noteId===294)};

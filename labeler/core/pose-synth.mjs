@@ -311,7 +311,35 @@ function sweepExits(exits,claims,tips,x,z){
     }
   }
 }
-function targets(h,count,notes,active,mask,markRange,slideTails,relays){
+// Reserve the entire deck stroke before starting a same-hand flight. A
+// DOWN or incoming relay already starts above the deck. Shared grips and
+// the gaps within a flick chain have their own contact schedules.
+function planFlickTakeoffs(clusters,claims,tips,rawFlick){
+  for(const [i,flight] of clusters.entries()){
+    const start=flight.begin;
+    if(start!==flight.items[0].start)continue;
+    const hit=claims[start]?.find(c=>c.flick&&c.start===start);
+    if(!hit||hit.stop-start!==hit.plan?.frames||rawFlick(hit.n,start))continue;
+    if(claims.slice(start,hit.stop+1).some(list=>list.length!==1))continue;
+    const arrival=clusters[i-1],landing=arrival?.land===start;
+    // Give the incoming fall one more frame to clear the beam before
+    // the rebound, without moving its landing or the next hold's end.
+    if(landing){
+      arrival.down++;
+      arrival.tail--;
+    }
+    // Leave braking room for the change of direction into the wave.
+    const step=.95*limits.armDxChange/(IR.pitch*HZ);
+    for(const id of hit.ids){
+      const path=tips[id].x;
+      for(let k=start+1;k<=hit.stop;k++)path[k]=approach(path[k-1],path[k],step);
+    }
+    flight.roll=landing?2:1;
+    flight.begin=hit.stop;
+    flight.flick=hit;
+  }
+}
+function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
@@ -461,6 +489,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays){
       stroke(n,s,start,end,!!enter?.landing);
     });
   }
+  planFlickTakeoffs(clusters,claims,tips,rawFlick);
   const heldWrist=planHeldChords(claims,active,direction,tips,frameShape);
   // A solver grip may start releasing before the last Hold or Slide sample. Use
   // the displayed prefill for self-contained grips, leaving dense transfers,
@@ -510,12 +539,15 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays){
     }
     frameShape[k]=sh;
   }
+  const riseStep=IR.up*.995/HZ;
   for(const cluster of clusters){
     const {up,down,peak,begin,tail}=cluster;
     let prevX=NaN;
     for(let k=Math.max(0,begin);k<=Math.min(count-1,cluster.land);k++){
       const u=ease(Math.min((k-begin)/up,1-(k-tail)/down));
-      const height=mix(floor,peak,u);
+      const height=cluster.flick&&k>begin?
+        floor+Math.min((k-begin+cluster.roll)*riseStep,(peak-floor)*ease(1-(k-tail)/down)):
+        mix(floor,peak,u);
       if(z[k]>height+1e-6)continue;
       z[k]=Math.max(z[k],height);
       const covering=cluster.items.filter(item=>{
@@ -690,6 +722,14 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays){
     const shift=x[k-1]-x[k];
     if(Math.abs(shift)<1e-4)continue;
     for(let j=k;j<count&&z[j]>floor+.01;j++)if(Number.isFinite(x[j]))x[j]+=shift;
+  }
+  // Carry the swipe into takeoff, then ease out its lateral offset so
+  // the next landing still approaches the intended lane.
+  for(const c of clusters)if(c.flick){
+    const {begin,land,flick}=c;
+    const dx=x[begin]-x[flick.start];
+    for(let k=begin+1;k<=land&&z[k]>floor+.01;k++)
+      x[k]-=dx*cosine((k-begin)/(c.up+2));
   }
   // A DOWN can land on a different lane. Cross the distance while
   // airborne, reserving arm speed for the simultaneous vertical fall.
@@ -868,7 +908,20 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays){
       }
     }
   }
-  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape,pressStarts:phrases.starts,pressEnds:phrases.ends};
+  // The wrist rolls up over the planted fingers for the last one or two
+  // samples. Solve the extra reach with rigid IK, then relax the grip
+  // during ascent. Waiting to move the wrist until release would require
+  // exceeding IR.up to reach the beam after a landing.
+  const extension=[];
+  for(const {flick,begin,roll,land,up} of clusters)if(flick){
+    for(let k=begin-roll+1;k<Math.min(count,land,begin+up);k++){
+      const u=Math.max(0,(k-begin)/up);
+      const reach=Math.min(k-begin+roll,roll)*riseStep*(1-cosine(u));
+      if(k<=begin)z[k]=floor+reach;
+      extension[k]={begin,reach:reach/IR.zScale,pressure:1-u};
+    }
+  }
+  return {x,z,v,tips,air,holds,flat,off,rowV,press,extension,shape:frameShape,pressStarts:phrases.starts,pressEnds:phrases.ends};
 }
 
 // A relay can split two coincident slide bodies. Use the free width of
@@ -996,8 +1049,10 @@ function digit(dir,i,track,k,x,rock,lift){
   // Solve at a fixed origin to avoid the IK module's absolute 6-lane height cap.
   const root={x:dir*U_ROOT[i],deckV:1.04+V_ROOT[i]/3,z:1.82+(i ? .33 : .28),p:-.075};
   const p=n?track.press[i][k]:(lift>.014?track.press[i][k]:0);
+  const roll=track.extension[k];
+  const extension=roll&&tip.note[roll.begin]?Math.min(lift,roll.reach):0;
   const target={x:n?tip.x[k]-x:dir*track.off[i][k],v:n?tip.v[k]:track.rowV[i][k],
-    pressure:p,isAir:lift>.8,overhang:true,rebound:0};
+    pressure:extension?roll.pressure:p,isAir:!extension&&lift>.8,overhang:true,rebound:-extension};
   const chain=solveRigidDigitChain(i,root,target,track.flat[k],1.82,0);
   for(const name of ['mcp','pip','dip','tip']){
     const q=chain[name];q.x+=x;q.deckV+=rock;q.z+=lift-1.82;
@@ -1008,7 +1063,7 @@ function digit(dir,i,track,k,x,rock,lift){
 }
 function rigid(h,b,t,k,xBody){
   const dir=sign(h),{x,zCm,deckV}=b,rock=deckV-.62,lift=Math.max(0,zCm/IR.zScale-.30);
-  const y=1.04+rock,z=Math.max(.30,zCm/IR.zScale),isAir=lift>.8;
+  const y=1.04+rock,z=Math.max(.30,zCm/IR.zScale),isAir=lift-(t.extension[k]?.reach??0)>.8;
   const joint=(x,deckV,z,p)=>({x,deckV,z,p});
   const air=t.air[k],hold=t.holds[k],flattened=hold?.blend>=.5&&!isAir;
   let current=air;
@@ -1225,7 +1280,12 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   updateAnchors();
   const slideTails=[],relays=new Map();
   for(const n of doc.notes)if(n.slideRelays.length)relays.set(n,relayContacts(n,doc.notes));
-  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays);
+  for(const h of ['L','R']){
+    const other=h==='L'?'R':'L';
+    // Don't duplicate a prefilled stroke still played by the raw opposite hand.
+    const rawFlick=(n,k)=>!masks[other][k]&&!isEdited(n)&&solver.tracks?.[other]?.pads?.some(p=>p[k]?.j?.n?.id===n.noteId);
+    tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails,relays,rawFlick);
+  }
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
   const index=ms=>clamp(frame(ms),0,count-1);
