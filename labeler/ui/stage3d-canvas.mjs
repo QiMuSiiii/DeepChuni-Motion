@@ -1,7 +1,7 @@
 import {DEPTH_ORIGIN,heightToWorldY,buildScrollModel,createLxnsStageGeometry,stageScene,hiSpeedToApproachMs} from '../core/perspective-3d.mjs';
 import {verified} from '../core/schema.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
-import {surface,handInk,line,dot,badge} from './chart-canvas.mjs';
+import {surface,handInk,line,dot,badge,drawStack} from './chart-canvas.mjs';
 import {cabinetController} from './lxns-runtime.mjs';
 
 const aliases={sweep:'stair',rub_protect:'rub',fixed_brace:'spread'};
@@ -69,7 +69,12 @@ function drawMarks(c,scene,s,marks,hover,drag){
         pill(c,q.xL-20,q.y,q.text,gold,34);occupied.push({x:q.xL-20,y:q.y,w:34});
       }
     }
-    const priority=[...scene.heads].reverse().sort((a,b)=>Number(active(b))-Number(active(a)));
+    for(const stack of scene.stacks){
+      const q=stack[0],x=(q.xL+q.xR)/2;
+      const half=Math.max((q.xR-q.xL)/2,stack.length*16);
+      occupied.push(drawStack(c,stack,s.selected,x-half,x+half,Math.max(8,q.top-8)));
+    }
+    const priority=scene.heads.filter(q=>!q.stack).reverse().sort((a,b)=>Number(active(b))-Number(active(a)));
     for(const q of priority){
       const width=q.xR-q.xL;
       if(width<(q.n.holdBodyPosture?14:26)||q.scale<.36)continue;

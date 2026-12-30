@@ -3,8 +3,9 @@ import {solveRigidDigitChain,U_ROOT,V_ROOT,STRIKE_ROW,REST_OFF,ABD_CAP} from '..
 import {spanAt,mid} from '../../runtime/v2/group-planner.mjs';
 import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {clamp,mix,wristCurve,cosine} from './interp.mjs';
-import {sides,airborne,gestures,sustained} from './schema.mjs';
+import {sides,airborne,gestures,sustained,groundLong} from './schema.mjs';
 import {palmHolds} from './palm-hold.mjs';
+import {groundStacks} from './ground-stacks.mjs';
 
 const floor=.30*IR.zScale;
 export {floor as deckHeightCm};
@@ -55,17 +56,24 @@ function airWindow(n){
 function clusterAir(notes,h){
   const items=notes.filter(n=>sides(n.hand).includes(h)&&airLike(n)&&!isDip(n)).map(airWindow)
     .sort((a,b)=>a.begin-b.begin||a.start-b.start);
+  // A terminal DOWN timestamps the landing, not the start of the fall.
+  // Trim before clustering so a following flight can start on the deck.
+  const landings=new Set(items.filter(i=>i.lower).map(i=>i.start));
+  for(const item of items)if(item.end>item.start&&landings.has(item.end)){
+    item.land=item.end;
+    item.tail=item.land-item.down;
+  }
   const clusters=[];
   for(const item of items){
     const last=clusters.at(-1);
-    if(last&&item.begin<=last.land){
+    if(last&&item.begin<last.land){
       last.items.push(item);
       last.begin=Math.min(last.begin,item.begin);
-      last.tail=Math.max(last.tail,item.tail);
       last.land=Math.max(last.land,item.land);
       last.peak=Math.max(last.peak,item.peak);
       last.up=Math.max(last.up,item.up);
       last.down=Math.max(last.down,item.down);
+      last.tail=last.land-last.down;
     }else clusters.push({items:[item],begin:item.begin,tail:item.tail,land:item.land,peak:item.peak,up:item.up,down:item.down});
   }
   return clusters;
@@ -113,7 +121,76 @@ function approach(prev,raw,maxStep=laneStep*.9){
   const delta=raw-prev;
   return Math.abs(delta)<=maxStep?raw:prev+Math.sign(delta)*maxStep;
 }
-function targets(h,count,notes,active,mask){
+// Reserve the grip for the entire stroke, including the approach to an
+// inner strike. A join is a movable pair, an independent press is literal.
+function planHeldChords(claims,active,dir,tips,shapes){
+  const plans=new Map(),wrist=[];
+  const independent=c=>c.s.primitive==='INDEP_PRESS';
+  const span=(c,k)=>spanAt(active[c.n.eventIndex],k*dt);
+  for(let k=0;k<claims.length;k++){
+    const list=claims[k];
+    if(list.length<2||list.some(c=>c.n.holdBodyPosture))continue;
+    const grip=list.find(c=>groundLong(c.n)&&c.s.subPrimitive==='join')??
+      list.find(c=>groundLong(c.n)&&independent(c));
+    if(!grip)continue;
+    const others=list.filter(c=>c!==grip);
+    if(!others.every(independent))continue;
+    const busy=others.flatMap(c=>c.ids);
+    if(new Set(busy).size!==busy.length)continue;
+    const join=!independent(grip);
+    if(join){
+      const center=midSpan(span(grip,k));
+      if(busy.some(i=>i>1)||others.some(c=>dir*(center-midSpan(span(c,k)))<=0))continue;
+    }else if(busy.some(i=>grip.ids.includes(i)))continue;
+    const plan=plans.get(grip)??{ids:grip.ids,other:new Map()};
+    if(join)plan.ids=busy.includes(1)||plan.ids.includes(4)?[3,4]:[2,3];
+    plan.other.set(k,others);
+    plans.set(grip,plan);
+  }
+  for(const [grip,{ids,other}] of plans){
+    // Intersect wrist intervals in coordinates relative to the moving
+    // ribbon. Use key width before stretching a finger past its root cap.
+    const avg=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
+    const rest=-dir*avg(ids.map(i=>U_ROOT[i]));
+    let low=-Infinity,high=Infinity;
+    const frames=[];
+    for(let k=Math.max(0,grip.start);k<=grip.stop;k++){
+      const list=claims[k];
+      if(list.length!==1&&!other.has(k))continue;
+      const origin=midSpan(span(grip,k)),pads=[];
+      let lo=-origin,hi=16-origin;
+      for(const c of [grip,...(other.get(k)??[])]){
+        const [l,r]=span(c,k),digits=c===grip?ids:c.ids;
+        const center=midSpan([l,r])+(c.n.contactX==null?0:c.n.contactX-mid(active[c.n.eventIndex]));
+        const spacing=Math.min(.36,(r-l)/digits.length);
+        digits.forEach((i,j)=>{
+          const x=center+dir*(j-(digits.length-1)/2)*spacing;
+          const root=origin+dir*U_ROOT[i],reach=ABD_CAP[i]-.03;
+          const fixed=c.n.contactX!=null;
+          lo=Math.max(lo,(fixed?x:l+.12)-root-reach);
+          hi=Math.min(hi,(fixed?x:r-.12)-root+reach);
+          pads.push({c,i,j,x,reach});
+        });
+      }
+      if(lo>hi)continue; // leave impossible assignments to normal conflict diagnostics
+      low=Math.max(low,lo);high=Math.min(high,hi);
+      frames.push({k,origin,lo,hi,pads});
+    }
+    for(const {k,origin,lo,hi,pads} of frames){
+      const x=wrist[k]=origin+(low<=high?clamp(rest,low,high):clamp(rest,lo,hi));
+      for(const tip of tips)tip.note[k]=null;
+      shapes[k]=independent(grip)?'press':'join';
+      for(const pad of pads){
+        const {c,i,j,reach}=pad,tip=tips[i],root=x+dir*U_ROOT[i];
+        const row=c.s.row==='both'?(j%2?'lower':'upper'):c.s.row;
+        tip.note[k]=c.n;tip.x[k]=clamp(pad.x,root-reach,root+reach);
+        tip.v[k]=rowDepth(independent(c)?'press':'join',row,i);
+      }
+    }
+  }
+  return wrist;
+}
+function targets(h,count,notes,active,mask,markRange){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
@@ -126,6 +203,11 @@ function targets(h,count,notes,active,mask){
   const flickPlans=planFlicks(h,notes);
   // Simultaneous same-hand palms share one span, grouped or not.
   const chords=new Map();
+  // An opposite-hand Tap stacked on a long head can use its half of
+  // the key without moving the grip (or the incoming AIR trajectory).
+  const sharedTaps=new Set();
+  for(const stack of groundStacks(notes))for(const n of stack)
+    if(n.kind==='tap'&&stack.some(o=>o.hand!==n.hand&&groundLong(o)))sharedTaps.add(n);
   const chordKey=n=>frame(n.ms);
   for(const n of notes){
     if(!sides(n.hand).includes(h))continue;
@@ -176,8 +258,13 @@ function targets(h,count,notes,active,mask){
     if(group)groups.set(group,{end,x:center,n});
     const plan=flick?flickPlans.get(n.noteId):null;
     const stop=Math.min(count-1,plan?plan.stop:n.slideRelays.length?end:Math.max(end,start+(flick?5:press?1:2)));
-    const claim={n,s,ids,flick:!!flick,plan,start};
+    const claim={n,s,ids,flick:!!flick,plan,start,stop};
     const [l0,r0]=chord??spanAt(p,start*dt);
+    // Start an attached flick in the shared strip instead of jumping
+    // straight to the middle of a wider key on the Hold's last frame.
+    const tail=flick&&!plan?.chain&&n.contactX==null&&claims[start]?.find(c=>
+      c.n.kind==='hold'&&c.stop===start&&c.n.contactX==null&&c.n.l<r0&&c.n.r+1>l0);
+    const flickX=tail?(Math.max(l0,tail.n.l)+Math.min(r0,tail.n.r+1))/2:null;
     const strokeShape=classifyShape(s,r0-l0);
     const baseOff=POSTURES[strokeShape].off;
     let meanOff=0;
@@ -188,7 +275,8 @@ function targets(h,count,notes,active,mask){
     for(let j=0;j<ids.length;j++){
       const i=ids[j],tip=tips[i],row=s.row==='both'?(j%2?'lower':'upper'):s.row;
       if(press){
-        for(let k=Math.max(lastPress[i],start-2,0);k<start;k++)if(tip.note[k]?.primitive==='INDEP_PRESS')tip.note[k]=null;
+        for(let k=Math.max(lastPress[i],start-2,0);k<start;k++)
+          if(tip.note[k]?.primitive==='INDEP_PRESS'&&!groundLong(tip.note[k]))tip.note[k]=null;
         lastPress[i]=start+1;
       }
       const from=prev&&prev.end<start?prev.end+1:start;
@@ -204,14 +292,17 @@ function targets(h,count,notes,active,mask){
         let tx=n.contactX==null?(l+r)/2:n.contactX+(l+r)/2-mid(p);
         // Divide a shared key into two contact zones. Keep explicit contact
         // overrides exact so a forced overlap is still diagnosable.
-        if(s.hand==='BOTH'&&n.contactX==null)tx+=direction*Math.min(1.4,(r-l)/4);
+        if((s.hand==='BOTH'||sharedTaps.has(n))&&n.contactX==null)tx+=direction*Math.min(1.4,(r-l)/4);
         if(k<start){
           const u=(k-prev.end)/(start-prev.end);
           tx=mix(prev.x,center,u)+(rub&&Math.abs(prev.x-center)<1?.26*Math.sin(2*Math.PI*u):0);
           if(n.verified||prev.n.verified||n.source==='human_edited')mask[k]=1;
         }
         if(!press&&ids.length>1)tx+=direction*(off[i]-curMean);
+        if(press&&groundLong(n)&&ids.length>1)
+          tx+=direction*(j-(ids.length-1)/2)*Math.min(.36,(r-l)/ids.length);
         if(flick){
+          if(flickX!=null)tx+=flickX-(l0+r0)/2;
           const u=clamp((k-start)/(plan?.frames??5),0,1);
           if(plan?.chain&&plan.prev){
             const prevPlan=plan.prev,prevNote=prevPlan.cur.n,prevP=active[prevNote.eventIndex];
@@ -238,11 +329,30 @@ function targets(h,count,notes,active,mask){
       stroke(n,s,frame(s.startMs)-overlap(s),frame(s.endMs)+(j+1<a.length?(overlap(a[j+1])||-1):0));
     });
   }
+  const heldWrist=planHeldChords(claims,active,direction,tips,frameShape);
+  // A solver grip may start releasing before the last Hold sample. Use
+  // the displayed prefill for self-contained grips, leaving dense transfers,
+  // relays and conflicting flights in the original solver's control.
+  if(markRange)for(let k=0;k<count;k++)for(const c of claims[k]){
+    const {n,start,stop}=c;
+    if(k!==start||isEdited(n)||!groundLong(n))continue;
+    if(c.s.primitive!=='INDEP_PRESS'&&!n.holdBodyPosture){
+      if(n.kind!=='hold'||n.hand==='BOTH'||n.slideRelays.length)continue;
+      let conflict=clusters.some(a=>a.begin<=stop&&a.land>=start);
+      for(let j=Math.max(0,start-16);!conflict&&j<=Math.min(count-1,stop+16);j++){
+        if(heldWrist[j]!=null&&claims[j].includes(c))continue;
+        conflict=claims[j].length>2||claims[j].some(o=>o!==c&&
+          !(o.start===stop&&(o.flick||o.s.primitive==='INDEP_PRESS')&&!groundLong(o.n)));
+      }
+      if(conflict)continue;
+    }
+    markRange(h,start,stop);
+  }
   // Verified/human-edited ground notes take ownership of their hand over stale
   // solver_prefill notes so an unedited sibling cannot yank the hand off a slide.
   for(let k=0;k<count;k++){
     const list=claims[k];
-    if(list.length<2||!list.some(c=>isEdited(c.n))||list.every(c=>isEdited(c.n)))continue;
+    if(heldWrist[k]!=null||list.length<2||!list.some(c=>isEdited(c.n))||list.every(c=>isEdited(c.n)))continue;
     const kept=list.filter(c=>isEdited(c.n));
     claims[k]=kept;
     suppressed[k]=1;
@@ -306,7 +416,7 @@ function targets(h,count,notes,active,mask){
   // cannot clobber earlier contacts and snap the wrist into a square wave.
   for(let k=0;k<count;k++){
     const list=claims[k];
-    if(list.length<2||holds[k])continue;
+    if(list.length<2||holds[k]||heldWrist[k]!=null)continue;
     const uniq=[],seen=new Set();
     for(const c of list)if(!seen.has(c.n.noteId+'@'+c.start)){seen.add(c.n.noteId+'@'+c.start);uniq.push(c)}
     if(uniq.length<2)continue;
@@ -393,7 +503,7 @@ function targets(h,count,notes,active,mask){
     let sum=0,num=0;
     for(let i=0;i<5;i++)if(tips[i].note[k]){sum+=tips[i].x[k]-direction*refOffAt(k,i);num++}
     if(num&&z[k]<=floor+.01){
-      const raw=holds[k]?.wrist??clamp(sum/num,0,16);
+      const raw=holds[k]?.wrist??heldWrist[k]??clamp(sum/num,0,16);
       const merged=claims[k].length>1||(k>0&&!!suppressed[k-1]&&!suppressed[k]);
       if(merged)catchUp=12;
       // Smooth merged-span handoffs and the frames just after a merge ends.
@@ -404,7 +514,7 @@ function targets(h,count,notes,active,mask){
       // Keep fingertips consistent with the smoothed palm so a merged span
       // cannot yank IK back to an overwritten slide center.
       const shift=x[k]-raw;
-      if(Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
+      if(heldWrist[k]==null&&Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
     }else{prevGround=NaN;catchUp=0}
   }
   // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
@@ -414,6 +524,19 @@ function targets(h,count,notes,active,mask){
     const shift=x[k-1]-x[k];
     if(Math.abs(shift)<1e-4)continue;
     for(let j=k;j<count&&z[j]>floor+.01;j++)if(Number.isFinite(x[j]))x[j]+=shift;
+  }
+  // A DOWN can land on a different lane. Cross the distance while
+  // airborne, reserving arm speed for the simultaneous vertical fall.
+  for(const {items,land,begin,down} of clusters){
+    if(!claims[land]?.length||!items.some(i=>i.lower&&i.start===land))continue;
+    const distance=Math.abs(x[land]-x[land-1]);
+    if(!(distance>.01))continue;
+    const step=Math.min(limits.x,Math.sqrt(limits.arm**2-Math.max(IR.up,IR.down)**2))/(IR.pitch*HZ);
+    const earliest=Math.max(0,begin,land-Math.max(down,Math.ceil(2*distance/step)));
+    let a=land-1;
+    while(a>earliest&&z[a]>floor+.01)a--;
+    const required=Math.abs(x[land]-x[a])/step;
+    for(let j=a+1;j<land;j++)x[j]=travel(x[a],x[land],land-a,j-a,required);
   }
   // On a quick return to the same side, strike nearer the inside edge of
   // a wide key. Translate the entire joined grip and keep it still through
@@ -465,7 +588,7 @@ function targets(h,count,notes,active,mask){
           rowV[i][k]=tips[i].v[k];
           press[i][k]=holds[k]?.press[i]??1;
         }else{
-          off[i][k]=P.off[i];
+          off[i][k]=heldWrist[k]!=null?REST_OFF[i]:P.off[i];
           rowV[i][k]=lower?P.lowerV[i]:P.upperV[i];
           press[i][k]=0;
         }
@@ -473,6 +596,19 @@ function targets(h,count,notes,active,mask){
       const prevSeg=segs.at(-1);
       if(prevSeg&&prevSeg.end===k-1)prevSeg.end=k;
       else segs.push({start:k,end:k});
+    }
+  }
+  // Open the free finger over its next key before striking. Only alter
+  // its hover target, never extend the pressure or move a planted pad.
+  for(let k=0;k<count;k++){
+    if(heldWrist[k]==null)continue;
+    for(let i=0;i<5;i++){
+      if(!tips[i].note[k])continue;
+      for(const d of [-1,1])for(let j=1;j<9;j++){
+        const f=k+d*j;
+        if(heldWrist[f]==null||tips[i].note[f])break;
+        off[i][f]=mix(off[i][f],off[i][k],cosine(1-j/9));
+      }
     }
   }
   if(segs.length){
@@ -856,9 +992,10 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   const masks={L:new Float32Array(count),R:new Float32Array(count)};
   const mask=new Float32Array(count);
   const pure=mode==='annotations_only',original=mode==='solver_only';
+  let markRange;
   if(pure){masks.L.fill(1);masks.R.fill(1)}
   else if(!original){
-    const markRange=(h,start,end)=>{
+    markRange=(h,start,end)=>{
       const m=masks[h];
       for(let k=Math.max(0,start-16);k<=Math.min(count-1,end+16);k++)
         m[k]=Math.max(m[k],cosine(1-Math.max(start-k,k-end,0)/16));
@@ -895,7 +1032,7 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     for(const h of ['L','R'])curves[h]=wristCurve(original?[]:doc.wristAnchors[h]);
   }
   updateAnchors();
-  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h]);
+  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange);
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
   const index=ms=>clamp(frame(ms),0,count-1);

@@ -1,6 +1,7 @@
 import {hiSpeedToLookaheadMs} from '../../lookahead/hispeed-physics.mjs';
 import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {airborne} from './schema.mjs';
+import {stackHeads,nextHead,labelAt} from './ground-stacks.mjs';
 import {clamp} from './interp.mjs';
 
 export const HISPEED_MIN=4,HISPEED_MAX=14,HISPEED_DEFAULT=8,HISPEED_PRESETS=[6,8,10];
@@ -188,20 +189,22 @@ export function stageScene(g,nowMs,approachMs,activeNotes,labels,mines=[],scroll
   activeNotes.forEach(collect);
   for(const p of mines)collect(p,-1);
   for(const list of [heads,bodies,cuts,hazards])list.sort(farFirst);
-  return {g,nowMs,approachMs,heads,bodies,cuts,hazards,unproject,zAt};
+  return {g,nowMs,approachMs,heads,stacks:stackHeads(heads),bodies,cuts,hazards,unproject,zAt};
 }
 export function cutAt3D(scene,x,y){
   if(y<0||y>scene.g.height)return;
   return scene.cuts.findLast(q=>Math.abs(y-q.y)<=8&&x>=q.xL-8&&x<=q.xR+8);
 }
-export function hitTest3D(scene,x,y){
+export function hitTest3D(scene,x,y,after){
   if(y<0||y>scene.g.height)return;
   const cut=cutAt3D(scene,x,y);
   if(cut)return cut;
+  const label=labelAt(scene.heads,x,y);
+  if(label)return label;
   for(const layer of ['air','ground']){
     const head=scene.heads.findLast(q=>q.layer===layer&&x>=q.xL-2&&x<=q.xR+2&&
       Math.abs(y-q.y)<=Math.max(8,(q.bottom-q.top)/2+3));
-    if(head)return head;
+    if(head)return nextHead(head,after);
   }
   for(const layer of ['air','ground']){
     for(let i=scene.bodies.length-1;i>=0;i--){

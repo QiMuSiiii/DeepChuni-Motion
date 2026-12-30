@@ -6,6 +6,7 @@ import {airborne,sides} from './schema.mjs';
 export const tiers=['JUSTICE CRITICAL','JUSTICE','ATTACK','MISS'];
 const both=['L','R'];
 const step=ms=>Math.round(ms/dt);
+const beamFrames=9;
 const weight=[101,100,50,0],gain=[100,80,10,0];
 const gaugeWeight=j=>['hold','slide'].includes(j.kind) ? .5 : 1;
 
@@ -66,6 +67,9 @@ const baseSamples=new WeakMap();
 export function createJudgment(pc,synth,doc){
   const labels=new Map(doc?.notes.map(n=>[n.noteId,n]));
   const geometry=new Map(pc.notes.map(n=>[n.id,n]));
+  const downstrokes=new Set();
+  for(const n of labels.values())if(airborne(n)&&n.airAction?.motion==='lower')
+    for(const h of sides(n.hand))downstrokes.add(h+'/'+step(n.ms));
   const cache=new Map(),last=new Map(),strikes=new Map();
   const maxFrame=(synth.count??Infinity)-1;
   let base=baseSamples.get(synth);
@@ -120,7 +124,7 @@ export function createJudgment(pc,synth,doc){
         let offset=q-k;
         if(air){
           if(!a.air)continue;
-          offset-=Math.sign(offset)*Math.min(d,sign===(down?-1:1)?9:0);
+          offset-=Math.sign(offset)*Math.min(d,sign===(down?-1:1)?beamFrames:0);
         }else{
           if(!covers(a,j.l,j.r+1))continue;
           if(j.kind==='flick'&&!swipe(h,q))continue;
@@ -149,15 +153,28 @@ export function createJudgment(pc,synth,doc){
     if(best.hand&&!air)strikes.set(best.hand+'/'+j.l+'/'+j.r,{k,q:best.q});
     return best;
   }
+  // At a shared HOLD end / DOWN, the last beam crossing completes the
+  // sustain. Require an actual uninterrupted fall from IR to the deck
+  // within the same flight budget as the wave. Still grade every velocity.
+  function descent(h,k){
+    if(!downstrokes.has(h+'/'+k)||!sample(k)[h].pads.length)return k;
+    for(let f=k;f>Math.max(0,k-beamFrames);f--){
+      const a=sample(f-1)[h],b=sample(f)[h];
+      if(a.z<=b.z||strain(a,b))break;
+      if(a.air)return f-1;
+    }
+    return k;
+  }
   function body(j,p,n,k,from){
     const air=airborne(j);
+    const landing=air&&k===step(p.endMs)?{L:descent('L',k),R:descent('R',k)}:null;
     let gap=0,drop=0,penalty=0,hand=null;
     for(let f=Math.min(k,from+1);f<=k;f++){
       const ms=f*dt,[l,r]=spanAt(p,ms);
       let best=3;
       for(const h of owners(n,ms)){
         const a=sample(f)[h];
-        if(!(air?a.air:covers(a,l,r)))continue;
+        if(!(air?a.air||f>landing?.[h]:covers(a,l,r)))continue;
         const cost=strain(sample(f-1)[h],a);
         if(cost<best){best=cost;hand=h}
       }
@@ -177,7 +194,7 @@ export function createJudgment(pc,synth,doc){
       result={tier:hit?3:0};
     }else if(j.role==='tick'){
       const start=prev??step(p.ms);
-      const grace=airborne(j)&&start===step(p.ms)?9:0;
+      const grace=airborne(j)&&start===step(p.ms)?beamFrames:0;
       result=body(j,p,n,k,start+grace);
     }else result=head(j,p,n,k);
     return {...j,...result,judgment:tiers[result.tier]};

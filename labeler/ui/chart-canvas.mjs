@@ -1,6 +1,7 @@
 import {stage3DCanvas} from './stage3d-canvas.mjs';
 import {hitTest3D,cutAt3D,selectInMarquee3D,HISPEED_PRESETS,HISPEED_MAX,HISPEED_MIN} from '../core/perspective-3d.mjs';
 import {syncFirst} from './inspector.mjs';
+import {stackHeads,nextHead,labelAt} from '../core/ground-stacks.mjs';
 import {buildColumns, computeLayout, columnRange, clipSustainedToColumns, computeLod, headBounds,
   computeFollowScroll, computeZoomAroundPoint, cutAt, hitTestMulti, marquee, selectInMarquee} from '../core/multicolumn-layout.mjs';
 import {DEFAULT_VIEW_STATE, rememberScroll, saveViewState} from './view-state.mjs';
@@ -32,6 +33,28 @@ export function badge(n){
   if(n.holdBodyPosture)return h+(n.subPrimitive==='join'?'并':'指')+'→'+(n.holdBodyPosture==='wide_palm'?'宽掌':'掌');
   return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',glide:'滑',brush:'返',cloth:'布',
     counter:'切',fixed_brace:'守',press:n.fingers.map(f=>f[1]).join(''),air_wave:'挥',air_hold:'持',air_dip:'弹'}[n.subPrimitive]??'搓');
+}
+
+// Keep the note's full lane span for marquee/body hits. Each visible badge
+// is a direct edit/brush target, with a gap for cycling the underlying head.
+export function drawStack(c,stack,selected,left,right,y,height=14){
+  const gap=4,mid=(left+right)/2;
+  const width=Math.min(52,(right-left-gap*(stack.length-1))/stack.length);
+  const compact=width<22,items=compact?[stack.find(q=>selected.has(q.n.eventIndex))??stack.at(-1)]:stack;
+  const w=compact?Math.max(12,right-left):width;
+  c.save();c.textAlign='center';c.font='bold '+Math.min(10,height-1)+'px "Segoe UI","Microsoft YaHei"';
+  for(const [j,q] of items.entries()){
+    const x=mid+(j-(items.length-1)/2)*(w+gap),l=x-w/2,r=x+w/2,top=y-height/2;
+    const active=selected.has(q.n.eventIndex),ink=handInk(c,q.n.hand,l,r);
+    const type=({tap:'点',hold:'长',slide:'滑',flick:'拨'})[q.p.kind]??'';
+    const text=compact?(w>=29?badge(q.n):'')+'×'+stack.length:(w>=34?type+' ':'')+badge(q.n);
+    c.fillStyle=active?'#eefaff':'#08152e';c.strokeStyle=ink;c.lineWidth=active?2:1;
+    c.beginPath();c.roundRect(l,top,w,height,3);c.fill();c.stroke();
+    c.fillStyle=active?'#091428':ink;c.fillText(text,x,y,w-3);
+    if(!compact)q.badgeBox={left:l,right:r,top,bottom:top+height};
+  }
+  c.restore();
+  return {x:mid,y,w:items.length*(w+gap)-gap};
 }
 function drawGrid(c,L,i,lod){
   const left=L.trackLeft(i),right=L.trackRight(i),top=L.colTop(i),base=L.baselineY;
@@ -439,12 +462,16 @@ export function chartCanvas(el,s,api){
         }
         c.strokeStyle=colors[hand];c.lineWidth=1.4;c.stroke();
       }
-      const labels=[];
+      const stacks=stackHeads(heads),labels=[];
       for(const q of heads){
-        const free=q.n&&lod&&q.r-q.x>=(lod===2?16:20)&&!labels.some(a=>
+        const free=q.n&&!q.stack&&lod&&q.r-q.x>=(lod===2?16:20)&&!labels.some(a=>
           a.r>q.x&&a.x<q.r&&a.bottom>q.top&&a.top<q.bottom);
         if(free)labels.push(q);
         drawHead(c,q,lod,free);
+      }
+      for(const stack of stacks){
+        const q=stack[0];
+        drawStack(c,stack,s.selected,q.x,q.r,(q.top+q.bottom)/2,Math.max(8,q.bottom-q.top));
       }
       c.restore();
     }
@@ -520,6 +547,7 @@ export function chartCanvas(el,s,api){
         c.strokeStyle=colors[hand];c.lineWidth=2;c.stroke();
       }
     }
+    const stacks=stackHeads(shapes);
     for(const item of heads){
       const {p,n,x,r,y,active,mine,color}=item;
       const air=p.kind.startsWith('air'),top=y-(air?21:8),width=r-x;
@@ -540,9 +568,13 @@ export function chartCanvas(el,s,api){
       line(c,x+1,top+14,r-1,top+14,ink,3);
       const arrow=air?({up:'↑',down:'↓',upright:'↗',upleft:'↖',downleft:'↙',downright:'↘'}[p.airDir]??'↑'):p.kind==='flick'?'↔':'';
       c.fillStyle='#051226';c.font='bold 11px "Segoe UI","Microsoft YaHei"';
-      c.fillText(arrow+badge(n),x+4,top+7,Math.max(9,width-17));
+      if(!item.stack)c.fillText(arrow+badge(n),x+4,top+7,Math.max(9,width-17));
       if(ok||n.ambiguous){dot(c,r-5,top+3,6,'#10253c');c.fillStyle=ok?'#5affae':'#c6cfda';c.fillText(ok?'✓':'?',r-9,top+3)}
       c.restore();
+    }
+    for(const stack of stacks){
+      const q=stack[0];
+      drawStack(c,stack,s.selected,q.x,q.r,q.top+7);
     }
     if(hover&&!drag){
       const y=Y(hover.ms),[a,b]=spanAt(s.activeNotes[hover.i],hover.ms).map(X);
@@ -557,11 +589,13 @@ export function chartCanvas(el,s,api){
     for(let i=0;i<16;i++)c.fillText(i+1,X(i+.5),9);
     c.textAlign='left';
   }
-  function hit(x,y){
-    if(stage())return hitTest3D(scene,x,y);
-    if(multi())return hitTestMulti(shapes,bodies,L,x,y);
+  function hit(x,y,after){
+    if(stage())return hitTest3D(scene,x,y,after);
+    const label=labelAt(shapes,x,y);
+    if(label)return label;
+    if(multi())return nextHead(hitTestMulti(shapes,bodies,L,x,y),after);
     const head=shapes.findLast(q=>x>=q.x&&x<=q.r&&y>=q.top-2&&y<=q.top+17);
-    if(head)return head;
+    if(head)return nextHead(head,after);
     const ms=area.T(y);
     return shapes.findLast(q=>{
       if(ms<=q.p.ms||ms>=q.p.endMs)return false;
@@ -577,7 +611,9 @@ export function chartCanvas(el,s,api){
     const dx=x-drag.x,dy=y-drag.y,steps=Math.max(1,Math.ceil(Math.hypot(dx,dy)/2));
     let changed=false;
     for(let j=1;j<=steps;j++){
-      const q=hit(drag.x+dx*j/steps,drag.y+dy*j/steps);
+      const u=drag.x+dx*j/steps,v=drag.y+dy*j/steps;
+      let q=hit(u,v);
+      if(q?.stack&&!labelAt(shapes,u,v))q=q.stack.find(a=>s.selected.has(a.n.eventIndex))??q;
       if(drag.stroke.touch(q?.n.eventIndex))changed=true;
     }
     drag.x=x;drag.y=y;
@@ -599,7 +635,7 @@ export function chartCanvas(el,s,api){
     }
     const cut=handle(x,y);
     if(cut){api.select([cut.i]);drag={...cut,before:api.snapshot()};return}
-    const q=hit(x,y);
+    const q=hit(x,y,s.selected.size===1&&!e.shiftKey?[...s.selected][0]:null);
     if(q){
       const i=q.n.eventIndex;
       if(e.shiftKey&&s.selected.size){

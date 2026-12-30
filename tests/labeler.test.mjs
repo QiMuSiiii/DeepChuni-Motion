@@ -15,6 +15,7 @@ import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
 import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {chartCanvas} from '../labeler/ui/chart-canvas.mjs';
+import {command,inspector} from '../labeler/ui/inspector.mjs';
 import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
 import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {onDeck,IR,dt,flightTime} from '../air-physics/air-sensor-refined.mjs';
@@ -50,8 +51,14 @@ for(const key of ['3-2','2241-3','2999-4'])test(key+' / DCM1 → solver → dens
   assert.equal(doc.sections.reduce((sum,s)=>sum+s.noteCount,0),n.length);
   for(const mode of ['hybrid','solver_only']){
     const t=synth(m,mode);
-    // Solver frames must never read the synthetic midpoint targets.
-    for(const h of ['L','R'])Object.defineProperty(t.tracks[h],'tips',{get(){throw Error('synthetic tips read')}});
+    // Hybrid now synthesizes isolated prefilled Holds. Guard every raw
+    // frame on each hand, including the raw intervals between those Holds.
+    for(const h of ['L','R'])for(const tip of t.tracks[h].tips){
+      for(const key of ['note','x','v'])tip[key]=new Proxy(tip[key],{get(a,k){
+        if(t.masks[h][k]===0)throw Error('synthetic tips read at '+h+' '+k);
+        return a[k];
+      }});
+    }
     const spans=diagnose(pc,m.activeNotes,doc,t).filter(i=>i.code==='FINGER_SPAN_OVERFLOW');
     if(key==='3-2')assert.deepEqual(spans,[]);
     else assert.ok(spans.length>0,'real overextended grips are still reported');
@@ -1686,6 +1693,7 @@ test('3-2 full hybrid replay preserves 1051 criticals, relay clearance and bound
     assert.equal(doc.notes.length,604);
     const t=createPoseSynth(m.pc,m.activeNotes,m.timeline,doc,'hybrid');
     const diag=diagnose(m.pc,m.activeNotes,doc,t);
+    assert.deepEqual(diag.filter(i=>i.severity==='error'||i.severity==='warn'),[]);
     assert.deepEqual(diag.filter(i=>['HAND_COLLISION','OVERSPEED_X','OVERSPEED_ARM','RAPID_REV'].includes(i.code)),[]);
     const j=createJudgment(m.pc,t,doc),result=j.at(doc.chart.durationMs+500);
     assert.equal(result.score,1010000);
@@ -1741,4 +1749,214 @@ test('prefill defaults all hold and slide heads (and relay segments) to PALM_JOI
     }
   }
   validateLabelDocument(cat.doc,cat.doc.chart);
+});
+
+const atFrame=ms=>Math.round(ms/dt);
+const downIds=hand=>hand.fingers.filter(onDeck).map(f=>f.id);
+const opening='bpm 0 190\nbeat 0 4/4\ntap 576 0-15\n  airhold -> 672\ntap 672 0-15\n  air down\nhold 672..720 0-15\ntap 768 3-4';
+async function justYouOpening(){
+  const m=await prefill({chartText:opening}),[up,air,tap,down,hold]=m.doc.notes;
+  joined(up,'R');joined(hold,'R');label(tap,'L');
+  Object.assign(tap,{verified:false,source:'solver_prefill'});
+  for(const n of [air,down])Object.assign(n,{hand:'R',fingers:['R3'],slideRelays:[],verified:true,source:'human_edited'});
+  return m;
+}
+
+test('AIR-HOLD into DOWN crosses IR then lands on the stacked Hold at its exact frame',async()=>{
+  const models=[await justYouOpening()];
+  const file=new URL('../output/labels/1014-3.label.json',import.meta.url);
+  if(existsSync(file)){
+    const doc=JSON.parse(readFileSync(file,'utf8'));
+    models.push({...await prefill({chartText:doc.chartText}),doc});
+  }
+  for(const m of models){
+    const [,air,tap,down,hold]=m.doc.notes,k=atFrame(down.ms);
+    assert.equal(k,265);assert.equal(atFrame(air.endMs),k);
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+      assert.deepEqual(j.events.slice(0,7).map(e=>e.tier),Array(7).fill(0));
+      assert.deepEqual(j.events.slice(0,7).filter(e=>e.role==='tick').map(e=>e.dropMs),[0,0]);
+      const wave=j.events.find(e=>e.noteId===down.noteId);
+      assert.ok(wave.q<k&&wave.q>=k-9&&t.evalPoseAt(wave.q*dt).R.irMask);
+      assert.equal(j.events.find(e=>e.noteId===hold.noteId).q,k);
+      assert.equal(t.evalPoseAt((k-1)*dt).R.contact,false);
+      for(let f=k;f<=atFrame(hold.endMs);f++)
+        assert.deepEqual(downIds(t.evalPoseAt(f*dt).R),['R2','R3']);
+      checkSpeed(t,'R',atFrame(air.ms),atFrame(hold.endMs));
+    }
+    assert.deepEqual(issues(m).filter(i=>i.ms<=hold.endMs&&i.severity==='error'),[]);
+    joined(tap,'R'); // in-memory edit of the previously hidden Tap
+    const t=synth(m);
+    assert.deepEqual(downIds(t.evalPoseAt(down.ms).L),[]);
+    assert.deepEqual(createJudgment(m.pc,t,m.doc).events.slice(0,7).map(e=>e.hand),Array(7).fill('R'));
+  }
+});
+
+test('a terminal DOWN cannot excuse an early IR dropout or a teleport to the deck',async()=>{
+  const m=await justYouOpening(),t=synth(m,'annotations_only'),k=atFrame(m.doc.notes[3].ms);
+  for(const early of [true,false]){
+    const fake={mode:t.mode,count:t.count,evalPoseAt(ms){
+      const p=t.evalPoseAt(ms),f=atFrame(ms);
+      if(early&&f>=k-17&&f<k-10)Object.assign(p.R,{irMask:0,palmHeightCm:1});
+      if(!early&&f>=k-10&&f<k-5)Object.assign(p.R,{irMask:1,palmHeightCm:IR.peak});
+      return p;
+    }};
+    assert.equal(createJudgment(m.pc,fake,m.doc).events[2].tier,3);
+  }
+});
+
+test('a mirrored AIR landing travels to a different lane before the final tick',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\ntap 384 10-13\n  airhold -> 576\ntap 576 2-5\n  air down\nhold 576..672 2-5'});
+  for(const n of m.doc.notes){
+    if(n.kind.startsWith('air'))Object.assign(n,{hand:'L',fingers:['L3'],verified:true,slideRelays:[]});
+    else joined(n,'L');
+  }
+  const t=synth(m),j=createJudgment(m.pc,t,m.doc);
+  assert.deepEqual(j.events.filter(e=>e.tier||e.dropMs),[]);
+  checkSpeed(t,'L',atFrame(m.doc.notes[0].ms),atFrame(m.doc.notes[4].endMs));
+});
+
+test('the hand inspector switches stacked Tap/Hold siblings without selecting the attached AIR',async t=>{
+  const m=await justYouOpening(),{s}=mountMulti(t,m);
+  const nodes=[];
+  document.createElement=tag=>{
+    const el={tag,append(){},classList:{add(){},toggle(){}}};
+    nodes.push(el);return el;
+  };
+  s.selected=new Set([4]);
+  inspector({replaceChildren(){},append(){}},s,{select:ids=>{s.selected=new Set(ids)}})();
+  const buttons=nodes.filter(el=>el.tag==='button'&&el.textContent.startsWith('#'));
+  assert.deepEqual(buttons.map(b=>b.textContent),['#2 TAP · L2','#4 HOLD · R2 R3']);
+  buttons[0].onclick();assert.deepEqual([...s.selected],[2]);
+});
+
+for(const mode of ['stage3d','single','multi'])test(mode+' stacked ground heads have direct badge hits, cycling, hand edits and isolated brush targets',async t=>{
+  const m=await justYouOpening(),{s,el,controls,commits}=mountMulti(t,m);
+  const [,air,tap,down,hold]=m.doc.notes;
+  s.now=tap.ms;s.selected.clear();
+  const texts=[],ctx=el.getContext();
+  ctx.fillText=(text,x,y)=>texts.push({text,x,y});
+  const api={pause(){},seek(){},select:ids=>{s.selected=new Set(ids)},mark:n=>{n.verified=true},
+    edit:fn=>{for(const i of s.selected)fn(s.doc.notes[i])},
+    snapshot:ids=>({ids,notes:ids.map(i=>structuredClone(s.doc.notes[i]))}),commit:v=>commits.push(v)};
+  const view=chartCanvas(el,s,api);view.setMode(mode);view.draw();
+  const point=mode==='stage3d'?createStage3DGeometry(el.clientWidth,el.clientHeight).projectLane(8,DEPTH_ORIGIN):
+    mode==='multi'?computeLayout(buildColumns(s.pc,4,s.doc.chart.durationMs),viewport,fit).msToPoint(s.now,8):
+      {x:49+(el.clientWidth-68)/2,y:el.clientHeight*.82};
+  const click=({x,y},ctrlKey=false)=>{
+    const e={button:0,offsetX:x,offsetY:y,ctrlKey};
+    el.onpointerdown(e);el.onpointerup({...e,type:'pointerup'});
+  };
+  const left=texts.find(a=>a.text.endsWith('L2')),right=texts.find(a=>a.text.endsWith('R并')&&Math.abs(a.y-left?.y)<1);
+  assert.ok(left&&right&&left.x<right.x,JSON.stringify(texts));
+  click(right);assert.deepEqual([...s.selected],[hold.eventIndex]);
+  click(left);assert.deepEqual([...s.selected],[tap.eventIndex]);
+  command(s,api,'w');assert.equal(tap.hand,'R');assert.deepEqual(tap.fingers,['R2']);
+  assert.deepEqual(hold.fingers,['R2','R3']);
+  if(mode==='stage3d')controls['#stageMarks'].onchange({target:{checked:false}});
+  for(const n of [hold,tap,hold]){click(point);assert.deepEqual([...s.selected],[n.eventIndex])}
+  if(mode==='stage3d')controls['#stageMarks'].onchange({target:{checked:true}});
+  s.brush=copyPreset(hold);click(left,true);
+  assert.deepEqual(commits.map(c=>c.ids),[[tap.eventIndex]]);
+  assert.equal(tap.subPrimitive,'join');assert.equal(air.subPrimitive,'air_hold');assert.equal(down.subPrimitive,'air_wave');
+});
+
+function criticalContacts(m,t,notes){
+  const events=createJudgment(m.pc,t,m.doc).events;
+  for(const n of notes){
+    const rows=events.filter(e=>e.noteId===n.noteId);
+    assert.ok(rows.length);
+    for(const e of rows){
+      assert.equal(e.tier,0,JSON.stringify(e));
+      assert.equal(e.hand,n.hand);
+      assert.equal(e.dropMs??e.offsetMs,0,JSON.stringify(e));
+    }
+  }
+}
+function checkGrip(m,t,bar,ids,inner){
+  const from=atFrame(bar.ms),to=atFrame(bar.endMs),h=bar.hand;
+  for(let k=from;k<=to;k++){
+    const hand=t.evalPoseAt(k*dt)[h],down=hand.fingers.filter(onDeck);
+    const hit=inner&&k>=atFrame(inner.ms)&&k<=Math.max(atFrame(inner.endMs),atFrame(inner.ms)+1);
+    const expected=hit?[...ids,...inner.fingers].sort():ids;
+    assert.deepEqual(downIds(hand),expected,h+' frame '+k);
+    for(const f of down){
+      const n=ids.includes(f.id)?bar:inner;
+      const [l,r]=spanAt(m.activeNotes[n.eventIndex],k*dt);
+      assert.equal(f.noteId,n.noteId);
+      assert.ok(f.tip.x>=l&&f.tip.x<r,f.id+' off note '+n.noteId+' frame '+k);
+      if(n===bar)assert.ok(f.holding);
+    }
+  }
+  checkSpeed(t,h,from,to);
+}
+
+test('Solstånd fresh hybrid prefill holds through the last sample, preserving the raw solver comparison',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input),n=m.doc.notes[38];
+  assert.ok(!n.verified&&n.subPrimitive==='join'&&n.hand==='R');
+  const raw=synth(m,'solver_only'),end=atFrame(n.endMs);
+  assert.deepEqual([end-2,end-1,end].map(k=>downIds(raw.evalPoseAt(k*dt).R)),[['R4'],[],[]]);
+  const last=createJudgment(m.pc,raw,m.doc).events[42];
+  assert.equal(last.noteId,n.noteId);assert.equal(last.tier,1);assert.equal(last.dropMs,2*dt);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+    assert.equal(j.at(j.events[41].ms).score,23155);
+    assert.equal(j.at(j.events[50].ms).score,28116);
+    assert.equal(j.at(j.events[69].ms).score,38591);
+    assert.deepEqual(j.events.slice(0,78).filter(e=>e.tier||e.dropMs),[]);
+    if(mode==='hybrid')assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.ms<=j.events[77].ms),[]);
+    criticalContacts(m,t,[n]);
+    checkGrip(m,t,n,['R2','R3']);
+    assert.deepEqual(downIds(t.evalPoseAt((end+1)*dt).R),[]);
+  }
+});
+
+for(const i of [1,2])test('Solstånd R4 independent Hold and outer joined Holds reserve the inner '+i+' strike',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input),a=m.doc.notes;
+  label(a[46],'R','press',['R4']);
+  // A compatible unedited neighbour must survive the edited-hand filter.
+  if(i===1)label(a[47],'R','press',['R1']);
+  for(const [h,bar,tap] of [['L',60,62],['R',61,63]]){
+    if(i===1)joined(a[bar],h);
+    label(a[tap],h,'press',[h+i]);
+  }
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode);
+    criticalContacts(m,t,[46,47,60,61,62,63].map(id=>a[id]));
+    checkGrip(m,t,a[46],['R4'],a[47]);
+    for(const [h,bar,tap] of [['L',60,62],['R',61,63]]){
+      checkGrip(m,t,a[bar],[h+(i+2),h+(i+3)],a[tap]);
+      assert.deepEqual(a[bar].fingers,[h+'2',h+'3'],'planned grip must not change the annotation');
+    }
+    const diag=diagnose(m.pc,m.activeNotes,m.doc,t);
+    assert.deepEqual(diag.filter(e=>e.ms>=a[46].ms&&e.ms<=a[61].endMs),[]);
+  }
+});
+
+test('moving slide supports exact independent digits, a joined outer pair and a sustained inner press',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nslide 192 12-14 -> 576 11-13\nhold 288..480 8-10\ntap 768 0-1'});
+  const [bar,inner]=m.doc.notes;
+  label(inner,'R','press',['R2']);
+  for(const ids of [['R4'],['R4','R5'],null]){
+    if(ids)label(bar,'R','press',ids);else joined(bar,'R');
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode);
+      criticalContacts(m,t,[bar,inner]);
+      checkGrip(m,t,bar,ids??['R4','R5'],inner);
+    }
+  }
+});
+
+test('an independent Hold keeps its exact finger unless the user explicitly selects T or wide palm',async()=>{
+  const m=await prefill({chartText:'bpm 0 180\nbeat 0 4/4\nhold 192..576 8-11\ntap 768 1-3'});
+  const n=m.doc.notes[0];label(n,'R','press',['R4']);
+  checkGrip(m,synth(m),n,['R4']);
+  for(const posture of ['palm','wide_palm']){
+    n.holdBodyPosture=posture;
+    const t=synth(m);
+    assert.deepEqual(downIds(t.evalPoseAt(n.ms).R),['R4']);
+    const body=t.evalPoseAt(n.ms+250).R;
+    assert.equal(body.posture,posture);assert.ok(body.palmSpan&&downIds(body).length>=3);
+    criticalContacts(m,t,[n]);
+  }
 });
