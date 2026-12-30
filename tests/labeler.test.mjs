@@ -19,7 +19,7 @@ import {command,inspector} from '../labeler/ui/inspector.mjs';
 import {wristCanvas} from '../labeler/ui/wrist-canvas.mjs';
 import {spanAt} from '../runtime/v2/group-planner.mjs';
 import {onDeck,IR,dt,flightTime} from '../air-physics/air-sensor-refined.mjs';
-import {FREE_LEN} from '../runtime/v2/digit-ik.mjs';
+import {ABD_CAP,FREE_LEN,U_ROOT} from '../runtime/v2/digit-ik.mjs';
 import {limits} from '../runtime/v2/motion-limits.mjs';
 
 // CI normally allocates a free port. A constrained local run can pin both
@@ -1890,6 +1890,92 @@ function checkGrip(m,t,bar,ids,inner){
   }
   checkSpeed(t,h,from,to);
 }
+
+test('alternating independent fingers share a steady wrist across groups and prefilled taps',async()=>{
+  const m=await prefill({chartText:`bpm 0 272
+beat 0 4/4
+tap 96 8-11
+tap 144 4-7
+tap 192 12-15
+tap 216 8-11
+tap 240 4-7
+tap 264 0-3
+tap 288 12-15
+tap 312 8-11
+tap 336 4-7
+tap 360 0-3
+tap 384 8-15
+tap 480 4-11`});
+  const notes=m.doc.notes,run=notes.slice(2,10);
+  joined(notes[0],'R');joined(notes[1],'L');joined(notes[10],'R');
+  for(const [i,n] of run.entries()){
+    const id=['R4','R2','L2','L4'][i%4];
+    label(n,id[0],'press',[id]);
+    n.gestureGroupId=i<4?'old-sweep':'other-sweep';
+  }
+  label(notes[11],'L');
+  for(const n of [run[5],notes[11]])Object.assign(n,{verified:false,source:'solver_prefill',gestureGroupId:null});
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode);
+    criticalContacts(m,t,notes);
+    for(const h of ['L','R']){
+      const xs=[];
+      for(let k=atFrame(run[0].ms)-1;k<=atFrame(notes[10].ms);k++)xs.push(t.evalPoseAt(k*dt)[h].wrist.x);
+      assert.ok(Math.max(...xs)-Math.min(...xs)<.3,h+' wrist oscillation');
+      checkSpeed(t,h,atFrame(notes[0].ms),atFrame(notes[11].ms));
+    }
+    for(const n of run){
+      const hand=t.evalPoseAt(n.ms)[n.hand],i=+n.fingers[0][1]-1;
+      assert.deepEqual(downIds(hand),n.fingers);
+      const x=hand.fingers[i].tip.x,root=hand.wrist.x+(n.hand==='L'?-1:1)*U_ROOT[i];
+      assert.ok(x>=n.l+.119&&x<=n.r+1-.119);
+      assert.ok(Math.abs(x-root)<=ABD_CAP[i]+1e-5);
+    }
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity!=='info'),[]);
+    m.doc.wristAnchors.L.push(anchor(run[2].ms,4.25));
+    t.updateAnchors();
+    assert.equal(t.evalPoseAt(run[2].ms).L.wrist.x,4.25);
+    m.doc.wristAnchors.L.pop();
+  }
+});
+
+test('a 450 ms press gap keeps the authored contact and fades out before a raw stroke',async()=>{
+  for(const tick of [240,241]){
+    const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\ntap 96 12-15\ntap '+tick+' 8-11\ntap 272 6-9'});
+    const [a,b,c]=m.doc.notes;
+    label(a,'R','press',['R4']);a.contactX=13;
+    label(b,'R');label(c,'R','sweep',['R2','R3']);
+    for(const n of [b,c])Object.assign(n,{verified:false,source:'solver_prefill'});
+    const t=synth(m);
+    assert.ok(Math.abs(t.evalPoseAt(a.ms).R.fingers[3].tip.x-a.contactX)<1e-5);
+    assert.equal(t.masks.R[atFrame(c.ms)],0);
+    if(tick===240){
+      assert.equal(b.ms-a.ms,450);
+      assert.ok(Math.abs(t.sample('R',a.ms).x-t.sample('R',b.ms).x)<.01);
+      assert.equal(t.masks.R[atFrame(b.ms)],1);
+    }else assert.equal(t.masks.R[atFrame(b.ms)],0);
+  }
+});
+
+for(const [keys,digits] of [
+  [[0,2,4,6,8,10,12],[2,3,4,2,3,4,5]],
+  [[0,3,6,9,12],[2,3,4,2,3]]
+])test('wide independent stairs travel monotonically within finger reach, step '+keys[1],async()=>{
+  const m=await prefill({chartText:'bpm 0 200\nbeat 0 4/4\n'+
+    keys.map((l,i)=>'tap '+(96+24*i)+' '+l+'-'+(l+3)).join('\n')});
+  const notes=m.doc.notes;
+  notes.forEach((n,i)=>label(n,'R','press',['R'+digits[i]]));
+  const t=synth(m),from=atFrame(notes[0].ms),to=atFrame(notes.at(-1).ms);
+  criticalContacts(m,t,notes);
+  checkSpeed(t,'R',from,to);
+  const xs=t.tracks.R.x.slice(from,to+1);
+  assert.ok(xs.every((x,i)=>!i||x>=xs[i-1]-1e-5));
+  // The first and last keys require exactly the gap between their nearest reachable edges.
+  const last=digits.at(-1)-1;
+  const distance=(12+.12-U_ROOT[last]-ABD_CAP[last])-(4-.12-U_ROOT[1]+ABD_CAP[1]);
+  assert.ok(Math.abs(xs.at(-1)-xs[0]-distance)<.01);
+  assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity!=='info'),[]);
+});
 
 test('Solstånd fresh hybrid prefill holds through the last sample, preserving the raw solver comparison',async()=>{
   const m=await prefill((await loadCatalog('710-3')).input),n=m.doc.notes[38];

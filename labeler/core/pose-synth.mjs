@@ -27,7 +27,8 @@ const rowDepth=(shape,row,i)=>{
   const p=POSTURES[shape];
   return row==='lower'?p.lowerV[i]:p.upperV[i];
 };
-const IDLE_TIMEOUT=Math.round(450/dt);
+const IDLE_TIMEOUT_MS=450;
+const IDLE_TIMEOUT=Math.round(IDLE_TIMEOUT_MS/dt);
 const IDLE_HOLD=Math.round(420/dt);
 const RELAX_FRAMES=Math.round(200/dt);
 const PREP_FRAMES=Math.round(150/dt);
@@ -189,6 +190,79 @@ function planHeldChords(claims,active,dir,tips,shapes){
     }
   }
   return wrist;
+}
+// Stay in the common reach interval until a key forces travel. Start at
+// the nearest edge in that case, then project each step onto the next key.
+function pressPath(phrase){
+  let {lo,hi}=phrase[0];
+  for(const p of phrase){
+    if(p.lo>hi){lo=hi;break}
+    if(p.hi<lo){hi=lo;break}
+    lo=Math.max(lo,p.lo);hi=Math.min(hi,p.hi);
+  }
+  let x=(lo+hi)/2;
+  for(const p of phrase)p.x=x=clamp(x,p.lo,p.hi);
+  // Anticipate distant keys, then smooth forward. Moving toward the
+  // line between neighbours cannot increase total wrist travel.
+  function smooth(i){
+    const a=phrase[i-1],p=phrase[i],b=phrase[i+1];
+    p.x=clamp(mix(a.x,b.x,(p.start-a.start)/(b.start-a.start)),p.lo,p.hi);
+  }
+  for(let i=phrase.length-2;i>0;i--)smooth(i);
+  for(let i=1;i<phrase.length-1;i++)smooth(i);
+}
+function planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange}){
+  const dir=sign(h),starts=new Set();
+  let phrase=[];
+  function finish(){
+    if(phrase.length<2){phrase.length=0;return}
+    const first=phrase[0],last=phrase.at(-1);
+    pressPath(phrase);
+    starts.add(first.start);
+    for(const p of phrase)for(let k=p.start;k<=p.stop;k++){
+      x[k]=p.x;
+      for(const i of p.ids){
+        const root=p.x+dir*U_ROOT[i];
+        tips[i].x[k]=clamp(p.center,root-ABD_CAP[i],root+ABD_CAP[i]);
+      }
+    }
+    // An unedited tap inside an edited phrase belongs to the same motion.
+    // Bridge to adjacent owned strokes, without taking over a raw stroke.
+    if(markRange&&phrase.some(p=>isEdited(p.n))){
+      let a=first.start-1,b=last.stop+1;
+      while(a>=0&&!Number.isFinite(x[a]))a--;
+      while(b<x.length&&!Number.isFinite(x[b]))b++;
+      markRange(h,first.start,last.stop,first.start-a,b-last.stop);
+      if(mask[a]===1)mask.fill(1,a,first.start);
+      if(mask[b]===1)mask.fill(1,last.stop,b);
+    }
+    phrase=[];
+  }
+  for(let k=0;k<x.length;k++){
+    if(!Number.isFinite(x[k]))continue;
+    const list=claims[k],c=list[0];
+    // Require exclusive ownership throughout the touch. Holds, stacks,
+    // shared keys, sweeps and AIR transitions keep their own plans.
+    if(list.length!==1||c.start!==k||c.n.kind!=='tap'||c.s.primitive!=='INDEP_PRESS'||
+       c.n.hand==='BOTH'||sharedTaps.has(c.n)||air[k]||air[c.stop]||suppressed[k]||suppressed[c.stop]||
+       claims[c.stop].length!==1||claims[c.stop][0]!==c){
+      finish();continue;
+    }
+    const {n,ids,start,stop}=c;
+    const margin=Math.min(.12,(n.r+1-n.l)/4),center=n.contactX??(n.l+n.r+1)/2;
+    const left=n.contactX??n.l+margin,right=n.contactX??n.r+1-margin;
+    let lo=0,hi=16;
+    for(const i of ids){
+      lo=Math.max(lo,left-dir*U_ROOT[i]-ABD_CAP[i]);
+      hi=Math.min(hi,right-dir*U_ROOT[i]+ABD_CAP[i]);
+    }
+    if(lo>hi){finish();continue}
+    if(phrase.length&&n.ms-phrase.at(-1).n.ms>IDLE_TIMEOUT_MS+1e-6)finish();
+    phrase.push({n,ids,start,stop,center,lo,hi});
+    k=stop;
+  }
+  finish();
+  return starts;
 }
 function targets(h,count,notes,active,mask,markRange){
   const array=()=>new Float32Array(count);
@@ -517,6 +591,7 @@ function targets(h,count,notes,active,mask,markRange){
       if(heldWrist[k]==null&&Math.abs(shift)>1e-4)for(let i=0;i<5;i++)if(tips[i].note[k])tips[i].x[k]=clamp(tips[i].x[k]+shift,.04,15.96);
     }else{prevGround=NaN;catchUp=0}
   }
+  const pressStarts=planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRange});
   // Takeoff must continue from the grounded palm/wrist x. AIR centers alone
   // would snap sideways on the first airborne frame.
   for(let k=1;k<count;k++){
@@ -702,7 +777,7 @@ function targets(h,count,notes,active,mask,markRange){
       }
     }
   }
-  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape};
+  return {x,z,v,tips,air,holds,flat,off,rowV,press,shape:frameShape,pressStarts};
 }
 
 // A relay can split two coincident slide bodies. Use the free width of
@@ -768,10 +843,14 @@ function stageHand(t,h){
     // before the hit. Never spend a whole break drifting across the deck.
     const approach=Math.min(Math.ceil(950/dt),Math.floor(gap*.6));
     const settle=Math.min(Math.ceil(600/dt),gap-approach);
+    // Settle ahead of a finger run when there is time to spare. Reserve
+    // at least half the gap and enough time for a gentle eased approach.
+    const move=t.pressStarts.has(b)?Math.min(gap,Math.max(gap-PREP_FRAMES,Math.ceil(gap/2),
+      Math.ceil(4*Math.abs(to-from)/laneStep))):gap;
     for(let j=a+1;j<b;j++){
       const d=Math.min(a<0?Infinity:j-a,b===n?Infinity:b-j);
       idle[j]=Math.min(255,d);
-      if(gap<=IDLE_TIMEOUT)x[j]=travel(from,to,gap,j-a);
+      if(gap<=IDLE_TIMEOUT)x[j]=travel(from,to,move,Math.min(j-a,move));
       else if(j<a+settle)x[j]=travel(from,stage,settle,j-a);
       else if(j>b-approach)x[j]=travel(stage,to,approach,j-b+approach);
       else x[j]=stage;
@@ -995,10 +1074,11 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   let markRange;
   if(pure){masks.L.fill(1);masks.R.fill(1)}
   else if(!original){
-    markRange=(h,start,end)=>{
+    markRange=(h,start,end,before=16,after=16)=>{
       const m=masks[h];
-      for(let k=Math.max(0,start-16);k<=Math.min(count-1,end+16);k++)
-        m[k]=Math.max(m[k],cosine(1-Math.max(start-k,k-end,0)/16));
+      before=Math.min(before,16);after=Math.min(after,16);
+      for(let k=Math.max(0,start-before);k<=Math.min(count-1,end+after);k++)
+        m[k]=Math.max(m[k],cosine(1-Math.max((start-k)/before,(k-end)/after,0)));
     };
     for(const n of doc.notes){
       if(!n.verified&&n.source!=='human_edited')continue;
