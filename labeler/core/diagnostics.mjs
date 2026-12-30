@@ -2,7 +2,7 @@ import {IR,dt,HZ,flightTime,onDeck} from '../../air-physics/air-sensor-refined.m
 import {limits} from '../../runtime/v2/motion-limits.mjs';
 import {ABD_CAP,U_ROOT} from '../../runtime/v2/digit-ik.mjs';
 import {spanAt,mid} from '../../runtime/v2/group-planner.mjs';
-import {validRelays,sides,airborne} from './schema.mjs';
+import {validRelays,sides,airborne,flickStroke} from './schema.mjs';
 
 // A solved track never changes. Cache only on-deck digits; the remaining fingers
 // cannot hit a mine or a finger on the other hand.
@@ -165,7 +165,7 @@ export function diagnose(pc,activeNotes,doc,synth){
         // physical targets constrain abduction, not the nearest head's lane.
         const hold=t.holds[k];
         const supporting=hold?.press[i]!=null&&(!hold.caught[i]||hold.blend>=.5);
-        const moving=supporting||k<Math.round(n.ms/dt)||(n.subPrimitive==='flick'&&k>Math.round(n.ms/dt));
+        const moving=supporting||t.palmFlicks[k]||k<Math.round(n.ms/dt)||(flickStroke(n)&&k>Math.round(n.ms/dt));
         const [l,r]=moving?[tip.x[k],tip.x[k]]:contactRange(n,activeNotes[n.eventIndex],ms);
         if(!supporting){
           if(r<min){min=r;leftId=n.noteId}

@@ -1,7 +1,7 @@
 export const VERSION = 'deepchuni-label-v1';
 export const gestures = {
   PALM_JOIN: {join:'并指拍', palm:'大巴掌拍砖', beat:'单掌接拍'},
-  SWEEP_BLADE: {flick:'整腕 Flick', sweep:'连续扫', glide:'并指随条', brush:'折返滑'},
+  SWEEP_BLADE: {flick:'整腕 Flick', palm_flick:'大巴掌拨', sweep:'连续扫', glide:'并指随条', brush:'折返滑'},
   LOCKED_RUB: {rub_protect:'保护搓', rub_ex:'黄键搓', rub_sustain:'贴板慢搓'},
   INDEP_PRESS: {press:'独立指压', counter:'对切', fixed_brace:'定掌守条'},
   CLOTH_AIR: {air_wave:'挥击', air_hold:'滞空', cloth:'布配置', air_dip:'短落弹回'}
@@ -18,6 +18,7 @@ export const verified = n=>!n.ambiguous && (n.verified===undefined
 export const sustained = n=>['hold','slide','airhold','airslide'].includes(n.kind) && n.endMs>n.ms;
 export const airborne = n=>['air','airhold','airslide','airaction','crush'].includes(n.kind);
 export const groundLong = n=>sustained(n)&&(n.kind==='hold'||n.kind==='slide');
+export const flickStroke = n=>n.subPrimitive==='flick'||n.subPrimitive==='palm_flick'||(n.kind==='flick'&&n.subPrimitive==='palm');
 export const fingerCatch = n=>n.primitive==='INDEP_PRESS'||n.subPrimitive==='join';
 export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','crossIntent','gestureGroupId','slideRelays','airAction','holdBodyPosture'];
 export const labelKeys = ['noteId','kind','isEx','tick','ms','endTick','endMs','l','r','airDir','parentId','measureIndex'];

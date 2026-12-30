@@ -7,7 +7,8 @@ import {loadCatalog} from '../tools/labeler-server.mjs';
 import {prefill,loadLabelDocument} from '../labeler/core/prefill.mjs';
 import {statistics,validateLabelDocument,verified,exportJSONL,importJSONL} from '../labeler/core/schema.mjs';
 import {mark,noteTransaction,restoreNotes,reviewNotes,setHand,verificationTarget} from '../labeler/core/note-edits.mjs';
-import {command} from '../labeler/ui/inspector.mjs';
+import {command,inspector} from '../labeler/ui/inspector.mjs';
+import {badge} from '../labeler/ui/chart-canvas.mjs';
 import {isEditingText} from '../labeler/ui/view-state.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
@@ -133,6 +134,45 @@ test('710-3 chart geometry keeps #556 independent of #551 and #649 masked',async
   weightNotes(notes,true);
   assert.equal(pending.weight,0);
   validateLabelDocument(s.doc,s.parsed);
+});
+
+test('大巴掌拨 edits only ground pads and survives v1 JSONL, diagnostics and gold normalization',async t=>{
+  const s=await fixture('tap 192 8-11\nflick 192 12-15\n  air up');
+  const {api,undo}=editor(s),{notes}=s.doc;
+  for(const n of notes)setHand(n,'R');
+  const base=structuredClone(s.doc);
+  s.selected=new Set([0,1,2]);
+  const buttons=[];
+  globalThis.Option=class {};
+  globalThis.document={createElement(tag){
+    const el={append(){},add(){},classList:{add(){},toggle(){}}};
+    if(tag==='button')buttons.push(el);
+    return el;
+  }};
+  t.after(()=>{delete globalThis.document;delete globalThis.Option});
+  inspector({replaceChildren(){},append(){}},s,api)();
+  const choices=buttons.filter(b=>b.textContent==='大巴掌拨');
+  assert.equal(choices.length,1);
+  choices[0].onclick();
+  assert.equal(undo.length,1);
+  assert.deepEqual(notes[2],base.notes[2]);
+  for(const n of notes.slice(0,2)){
+    assert.equal(badge(n),'R掌拨');
+    assert.equal(n.primitive,'SWEEP_BLADE');
+    assert.deepEqual(n.fingers,['R1','R2','R3','R4','R5']);
+  }
+  validateLabelDocument(s.doc,s.parsed);
+  const synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,'annotations_only');
+  const doc=importJSONL(exportJSONL(s.doc,synth),base);
+  assert.equal(doc.schemaVersion,'deepchuni-label-v1');
+  assert.deepEqual(normalizeGold(doc.notes),[]);
+  assert.deepEqual(doc.notes.slice(0,2).map(n=>n.subPrimitive),['palm_flick','palm_flick']);
+  const result=ceiling(s.parsed,s.timeline,doc);
+  assert.equal(result.score,1010000);assert.equal(result.rigErrs,0);assert.equal(result.irWarp,0);
+  assert.deepEqual(result.issues.filter(i=>i.severity==='error'),[]);
+  doc.notes[0].subPrimitive='flick';
+  Object.assign(doc.notes[1],{primitive:'PALM_JOIN',subPrimitive:'palm'});
+  assert.deepEqual(normalizeGold(doc.notes),[]);
 });
 
 test('gold vocabulary applies to ground heads and relay segments without changing handoffs',async()=>{

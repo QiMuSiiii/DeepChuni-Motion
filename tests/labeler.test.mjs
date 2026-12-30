@@ -2657,6 +2657,125 @@ test('Solstånd 710-3 at 78.088s lands both AIR-HOLDs, swipes on deck, then rais
   }
 });
 
+test('a palm swipe strikes every same-hand TAP + FLICK or double FLICK before moving laterally',async()=>{
+  for(const [h,body] of [
+    ['L','flick 192 0-3\ntap 192 4-7'],
+    ['R','flick 192 8-11\ntap 192 12-15'],
+    ['L','flick 192 0-3\nflick 192 4-7'],
+    ['R','flick 192 8-11\nflick 192 12-15']
+  ]){
+    const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\n'+body});
+    for(const n of m.doc.notes)label(n,h,n.kind==='tap'?'press':'flick',n.kind==='tap'?[h+'1']:[h+'2',h+'3']);
+    const before=structuredClone(m.doc.notes),k=atFrame(before[0].ms);
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),hand=i=>t.evalPoseAt((k+i)*dt)[h];
+      const j=createJudgment(m.pc,t,m.doc);
+      assert.deepEqual(j.final.counts,[2,0,0,0]);
+      assert.equal(hand(0).posture,'wide_palm');
+      assert.equal(hand(0).activeSummaryCn,'大巴掌拨');
+      const pads=hand(0).fingers.filter(onDeck);
+      assert.equal(pads.length,5);
+      assert.ok(Math.abs(pads[0].tip.x-pads[4].tip.x)>4);
+      for(const e of j.events){
+        assert.equal(e.q,k);assert.equal(e.hand,h);
+        assert.ok(pads.some(f=>f.noteId===e.noteId&&f.tip.x>=e.l&&f.tip.x<e.r+1));
+        if(e.kind==='flick')assert.ok(e.slideQ>k&&e.slideQ<=k+5);
+      }
+      for(let i=1;i<=5;i++)assert.ok(hand(i).contact&&hand(i).swipe);
+      assert.ok((hand(5).wrist.x-hand(0).wrist.x)*(h==='L'?-1:1)>1);
+      assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity==='error'),[]);
+    }
+    assert.deepEqual(m.doc.notes,before);
+  }
+});
+
+test('standalone wide FLICK fans out at the chart boundary and respects an explicit alternative',async()=>{
+  for(const range of ['0-5','8-15']){
+    const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nflick 192 '+range});
+    const [n]=m.doc.notes,k=atFrame(n.ms);
+    for(const mode of ['hybrid','annotations_only']){
+      const t=synth(m,mode),a=t.evalPoseAt(n.ms)[n.hand],j=createJudgment(m.pc,t,m.doc);
+      assert.equal(a.control,'palm_flick');
+      assert.equal(downIds(a).length,5);
+      assert.equal(j.final.score,1010000);
+      assert.ok(j.events[0].slideQ>k&&j.events[0].slideQ<=k+5);
+    }
+    label(n,'L','sweep',['L3']);
+    const pose=synth(m).evalPoseAt(n.ms);
+    assert.equal(pose.L.control,'sweep');assert.deepEqual(downIds(pose.L),['L3']);
+    assert.equal(pose.R.contact,false);
+  }
+});
+
+test('a four-finger FLICK on the bezel still has room to slide, without adding a thumb',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nflick 192 12-15'});
+  const [n]=m.doc.notes;
+  label(n,'R','flick',['R2','R3','R4','R5']);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),hand=t.evalPoseAt(n.ms).R;
+    assert.deepEqual(downIds(hand),n.fingers);
+    assert.equal(hand.posture,'wide_palm');
+    assert.equal(createJudgment(m.pc,t,m.doc).final.score,1010000);
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity==='error'),[]);
+  }
+});
+
+test('palm FLICK + AIR + AIR-HOLD keeps the wave, body and terminal action critical',async()=>{
+  const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nflick 192 0-3\n  air up\ntap 192 4-7\n  airhold -> 768'});
+  for(const n of m.doc.notes){
+    setHand(n,'L');
+    if(n.kind==='tap'||n.kind==='flick')label(n,'L','palm_flick',['L1','L2','L3','L4','L5']);
+    else Object.assign(n,{source:'human_edited',verified:true});
+  }
+  const k=atFrame(m.doc.notes[0].ms);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+    assert.equal(j.final.score,1010000);
+    const waves=j.events.filter(e=>e.role==='wave'),body=j.events.filter(e=>e.kind==='airhold'&&e.role==='tick'&&!e.variant);
+    assert.equal(waves.length,2);assert.ok(body.length>1);
+    for(const e of waves)assert.ok(e.q>k+5&&e.offsetMs>=0&&e.offsetMs<=150);
+    for(const e of body)assert.ok(e.q!=null&&e.offsetMs>=-200&&e.offsetMs<=0);
+    assert.equal(j.events.at(-1).variant,'action');
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>i.severity!=='info'),[]);
+  }
+});
+
+test('710-3 at 92.206s rebounds into both second AIR-HOLD segments after the two eight-lane chords',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input);
+  const note=id=>m.doc.notes.find(n=>n.noteId===id);
+  for(const [id,h] of [[768,'L'],[773,'L'],[774,'R']]){
+    setHand(note(id),h);
+    Object.assign(note(id),{verified:true,source:'human_edited'});
+    if(id!==768)note(id).airAction.tailMotion='lower';
+  }
+  // The saved right TAP already carries the same Flick label as its neighbour.
+  for(const id of [779,781])label(note(id),'R','flick',['R2','R3']);
+  const k=atFrame(note(775).ms);
+  for(const mode of ['hybrid','annotations_only']){
+    const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc);
+    const hits=j.events.filter(e=>e.noteId>=773&&e.noteId<=782);
+    assert.equal(hits.length,10);
+    assert.deepEqual(hits.filter(e=>e.tier!==0),[]);
+    for(const [h,id,hold,parent] of [['L',775,773,768],['R',781,774,770]]){
+      assert.equal(note(hold).parentId,parent);
+      assert.ok(j.events.some(e=>e.noteId===parent&&e.role==='tick'&&e.tier===0));
+      const hand=i=>t.evalPoseAt((k+i)*dt)[h],hit=hits.find(e=>e.noteId===id);
+      assert.equal(hit.q,k);assert.equal(hit.hand,h);assert.ok(hit.slideQ>k&&hit.slideQ<=k+5);
+      assert.equal(hand(-1).contact,false);
+      assert.equal(downIds(hand(0)).length,5);
+      for(let i=0;i<=5;i++)assert.ok(hand(i).contact&&!hand(i).irMask);
+      assert.equal(hand(6).contact,false);
+      for(const e of hits.filter(e=>e.kind==='air')){
+        assert.ok(e.q>k+5&&e.offsetMs>=0&&e.offsetMs<=150);
+        assert.ok(hand(e.q-k).irMask);
+      }
+      checkSpeed(t,h,k-10,k+15);
+    }
+    assert.deepEqual(diagnose(m.pc,m.activeNotes,m.doc,t).filter(i=>
+      i.severity!=='info'&&i.ms<=(k+15)*dt&&i.endMs>=(k-10)*dt),[]);
+  }
+});
+
 test('a standalone flick finishes on deck before a same-hand AIR-HOLD without a separate raise',async()=>{
   const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\nflick 192 8-15\n  airhold -> 384\ntap 576 2-4'});
   const [flick,hold]=m.doc.notes,k=atFrame(flick.ms);

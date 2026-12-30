@@ -26,7 +26,7 @@ export function chooseTechnique(n,key){
     r:n.isEx?'rub_ex':'rub_protect',f:'press',a:airborne(n)?n.kind==='air'?'air_wave':'air_hold':'cloth'})[key]??key;
   n.primitive=primitives.find(k=>Object.hasOwn(gestures[k],sub));n.subPrimitive=sub;
   if(!fingerCatch(n))delete n.holdBodyPosture;
-  const ids=({join:'23',palm:'2345',beat:'234',flick:'23',glide:'23',sweep:'23',brush:'23',
+  const ids=({join:'23',palm:'2345',beat:'234',flick:'23',palm_flick:'12345',glide:'23',sweep:'23',brush:'23',
     rub_ex:'23',rub_protect:'23',rub_sustain:'2345',cloth:'2345'})[sub];
   if(ids)n.fingers=sides(n.hand).flatMap(h=>[...ids].map(i=>h+i));
   if(sub==='press')n.fingers=sides(n.hand).map(h=>n.fingers.find(f=>f[0]===h)??h+'2');
@@ -56,6 +56,11 @@ export function setTailMotion(api,notes,value){
 export function command(s,api,key,shift=false){
   const list=[...s.selected].map(i=>s.doc.notes[i]);
   if(!list.length)return;
+  if(key==='palm_flick'){
+    const ids=list.filter(palmFlickTarget).map(n=>n.eventIndex);
+    if(ids.length)return api.edit(n=>chooseTechnique(n,key),true,ids);
+    return;
+  }
   if(key==='t'||key==='wide_palm'){
     const targets=list.filter(groundLong);
     if(!targets.length)return;
@@ -100,6 +105,7 @@ export function command(s,api,key,shift=false){
     }
   },!['m','reset'].includes(key),undefined,{assignHand:['q','w','reset'].includes(key)});
 }
+const palmFlickTarget=n=>n.kind==='tap'||n.kind==='flick';
 function node(tag,parent,text,cls){
   const n=document.createElement(tag);if(cls)n.className=cls;
   if(text!=null)n.textContent=text;parent.append(n);return n;
@@ -241,7 +247,11 @@ export function inspector(el,s,api){
     r=row('原语');
     ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
     r=row('细分');
-    for(const [sub,label] of Object.entries(gestures[n.primitive]))button(r,label+(sub==='palm'?' P':''),()=>run(sub),same('subPrimitive')&&n.subPrimitive===sub);
+    for(const [sub,label] of Object.entries(gestures[n.primitive]))if(sub!=='palm_flick')
+      button(r,label+(sub==='palm'?' P':''),()=>run(sub),same('subPrimitive')&&n.subPrimitive===sub);
+    const pads=list.filter(palmFlickTarget);
+    if(pads.length)button(r,gestures.SWEEP_BLADE.palm_flick,()=>run('palm_flick'),pads.every(a=>a.subPrimitive==='palm_flick'))
+      .title='同手多押一起张掌横拨，保留手别和 AIR 标注';
     const holds=list.filter(groundLong);
     if(holds.length){
       r=row('长条');

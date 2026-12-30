@@ -23,8 +23,8 @@ const mode='annotations_only';
 // Gold vocabulary from review §2.1. Do not narrow the editor's vocabulary.
 // A ground press on a sustain maps to its fixed-finger counterpart.
 const allowed={
-  tap:['join','palm','beat','sweep','press','counter','rub_protect','rub_ex','cloth','air_dip'],
-  flick:['flick','sweep','rub_protect'],
+  tap:['join','palm','beat','sweep','press','counter','rub_protect','rub_ex','cloth','air_dip','flick','palm_flick'],
+  flick:['flick','palm_flick','palm','sweep','rub_protect'],
   hold:['join','palm','glide','brush','rub_sustain','fixed_brace']
 };
 allowed.slide=allowed.hold;

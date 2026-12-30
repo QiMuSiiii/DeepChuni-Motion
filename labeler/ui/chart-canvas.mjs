@@ -34,7 +34,7 @@ const palette={tap:'#ff7285',ex:'#ffd15b',flick:'#5cdafa',hold:'#ffb447',slide:'
 export function badge(n){
   const h=n.hand==='BOTH'?'双':n.hand;
   if(n.holdBodyPosture)return h+(n.subPrimitive==='join'?'并':'指')+'→'+(n.holdBodyPosture==='wide_palm'?'宽掌':'掌');
-  return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',glide:'滑',brush:'返',cloth:'布',
+  return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',palm_flick:'掌拨',glide:'滑',brush:'返',cloth:'布',
     counter:'切',fixed_brace:'守',press:n.fingers.map(f=>f[1]).join(''),air_wave:'挥',air_hold:'持',air_dip:'弹'}[n.subPrimitive]??'搓');
 }
 
