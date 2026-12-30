@@ -2217,6 +2217,25 @@ test('Solstånd fresh hybrid prefill holds through the last sample, preserving t
   }
 });
 
+test('Solstånd 710-3 hybrid keeps unverified slide 235 on the deck through tick 261',async()=>{
+  const m=await prefill((await loadCatalog('710-3')).input),n=m.doc.notes[235];
+  assert.equal(n.kind,'slide');
+  assert.ok(!n.verified&&n.source==='solver_prefill'&&n.hand==='R'&&!n.slideRelays.length);
+  const end=atFrame(n.endMs),raw=synth(m,'solver_only');
+  assert.deepEqual([end-2,end-1,end].map(k=>downIds(raw.evalPoseAt(k*dt).R)),[['R2','R3'],[],[]]);
+  const t=synth(m,'hybrid'),tail=createJudgment(m.pc,t,m.doc).events[261];
+  assert.deepEqual([tail.noteId,tail.role,tail.ms],[235,'tick',n.endMs]);
+  assert.equal(tail.judgment,'JUSTICE CRITICAL');
+  assert.equal(tail.dropMs,0);
+  checkGrip(m,t,n,['R2','R3']);
+  assert.deepEqual(Array.from(t.masks.R.slice(end-2,end+2)),[0,1,1,0]);
+  for(const k of [end-1,end])assert.equal(t.sample('R',k*dt).x,raw.sample('R',k*dt).x);
+
+  // A same-hand press inside the slide must keep the solver in control.
+  Object.assign(m.doc.notes[236],{hand:'R',fingers:['R4']});
+  assert.equal(synth(m,'hybrid').masks.R[end],0);
+});
+
 for(const i of [1,2])test('Solstånd R4 independent Hold and outer joined Holds reserve the inner '+i+' strike',async()=>{
   const m=await prefill((await loadCatalog('710-3')).input),a=m.doc.notes;
   label(a[46],'R','press',['R4']);

@@ -280,7 +280,7 @@ function planPressPhrases(h,{claims,x,air,tips,sharedTaps,suppressed,mask,markRa
   finish();
   return {starts,ends};
 }
-function targets(h,count,notes,active,mask,markRange){
+function targets(h,count,notes,active,mask,markRange,slideTails){
   const array=()=>new Float32Array(count);
   const x=array().fill(NaN),z=array().fill(floor),v=array().fill(.62);
   const tips=Array.from({length:5},()=>({x:array(),v:array(),note:new Array(count)}));
@@ -422,21 +422,24 @@ function targets(h,count,notes,active,mask,markRange){
     });
   }
   const heldWrist=planHeldChords(claims,active,direction,tips,frameShape);
-  // A solver grip may start releasing before the last Hold sample. Use
+  // A solver grip may start releasing before the last Hold or Slide sample. Use
   // the displayed prefill for self-contained grips, leaving dense transfers,
   // relays and conflicting flights in the original solver's control.
   if(markRange)for(let k=0;k<count;k++)for(const c of claims[k]){
     const {n,start,stop}=c;
     if(k!==start||isEdited(n)||!groundLong(n))continue;
-    if(c.s.primitive!=='INDEP_PRESS'&&!n.holdBodyPosture){
-      if(n.kind!=='hold'||n.hand==='BOTH'||n.slideRelays.length)continue;
+    const slide=n.kind==='slide';
+    if(slide||c.s.primitive!=='INDEP_PRESS'&&!n.holdBodyPosture){
+      if(n.hand==='BOTH'||n.slideRelays.length)continue;
       let conflict=clusters.some(a=>a.begin<=stop&&a.land>=start);
       for(let j=Math.max(0,start-16);!conflict&&j<=Math.min(count-1,stop+16);j++){
+        if(slide){conflict=claims[j].some(o=>o!==c);continue}
         if(heldWrist[j]!=null&&claims[j].includes(c))continue;
         conflict=claims[j].length>2||claims[j].some(o=>o!==c&&
           !(o.start===stop&&(o.flick||o.s.primitive==='INDEP_PRESS')&&!groundLong(o.n)));
       }
       if(conflict)continue;
+      if(slide){slideTails.push(c);continue}
     }
     markRange(h,start,stop);
   }
@@ -1150,7 +1153,8 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
     for(const h of ['L','R'])curves[h]=wristCurve(original?[]:doc.wristAnchors[h]);
   }
   updateAnchors();
-  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange);
+  const slideTails=[];
+  for(const h of ['L','R'])tracks[h]=targets(h,count,doc.notes,activeNotes,masks[h],markRange,slideTails);
   planClearance(tracks,activeNotes);
   if(original){masks.L.fill(0);masks.R.fill(0)}
   const index=ms=>clamp(frame(ms),0,count-1);
@@ -1168,6 +1172,33 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid'){
   }
   const bridges={};
   for(const h of ['L','R'])bridges[h]=retimeBlends(masks[h],k=>baseWrist(h,k));
+  // The solver can release a grip one or two samples early. Continue only
+  // that grip, keeping the moving wrist and any existing blends intact.
+  function protectSlideTail({n,ids,start}){
+    const h=n.hand,end=frame(n.endMs),released=[];
+    for(let k=end;k>=start;k--){
+      if(masks[h][k])return;
+      const pose=solver.evalPoseAt(k*dt),hand=pose[h];
+      if(hand.fingers.some(onDeck)){
+        if(!released.length||!ids.every(i=>hand.fingers[i].noteId===n.noteId&&onDeck(hand.fingers[i])))return;
+        break;
+      }
+      if(k===start||released.length===2||pose[h==='L'?'R':'L'].fingers.some(f=>f.noteId===n.noteId&&onDeck(f)))return;
+      const [l,r]=spanAt(activeNotes[n.eventIndex],k*dt),w=baseWrist(h,k);
+      const xs=ids.map(i=>hand.fingers[i].tip.x);
+      const shift=clamp(0,l+.04-Math.min(...xs),r-.04-Math.max(...xs));
+      if(ids.some((i,j)=>Math.abs(xs[j]+shift-w.x-sign(h)*U_ROOT[i])>ABD_CAP[i]))return;
+      released.push({k,w,xs,shift});
+    }
+    // Leave enough time for the next takeoff.
+    if(end+1<count&&(baseWrist(h,end+1).zCm-floor)*HZ>IR.up)return;
+    for(const {k,w,xs,shift} of released){
+      bridges[h].set(k,{...w,zCm:floor});
+      masks[h][k]=1;
+      ids.forEach((i,j)=>{tracks[h].tips[i].x[k]=xs[j]+shift});
+    }
+  }
+  for(const c of slideTails)protectSlideTail(c);
   for(let k=0;k<count;k++)mask[k]=Math.max(masks.L[k],masks.R[k]);
   function sample(h,ms,k=index(ms)){
     const base=bridges[h].get(k)??baseWrist(h,k);
