@@ -252,7 +252,10 @@ export function diagnose(pc,activeNotes,doc,synth){
     if(!possible)continue;
     precise(l,k);precise(r,k);
     if(!l.size||!r.size)continue;
-    let collision=Math.abs(L.x-R.x)<1.5;
+    // Wrists can pass in different sensor rows. Check physical distance
+    // in the plane of the slider, then test every actual fingertip below.
+    const dx=(L.x-R.x)*IR.pitch,dv=(L.deckV-R.deckV)*IR.depth;
+    let collision=Math.hypot(dx,dv)<1.5*IR.pitch;
     for(let i=0;i<l.size;i++)for(let j=0;j<r.size;j++)
       if(Math.abs(l.xs[i]-r.xs[j])<.35&&Math.abs(l.vs[i]-r.vs[j])<.25)collision=true;
     if(collision)add('HAND_COLLISION',ms,null,[...l.ids.slice(0,l.size),...r.ids.slice(0,r.size)].filter(Number.isInteger));
