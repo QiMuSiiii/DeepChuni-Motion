@@ -32,6 +32,7 @@ for(let i=0;i<catalogRows.length;i+=packSize){
     const parsed=await parseChart(input.chartText);
     assert.equal(parsed.geometrySha256,input.geometrySha256);
     const {pc,notes,geometrySha256,chartTextSha256,durationMs}=parsed;
+    item.geometrySha256=geometrySha256;
     const measureStartsMs=pc.measures.map(m=>three(m.startMs));
     measureStartsMs.push(three(Math.max(durationMs,pc.measures.at(-1).endMs)));
     const packed={chartKey,title,geometrySha256,chartTextSha256,measureStartsMs,

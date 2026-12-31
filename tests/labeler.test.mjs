@@ -986,7 +986,7 @@ test('independent mode and BOTH parents allow separate hands, passive repairs pr
   validateLabelDocument(s.doc,s.parsed);
 });
 
-test('saved and sparse JSONL loads normalize only attached AIR after applying authored rows',async()=>{
+test('saved and sparse JSONL loads align unreviewed AIR and preserve confirmed hand and finger',async()=>{
   const {s,notes}=await linkedEditor(),base=structuredClone(s.doc);
   setHand(notes[0],'R');Object.assign(notes[0],{verified:true,source:'human_edited'});
   Object.assign(notes[1],{verified:true,source:'human_confirmed',primaryFinger:notes[1].fingers[0]});
@@ -998,10 +998,11 @@ test('saved and sparse JSONL loads normalize only attached AIR after applying au
     const off={...s,doc:base},on={...s,doc:base};
     assert.equal(loadLabelDocument(off,structuredClone(input),{tapAirSameHand:false}),0);
     assert.equal(off.doc.notes[1].hand,'L');
-    assert.equal(loadLabelDocument(on,structuredClone(input)),input===jsonl?2:3);
+    assert.equal(loadLabelDocument(on,structuredClone(input)),input===jsonl?1:2);
     const [parent,air,masked,hold]=on.doc.notes;
-    assert.equal(parent.hand,'R');assert.equal(air.hand,'R');assert.equal(masked.hand,'R');
-    assert.equal(air.primaryFinger,undefined);
+    assert.equal(parent.hand,'R');assert.equal(air.hand,'L');assert.equal(masked.hand,'R');
+    assert.equal(air.primaryFinger,notes[1].primaryFinger);
+    assert.deepEqual(air,off.doc.notes[1]);
     assert.deepEqual(air.airAction,notes[1].airAction);
     assert.ok(air.verified&&air.source==='human_confirmed');
     assert.ok(!masked.verified&&masked.source==='solver_prefill');
@@ -1010,7 +1011,7 @@ test('saved and sparse JSONL loads normalize only attached AIR after applying au
     assert.equal(on.doc.notes[6].hand,on.doc.notes[5].hand);
     validateLabelDocument(on.doc,s.parsed);
     const rows=parseLines(exportJSONL(on.doc,synth(on,'annotations_only')));
-    assert.equal(rows[2].hand,'R');assert.equal(rows[3].train_mask,0);
+    assert.equal(rows[2].hand,'L');assert.equal(rows[3].train_mask,0);
   }
 });
 
