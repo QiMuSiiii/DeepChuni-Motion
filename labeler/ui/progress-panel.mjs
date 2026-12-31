@@ -17,7 +17,7 @@ export function progressPanel(s,api){
     const peak=Math.max(1,...bins.map(b=>b[0]));
     bins.forEach(([total,v],i)=>{
       const height=total?(h-5)*Math.sqrt(total/peak):1;
-      c.fillStyle=!v?'#3a5071':v===total?'#58e7a2':'#59bdff';
+      c.fillStyle=!v?'#9aafc4':v===total?'#149787':'#4b91b6';
       c.fillRect(i*w/count,h-height,w/count-1,height);
     });
     for(const issue of s.issues)if(issue.severity!=='info'){
@@ -34,6 +34,7 @@ export function progressPanel(s,api){
     $('done').value=t.verifiedRatio;
     $('totals').innerHTML='<span class="error">错 '+t.errorCount+'</span>　<span class="warn">警 '+t.warnCount+'</span>';
     $('problems').textContent='问题提示 '+t.errorCount+' / '+t.warnCount;
+    $('errorCount').textContent=t.errorCount||'';
     $('problems').classList.toggle('active',!progress);$('sections').classList.toggle('active',progress);
     $('length').hidden=!progress;$('severity').hidden=progress;
     const list=$('list'),scroll=list.scrollTop;

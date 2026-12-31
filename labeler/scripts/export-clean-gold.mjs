@@ -20,12 +20,11 @@ import {FREE_LEN} from '../../runtime/v2/digit-ik.mjs';
 const labels=fileURLToPath(new URL('../../output/labels',import.meta.url));
 const mode='annotations_only';
 
-// Gold vocabulary from review §2.1. Do not narrow the editor's vocabulary.
-// A ground press on a sustain maps to its fixed-finger counterpart.
+// A strike on a sustain and a brace spanning an entire phrase are distinct.
 const allowed={
   tap:['join','palm','beat','sweep','press','counter','rub_protect','rub_ex','cloth','air_dip','flick','palm_flick'],
   flick:['flick','palm_flick','palm','sweep','rub_protect'],
-  hold:['join','palm','glide','brush','rub_sustain','fixed_brace']
+  hold:['join','palm','beat','press','counter','glide','brush','rub_sustain','fixed_brace']
 };
 allowed.slide=allowed.hold;
 const identity=n=>({eventIndex:n.eventIndex,noteId:n.noteId,timeSec:n.ms/1000,kind:n.kind});
@@ -33,13 +32,14 @@ function repairGesture(n,label,repairs,segmentIndex=null){
   const before=label.subPrimitive;
   let sub=before;
   if(airborne(n)){
-    sub=n.kind==='air'||n.kind==='airaction'?'air_wave':'air_hold';
+    if(!['air_dip','cloth'].includes(before))
+      sub=n.kind==='air'||n.kind==='airaction'?'air_wave':'air_hold';
   }else{
     const choices=allowed[n.kind];
     if(!choices)throw Error('Unsupported kind '+n.kind);
     if(!choices.includes(sub)){
-      if((n.kind==='hold'||n.kind==='slide')&&['press','counter'].includes(sub))sub='fixed_brace';
-      else if(n.kind==='tap'&&sub==='glide')sub='sweep';
+      if(verified(n))throw Error('Review unsupported ground label #'+n.noteId+' '+n.kind+'/'+sub);
+      if(n.kind==='tap'&&sub==='glide')sub='sweep';
       else sub=choices[0];
     }
   }
@@ -50,7 +50,14 @@ function repairGesture(n,label,repairs,segmentIndex=null){
 }
 
 export function normalizeGold(notes){
-  const repairs=[],links=airHandLinks(notes,{includeSameTimeHolds:true});
+  const repairs=[],links=airHandLinks(notes,{includeSameTimeHolds:false});
+  // Only fill unreviewed instantaneous heads. Never replace a reviewed
+  // child's hand, or infer a long tail from its entry hand.
+  for(const [i,group] of links){
+    if(i===group[0])continue;
+    const n=notes[i],parent=notes[group[0]];
+    if(verified(n)||parent.tick!==n.tick)links.delete(i);
+  }
   normalizeAirHands(notes,links,i=>{
     const n=notes[i];
     repairs.push({...identity(n),type:'hand',parentId:n.parentId,from:n.hand,to:notes[links.get(i)[0]].hand,
@@ -73,7 +80,7 @@ export function weightNotes(notes,fallback=false){
     const start=i;
     while(pending(notes[i]))i++;
     const left=notes[start-1],right=notes[i];
-    if(i-start>=4||left?.source!=='human_edited'||right?.source!=='human_edited')continue;
+    if(i-start>=4||left?.source!=='human_edited'||right?.source!=='human_edited'||!verified(left)||!verified(right))continue;
     for(let j=start;j<i;j++){
       const n=notes[j];
       if(!n.ambiguous&&n.ms-left.ms<=500&&right.ms-n.ms<=500)n.weight=.7;
@@ -99,7 +106,11 @@ function validRig(hand){
 
 export function ceiling(parsed,timeline,doc){
   const {pc,activeNotes}=parsed;
-  const synth=createPoseSynth(pc,activeNotes,timeline,doc,mode);
+  const synth=createPoseSynth(pc,activeNotes,timeline,doc,mode,{ignoreProvenance:true});
+  return assessReplay(parsed,doc,synth);
+}
+
+export function assessReplay({pc,activeNotes},doc,synth){
   const issues=diagnose(pc,activeNotes,doc,synth);
   doc.stats=statistics(doc,issues);
   // Count hard speed episodes (diagnostics merges adjacent samples), IR frames and invalid hand-frames.
@@ -119,7 +130,9 @@ export function ceiling(parsed,timeline,doc){
     return {eventIndex:n?.eventIndex??null,noteId:e.noteId,timeSec:e.ms/1000,kind:e.kind,role:e.role,
       judgment:e.judgment,reason:e.reason??null,offsetMs:e.offsetMs,verified:n?verified(n):null};
   });
-  return {mode:synth.mode,hz:HZ,frames:synth.count,overSpeed,irWarp,rigErrs,score:final.score,total,JC,JUSTICE,ATTACK,MISS,
+  const reviewedCounts=[0,0,0,0];
+  for(const e of events)if(byId.has(e.noteId)&&verified(byId.get(e.noteId)))reviewedCounts[e.tier]++;
+  return {mode:synth.mode,ignoreProvenance:synth.ignoreProvenance,reviewedCounts,hz:HZ,frames:synth.count,overSpeed,irWarp,rigErrs,score:final.score,total,JC,JUSTICE,ATTACK,MISS,
     attackMissRate:(ATTACK+MISS)/(total||1),drops,issues};
 }
 
@@ -164,6 +177,7 @@ export async function exportGold({out,charts,fallback=false,inputDir=labels}){
     const {parsed,input}=await verify(doc,key);
     const repairs=defaults.map(n=>({...identity(n),type:'verified',from:null,to:n.verified}));
     repairs.push(...normalizeGold(doc.notes));
+    doc.goldRepairs=repairs;
     validateLabelDocument(doc,parsed);
     const weights=weightNotes(doc.notes,fallback);
     const {timeline}=solve(input,parsed,doc.prefill.mode);

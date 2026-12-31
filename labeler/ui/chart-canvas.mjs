@@ -13,7 +13,7 @@ import {spanAt} from '../../runtime/v2/group-planner.mjs';
 import {clamp} from '../core/interp.mjs';
 import {sustained,verified,groundLong} from '../core/schema.mjs';
 
-export const colors={L:'#53e3d4',R:'#b9a3ff',BOTH:'#fff'};
+export const colors={L:'#53e3ed',R:'#ff9b88',BOTH:'#fff'};
 export function surface(canvas){
   const w=canvas.clientWidth,h=canvas.clientHeight,d=window.devicePixelRatio||1;
   if(canvas.width!==Math.round(w*d)||canvas.height!==Math.round(h*d)){
@@ -36,6 +36,16 @@ export function badge(n){
   if(n.holdBodyPosture)return h+(n.subPrimitive==='join'?'并':'指')+'→'+(n.holdBodyPosture==='wide_palm'?'宽掌':'掌');
   return h+({join:'并',palm:'掌',beat:'拍',sweep:'扫',flick:'拨',palm_flick:'掌拨',glide:'滑',brush:'返',cloth:'布',
     counter:'切',fixed_brace:'守',press:n.fingers.map(f=>f[1]).join(''),air_wave:'挥',air_hold:'持',air_dip:'弹'}[n.subPrimitive]??'搓');
+}
+
+// Use the full articulation only when the lane has room. Numbering is always
+// anatomical (1 = thumb), including on the mirrored hand.
+export function actionLabel(n,width){
+  const short=badge(n);
+  if(n.hand==='BOTH'||n.holdBodyPosture||n.kind.startsWith('air')||n.kind==='crush')return short;
+  const digits=n.fingers.map(d=>d[1]).join('');
+  if(n.subPrimitive==='press')return width>=40+digits.length*7?n.hand+'指 '+digits:short;
+  return digits&&width>=32+digits.length*8+8*(short.length-2)?short+' '+digits:short;
 }
 
 export function drawAirTail(c,q,s,single=false){
@@ -64,7 +74,7 @@ export function drawStack(c,stack,selected,left,right,y,height=14){
   const width=Math.min(52,(right-left-gap*(stack.length-1))/stack.length);
   const compact=width<22,items=compact?[stack.find(q=>selected.has(q.n.eventIndex))??stack.at(-1)]:stack;
   const w=compact?Math.max(12,right-left):width;
-  c.save();c.textAlign='center';c.font='bold '+Math.min(10,height-1)+'px "Segoe UI","Microsoft YaHei"';
+  c.save();c.textAlign='center';c.font='bold '+Math.min(12,height-2)+'px "Segoe UI","Microsoft YaHei"';
   for(const [j,q] of items.entries()){
     const x=mid+(j-(items.length-1)/2)*(w+gap),l=x-w/2,r=x+w/2,top=y-height/2;
     const active=selected.has(q.n.eventIndex),ink=handInk(c,q.n.hand,l,r);
@@ -78,7 +88,7 @@ export function drawStack(c,stack,selected,left,right,y,height=14){
     if(!compact)q.badgeBox={left:l,right:r,top,bottom:top+height};
   }
   c.restore();
-  return {x:mid,y,w:items.length*(w+gap)-gap};
+  return {x:mid,y,w:items.length*(w+gap)-gap,h:height};
 }
 function drawGrid(c,L,i,lod){
   const left=L.trackLeft(i),right=L.trackRight(i),top=L.colTop(i),base=L.baselineY;
@@ -151,8 +161,8 @@ function drawHead(c,q,lod,showText){
   const arrow=air?({up:'↑',down:'↓',upright:'↗',upleft:'↖',downleft:'↙',downright:'↘'}[p.airDir]??'↑'):p.kind==='flick'?'↔':'';
   const showMark=mark&&showText&&(lod===2||w>=26);
   if(lod&&showText&&w>=(lod===2?16:20)){
-    const text=(lod===2?arrow:'')+badge(n);
-    c.font='bold '+(lod===2?10.5:9.5)+'px "Segoe UI","Microsoft YaHei",sans-serif';
+    const text=(lod===2?arrow:'')+actionLabel(n,w-(showMark?11:4)-(arrow?10:0));
+    c.font='bold '+(lod===2?Math.min(12,h-1):9.5)+'px "Segoe UI","Microsoft YaHei",sans-serif';
     c.fillStyle=ok?'#051226':'#fff';
     c.fillText(text,x+2,top+h/2-1,w-(showMark?(w>=26?11:8):4));
   }else if(air){
@@ -258,7 +268,7 @@ export function copyPreset(n){
   if(!n)return null;
   const {hand,primitive,subPrimitive,fingers,row,contactX,crossIntent,airAction,primaryFinger}=n;
   return structuredClone({hand,primitive,subPrimitive,fingers,row,contactX,crossIntent,airAction,primaryFinger,
-    holdBodyPosture:n.holdBodyPosture??null});
+    holdBodyPosture:n.holdBodyPosture??null,slidePosition:n.slidePosition??null});
 }
 export function presetStroke(s,api,preset){
   const touched=new Set(),tx=noteTransaction(s,api);
@@ -270,6 +280,7 @@ export function presetStroke(s,api,preset){
         Object.assign(n,structuredClone(preset));
         if(n.kind!=='airhold'&&n.airAction)delete n.airAction.tailMotion;
         if(!groundLong(n)||!preset.holdBodyPosture)delete n.holdBodyPosture;
+        if(n.kind!=='slide'||preset.slidePosition==null)delete n.slidePosition;
         if(!n.primaryFinger)delete n.primaryFinger;
       },true,[i],{assignHand:true});
       return true;
@@ -591,8 +602,9 @@ export function chartCanvas(el,s,api){
       if(!ok)c.setLineDash([4,3]);c.stroke();c.setLineDash([]);
       line(c,x+1,top+14,r-1,top+14,ink,3);
       const arrow=air?({up:'↑',down:'↓',upright:'↗',upleft:'↖',downleft:'↙',downright:'↘'}[p.airDir]??'↑'):p.kind==='flick'?'↔':'';
-      c.fillStyle='#051226';c.font='bold 11px "Segoe UI","Microsoft YaHei"';
-      if(!item.stack)c.fillText(arrow+badge(n),x+4,top+7,Math.max(9,width-17));
+      c.fillStyle=active||ok?'#051226':'#fff';c.font='bold 12px "Segoe UI","Microsoft YaHei"';
+      const freeWidth=Math.max(9,width-(ok||n.ambiguous?17:8));
+      if(!item.stack)c.fillText(arrow+actionLabel(n,freeWidth-(arrow?10:0)),x+4,top+7,freeWidth);
       if(ok||n.ambiguous){dot(c,r-5,top+3,6,'#10253c');c.fillStyle=ok?'#5affae':'#c6cfda';c.fillText(ok?'✓':'?',r-9,top+3)}
       c.restore();
     }
@@ -634,6 +646,25 @@ export function chartCanvas(el,s,api){
     multi()?L.pointToTime(x,y).ms:area.T(y);
   const ready=()=>stage()?scene:multi()?L:area;
   const handle=(x,y)=>stage()?cutAt3D(scene,x,y):cutAt(cuts,x,y);
+  const touch=e=>s.touch&&(e.pointerType==='touch'||e.pointerType==='pen'||s.touch.multi);
+  function touchTap(d){
+    const {x,y,add}=d,q=hit(x,y,!add&&s.selected.size===1?[...s.selected][0]:null);
+    if(!q){
+      if(!add)api.select([]);
+      return;
+    }
+    const ids=new Set(add?s.selected:[]),i=q.n.eventIndex;
+    if(ids.has(i))ids.delete(i);else ids.add(i);
+    // Keep the chart still while accumulating a chord or sweep. A normal
+    // tap seeks to the struck note or to the chosen point on a held body.
+    if(!add){
+      const t=timeAt(x,y,q);
+      const head=labelAt(shapes,x,y)||(!stage()&&y>=q.top-2&&y<=q.top+17)||
+        (stage()&&q.top!=null);
+      api.seek(!head&&sustained(q.n)&&t>q.n.ms&&t<=q.n.endMs?t:q.n.ms);
+    }
+    anchor=i;api.select(ids,ids.size>1);
+  }
   function brushTo(x,y){
     // Pointer events may skip narrow far-away heads during a fast stroke.
     const dx=x-drag.x,dy=y-drag.y,steps=Math.max(1,Math.ceil(Math.hypot(dx,dy)/2));
@@ -650,6 +681,7 @@ export function chartCanvas(el,s,api){
   function pointerDown(e){
     const target=e.currentTarget??(stage()?cabinet.overlay:el);
     if(!ready()||e.button>1)return;
+    if(touch(e)&&e.isPrimary===false)return;
     const x=e.offsetX,y=e.offsetY;
     if(stage()&&y>scene.g.screenBottomY)return;
     if(multi()&&(e.button===1||e.altKey)){
@@ -658,13 +690,18 @@ export function chartCanvas(el,s,api){
     }
     if(e.button)return;
     target.setPointerCapture(e.pointerId);api.pause();
-    if(s.brush&&e.ctrlKey){
+    if(s.brush&&(e.ctrlKey||touch(e))){
       drag={stroke:presetStroke(s,api,s.brush),x,y};hover=null;brushTo(x,y);return;
     }
-    const cut=!e.altKey&&handle(x,y);
+    const cut=!e.altKey&&!(touch(e)&&s.touch.multi)&&handle(x,y);
     if(cut){
       api.select([cut.i]);
       drag={...cut,before:api.snapshot(),candidates:relayCandidates(s.doc.notes[cut.i],s.doc.notes)};
+      return;
+    }
+    if(touch(e)&&!e.altKey&&!e.ctrlKey&&!e.shiftKey){
+      hover=null;
+      drag={tap:true,x,y,now:s.now,add:!!s.touch.multi,scrollX:scroll.scrollX??0,scrollY:scroll.scrollY??0};
       return;
     }
     const tail=e.altKey&&stage()&&hitTest3D({...scene,cuts:[]},x,y);
@@ -684,8 +721,13 @@ export function chartCanvas(el,s,api){
         anchor=i;
         const set=new Set(e.ctrlKey?s.selected:[]);
         if(set.has(i))set.delete(i);else set.add(i);
+        const tagHit=stage()&&!e.ctrlKey&&!e.altKey&&!q.stack&&q.badgeBox&&labelAt(shapes,x,y)===q;
         api.select(set);
-        if(multi()&&!e.ctrlKey){
+        if(tagHit){
+          // Jump from a raised tag to the real event time, not the tag's
+          // projection. Clicking the highway itself still selects in place.
+          hover=null;api.seek(q.n.ms);
+        }else if(multi()&&!e.ctrlKey){
           const ms=timeAt(x,y);
           hover=sustained(q.n)&&ms>q.n.ms&&ms<q.n.endMs?{ms,i}:null;
           api.seek(q.n.ms,false);
@@ -696,9 +738,24 @@ export function chartCanvas(el,s,api){
   function pointerMove(e){
     const target=e.currentTarget??(stage()?cabinet.overlay:el);
     if(!ready())return;
+    if(touch(e)&&e.isPrimary===false)return;
     const x=e.offsetX,y=e.offsetY;
+    if(drag?.tap){
+      if(Math.hypot(x-drag.x,y-drag.y)<8&&!drag.moved)return;
+      drag.moved=true;
+      if(drag.add){
+        drag={box:true,touchBox:true,x:drag.x,y:drag.y,u:x,v:y,keep:[...s.selected]};
+        draw();
+      }else if(multi()){
+        pan(drag.scrollX+drag.x-x,drag.scrollY+drag.y-y);draw();
+      }else{
+        const scale=stage()?scene.approachMs/Math.max(180,scene.g.height):1/view.singleScale;
+        api.seek(drag.now+(y-drag.y)*scale,false);
+      }
+      return;
+    }
     if(drag?.stroke){
-      if(e.ctrlKey)brushTo(x,y);
+      if(e.ctrlKey||touch(e))brushTo(x,y);
       else Object.assign(drag,{x,y});
       return;
     }
@@ -719,14 +776,21 @@ export function chartCanvas(el,s,api){
     }
     const q=hit(x,y),ms=timeAt(x,y,q),last=hover;
     hover=q&&s.selected.has(q.n.eventIndex)&&sustained(q.n)&&ms>q.n.ms&&ms<q.n.endMs?{ms,i:q.n.eventIndex,worldY:q.worldY}:
-      stage()&&q?.layer==='air'?{i:q.i}:null;
+      stage()&&q?{i:q.i}:null;
     target.style.cursor=s.brush&&e.ctrlKey?'copy':handle(x,y)?'ns-resize':q?'pointer':'crosshair';
-    if(hover||last)draw();
+    if((hover||last)&&(hover?.i!==last?.i||hover?.ms!==last?.ms))draw();
   }
   function finishDrag(e){
     if(!drag)return;
-    if(drag.stroke&&e?.type==='pointerup'&&e.ctrlKey)brushTo(e.offsetX,e.offsetY);
+    if(e&&touch(e)&&e.isPrimary===false)return;
+    if(drag.stroke&&e?.type==='pointerup'&&(e.ctrlKey||touch(e)))brushTo(e.offsetX,e.offsetY);
     const d=drag;drag=null;hover=null;
+    if(d.tap){
+      if(!d.moved&&e?.type==='pointerup')touchTap(d);
+      if(d.moved&&multi())save();
+      return;
+    }
+    if(d.touchBox&&e?.type!=='pointerup'){draw();return}
     if(d.stroke){d.stroke.finish();return}
     if(d.pan){el.style.cursor='crosshair';save();return}
     if(d.box){
@@ -746,7 +810,7 @@ export function chartCanvas(el,s,api){
     draw();
   }
   function doubleClick(e){
-    if(e.ctrlKey&&s.brush)return;
+    if(s.touch?.multi||e.ctrlKey&&s.brush)return;
     const {offsetX:x,offsetY:y}=e;
     if(stage()&&scene&&y<=scene.g.screenBottomY){
       const q=hit(x,y);

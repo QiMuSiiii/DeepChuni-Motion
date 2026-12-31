@@ -130,9 +130,114 @@ function input(parent,title,value,fn,lo,hi,step=.01){
   };
   return el;
 }
+// Relative to each ribbon's width, including all of its relay intervals.
+// Do not mix a relative grip with the legacy chart-lane offset at the head.
+function slidePositionPicker(el,slides,api){
+  const first=slides[0],position=first.slidePosition??null;
+  const mixed=slides.some(n=>(n.slidePosition??null)!==position||n.contactX!==first.contactX);
+  const group=node('div',el,null,'slide-position');
+  const heading=node('div',group,null,'slide-position-heading');
+  node('strong',heading,'SLIDE 持条位置');
+  node('small',heading,slides.length===1?'整条生效':slides.length+' 条滑条');
+  const output=node('output',heading);
+  const track=node('div',group,null,'slide-position-track');
+  node('span',track,'左沿');
+  const slider=node('input',track);
+  slider.type='range';slider.min='0';slider.max='1';slider.step='0.01';
+  slider.value=String(mixed ? 0.5 : position??0.5);
+  slider.title='相对滑条左沿，随条宽变化';
+  slider.setAttribute?.('aria-label','SLIDE 持条位置');
+  node('span',track,'右沿');
+  const presets=node('div',group,null,'slide-presets');
+  function commit(value){
+    const ids=slides.filter(n=>n.contactX!=null||(n.slidePosition??null)!==value||!verified(n))
+      .map(n=>n.eventIndex);
+    if(!ids.length)return;
+    api.edit(n=>{
+      n.contactX=null;
+      if(value==null)delete n.slidePosition;
+      else n.slidePosition=value;
+    },true,ids);
+  }
+  const choices=[['自动',null],['偏左',.25],['居中',.5],['偏右',.75]].map(([title,value])=>{
+    const b=button(presets,title,()=>commit(value));
+    b.title=value==null?'清除条内位置和绝对落点':'距左沿 '+value*100+'%';
+    return {b,value};
+  });
+  function show(value,label){
+    output.textContent=label??(value==null?'自动':'左起 '+Math.round(value*100)+'%');
+    slider.setAttribute?.('aria-valuetext',output.textContent);
+    for(const c of choices){
+      const active=!label&&c.value===value;
+      c.b.classList.toggle('active',active);
+      c.b.setAttribute?.('aria-pressed',String(active));
+    }
+  }
+  show(position,mixed?'多种位置':first.contactX!=null?'起点 X '+Number(first.contactX.toFixed(2)):null);
+  // Dragging updates the readout without remounting the slider. Commit on
+  // release to preserve one history entry and one motion rebuild per gesture.
+  slider.oninput=()=>show(Number(slider.value));
+  slider.onchange=()=>{
+    const keyboard=slider.matches?.(':focus-visible');
+    commit(Number(slider.value));
+    if(keyboard)el.querySelector('.slide-position input')?.focus({preventScroll:true});
+  };
+}
 function relayLabel({note,hand,tail}){
   const type=tail?'粉尾':({tap:'拍',hold:'长',slide:'滑',flick:'拨'})[note.kind]??'AIR';
   return (note.kind==='flick'?'↔':'')+(hand==='BOTH'?'双':hand)+type;
+}
+// A relay can change fingers without changing hands. Identify the exact
+// interval, never a hand name or the nearest note at the same timestamp.
+function relayFingerPicker(el,s,n,api){
+  const box=node('div',el,null,'relay-pick');
+  const header=node('div',box,null,'relay-heading');
+  node('strong',header,'分段改指');
+  node('small',header,'点指号替换本段 · 顶部可撤销');
+  if(n.holdBodyPosture)node('small',box,'已启用指接转掌，持续用指请先关闭转掌。');
+  const time=ms=>(ms/1000).toFixed(3);
+  const cards=n.slideRelays.map((part,j)=>{
+    const card=node('div',box,null,'relay-card');
+    const seek=()=>api.seek(part.startMs+Math.min(80,(part.endMs-part.startMs)/2));
+    const jump=button(card,'第 '+(j+1)+' 段',seek,false,'relay-locate');
+    jump.title='定位到第 '+(j+1)+' 段 · '+part.fingers.join(' ');
+    node('span',jump,time(part.startMs)+' – '+time(part.endMs)+' s');
+    node('b',jump,part.fingers.join(' '),part.hand);
+    for(const h of sides(part.hand)){
+      const line=node('div',card,null,'relay-digits');
+      const own=part.fingers.filter(f=>f[0]===h);
+      for(let i=1;i<=5;i++){
+        const f=h+i,name='拇食中无小'[i-1];
+        const b=button(line,f+' '+name,()=>{
+          if(s.selected.size!==1||!s.selected.has(n.eventIndex)||s.doc.notes[n.eventIndex]!==n||n.slideRelays[j]!==part)return;
+          if(s.now<part.startMs||s.now>=part.endMs)seek();else api.pause();
+          if(own.length===1&&own[0]===f)return;
+          api.edit(note=>{
+            const seg=note.slideRelays[j];
+            seg.fingers=sortFingers([...seg.fingers.filter(d=>d[0]!==h),f]);
+            // syncFirst copies the head back onto segment zero on commit.
+            if(!j){note.fingers=[...seg.fingers];delete note.primaryFinger}
+          },true,[n.eventIndex]);
+        },own.includes(f),h);
+        b.title='第 '+(j+1)+' 段 · '+(h==='L'?'左':'右')+'手只用'+(i===4?'无名':name)+'指';
+        b.setAttribute?.('aria-label',b.title);
+        b.setAttribute?.('aria-pressed',String(own.includes(f)));
+      }
+    }
+    return {card,jump};
+  });
+  let previous=-1;
+  const update=()=>{
+    const index=n.slideRelays.findIndex((p,i,a)=>p.startMs<=s.now&&(s.now<p.endMs||i===a.length-1&&s.now===p.endMs));
+    if(index===previous)return;
+    cards[previous]?.card.classList.toggle('current',false);
+    cards[previous]?.jump.removeAttribute?.('aria-current');
+    cards[index]?.card.classList.toggle('current',true);
+    cards[index]?.jump.setAttribute?.('aria-current','step');
+    previous=index;
+  };
+  update();
+  return update;
 }
 function relayEditor(row,n,notes,api){
   const list=relayCandidates(n,notes),candidates=takeoverNotes(n,list);
@@ -190,7 +295,8 @@ function relayEditor(row,n,notes,api){
 }
 export function inspector(el,s,api){
   const run=(key,shift=false)=>command(s,api,key,shift);
-  return ()=>{
+  function render(){
+    render.updateSegment=null;
     if(!s.doc)return;
     const scroll=el.scrollTop;el.replaceChildren();
     const row=label=>{const r=node('div',el,null,'row');if(label)node('small',r,label);return r};
@@ -231,6 +337,13 @@ export function inspector(el,s,api){
         sync.disabled=stack.every(o=>o.hand===n.hand);
       }
     }
+    const slides=list.filter(a=>a.kind==='slide');
+    if(slides.length)slidePositionPicker(el,slides,api);
+    const relay=list.length===1&&n.slideRelays.length>0;
+    if(relay){
+      render.updateSegment=relayFingerPicker(el,s,n,api);
+      node('small',el,'下方手别和动作应用于整条，指号和数字键只改首段。','relay-scope');
+    }
     const same=k=>list.every(a=>JSON.stringify(a[k])===JSON.stringify(n[k]));
     if(!['hand','subPrimitive','row','fingers','crossIntent','contactX'].every(same))node('span',r,'混合','mixed');
     r=row('手别');
@@ -244,7 +357,7 @@ export function inspector(el,s,api){
         button(r,t,()=>setTailMotion(api,tails,v),tails.every(a=>tailMotion(a)===v))
           .title='自动跟随同手地键 · Alt+单击粉尾切换，重复操作恢复自动';
     }
-    r=row('原语');
+    r=row('动作');
     ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
     r=row('细分');
     for(const [sub,label] of Object.entries(gestures[n.primitive]))if(sub!=='palm_flick')
@@ -273,7 +386,12 @@ export function inspector(el,s,api){
     r=row('触板');
     for(const [k,t] of Object.entries({auto:'自动',upper:'上排 U',lower:'下排 D',both:'双排'}))
       button(r,t,()=>api.edit(a=>{a.row=k;a.slideRelays.forEach(q=>q.row=k)}),same('row')&&n.row===k);
-    node('small',r,'落点 X');input(r,'自动',same('contactX')?n.contactX:'',v=>api.edit(a=>a.contactX=v),0,16);
+    r=row(slides.length?'绝对 X':'落点');
+    input(r,'横向 X',same('contactX')?n.contactX:'',v=>api.edit(a=>{
+      a.contactX=v;
+      if(a.kind==='slide')delete a.slidePosition;
+    }),0,16);
+    node('small',r,slides.length?'0–16 · 覆盖条内位置':'留空自动 · 0–16');
     r=row('出张');
     for(const [k,t] of Object.entries({auto:'自动',none:'正常',L_over_R:'左压右',R_over_L:'右压左'}))
       button(r,t,()=>api.edit(a=>a.crossIntent=k),same('crossIntent')&&n.crossIntent===k);
@@ -303,7 +421,8 @@ export function inspector(el,s,api){
     r=row();button(r,list.every(verified)?'取消核验 V':'核验 V',()=>run('v'),list.every(verified));
     button(r,'? 模糊跳过 M',()=>run('m'),list.every(a=>a.ambiguous));button(r,'重置为预填',()=>run('reset'));
     r=row();input(r,'备注',same('comment')?n.comment:'',v=>api.edit(a=>a.comment=v));
-    const b=n.solverBaseline;node('small',r,'预填 '+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));
+    const b=n.solverBaseline;node('small',r,(n.source==='model_prefill'?'V4-R1 预填 · 原求解器 ':'原求解器 ')+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));
     el.scrollTop=scroll;
-  };
+  }
+  return render;
 }

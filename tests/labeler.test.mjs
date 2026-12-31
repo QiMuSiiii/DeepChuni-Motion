@@ -986,7 +986,7 @@ test('independent mode and BOTH parents allow separate hands, passive repairs pr
   validateLabelDocument(s.doc,s.parsed);
 });
 
-test('saved and sparse JSONL loads normalize only attached AIR after applying authored rows',async()=>{
+test('saved and sparse JSONL loads align unreviewed AIR and preserve confirmed hand and finger',async()=>{
   const {s,notes}=await linkedEditor(),base=structuredClone(s.doc);
   setHand(notes[0],'R');Object.assign(notes[0],{verified:true,source:'human_edited'});
   Object.assign(notes[1],{verified:true,source:'human_confirmed',primaryFinger:notes[1].fingers[0]});
@@ -998,10 +998,11 @@ test('saved and sparse JSONL loads normalize only attached AIR after applying au
     const off={...s,doc:base},on={...s,doc:base};
     assert.equal(loadLabelDocument(off,structuredClone(input),{tapAirSameHand:false}),0);
     assert.equal(off.doc.notes[1].hand,'L');
-    assert.equal(loadLabelDocument(on,structuredClone(input)),input===jsonl?2:3);
+    assert.equal(loadLabelDocument(on,structuredClone(input)),input===jsonl?1:2);
     const [parent,air,masked,hold]=on.doc.notes;
-    assert.equal(parent.hand,'R');assert.equal(air.hand,'R');assert.equal(masked.hand,'R');
-    assert.equal(air.primaryFinger,undefined);
+    assert.equal(parent.hand,'R');assert.equal(air.hand,'L');assert.equal(masked.hand,'R');
+    assert.equal(air.primaryFinger,notes[1].primaryFinger);
+    assert.deepEqual(air,off.doc.notes[1]);
     assert.deepEqual(air.airAction,notes[1].airAction);
     assert.ok(air.verified&&air.source==='human_confirmed');
     assert.ok(!masked.verified&&masked.source==='solver_prefill');
@@ -1010,7 +1011,7 @@ test('saved and sparse JSONL loads normalize only attached AIR after applying au
     assert.equal(on.doc.notes[6].hand,on.doc.notes[5].hand);
     validateLabelDocument(on.doc,s.parsed);
     const rows=parseLines(exportJSONL(on.doc,synth(on,'annotations_only')));
-    assert.equal(rows[2].hand,'R');assert.equal(rows[3].train_mask,0);
+    assert.equal(rows[2].hand,'L');assert.equal(rows[3].train_mask,0);
   }
 });
 
@@ -2070,14 +2071,19 @@ test('Air 317-3 final TAP #1471 launches UP AIR #1472 after the playback endpoin
   }
 });
 
-test('terminal AIR-HOLD gets its ACTION on a real curtain transition during release',async()=>{
+test('terminal AIR-HOLD actively strokes through the curtain at the node before release',async()=>{
   const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-5\n  airhold -> 384'});
   for(const n of m.doc.notes)n.verified=true;
   for(const mode of ['hybrid','annotations_only']){
     const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc),action=j.events.at(-1);
     assert.equal(j.final.score,1010000);
     assert.equal(action.variant,'action');
-    assert.ok(action.q>atFrame(action.ms)&&action.offsetMs<=windows.action[0][1]);
+    assert.ok(Math.abs(action.q-atFrame(action.ms))<=2);
+    assert.ok(action.enterMask||action.leaveMask||action.beamDir);
+    const hand=m.doc.notes.at(-1).hand;
+    const peak=t.evalPoseAt(action.ms-4*dt)[hand],stable=t.evalPoseAt(action.ms-16*dt)[hand];
+    assert.ok(peak.airStrike&&peak.irMask&&!peak.contact);
+    assert.ok(peak.palmHeightCm-stable.palmHeightCm>4);
     checkTail(m,t,action.ms);
   }
 });
@@ -3095,6 +3101,11 @@ test('FLICK tap and slide windows, sweep entry, worse phase and Late ATTACK fall
   assert.equal(flick(131,132).tier,3);
   const [sweep]=cabinet([rowAt('flick')],k=>({R:padsAt(k<120?2.5:3.5)}));
   assert.equal(sweep.tier,0);assert.equal(sweep.slideQ,120);
+  const entry=q=>cabinet([rowAt('flick')],k=>({R:padsAt(k<q?2.5:3.5)}))[0];
+  assert.equal(entry(111).reason,'early-sweep-entry');
+  assert.equal(entry(111).tier,0);
+  assert.equal(entry(109).tier,3);
+  assert.equal(entry(129).tier,1);
   const [early]=cabinet([rowAt('flick')],k=>({R:k<111?{}:padsAt(k<120?3.5:4.5)}));
   assert.equal(early.tier,1);assert.equal(early.tapOffsetMs,-75);
   for(const pose of [

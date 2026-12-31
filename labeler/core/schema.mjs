@@ -18,9 +18,10 @@ export const verified = n=>!n.ambiguous && (n.verified===undefined
 export const sustained = n=>['hold','slide','airhold','airslide'].includes(n.kind) && n.endMs>n.ms;
 export const airborne = n=>['air','airhold','airslide','airaction','crush'].includes(n.kind);
 export const groundLong = n=>sustained(n)&&(n.kind==='hold'||n.kind==='slide');
-export const flickStroke = n=>n.subPrimitive==='flick'||n.subPrimitive==='palm_flick'||(n.kind==='flick'&&n.subPrimitive==='palm');
+export const flickStroke = n=>n.subPrimitive==='flick'||n.subPrimitive==='palm_flick'||
+  (n.kind==='flick'&&(n.subPrimitive==='palm'||n.primitive==='LOCKED_RUB'));
 export const fingerCatch = n=>n.primitive==='INDEP_PRESS'||n.subPrimitive==='join';
-export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','crossIntent','gestureGroupId','slideRelays','airAction','holdBodyPosture'];
+export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','slidePosition','crossIntent','gestureGroupId','slideRelays','airAction','holdBodyPosture'];
 export const labelKeys = ['noteId','kind','isEx','tick','ms','endTick','endMs','l','r','airDir','parentId','measureIndex'];
 export const segment = n=>({startMs:n.ms,endMs:n.endMs,hand:n.hand,fingers:[...n.fingers],row:n.row,
   primitive:n.primitive,subPrimitive:n.subPrimitive,handoffMode:null});
@@ -39,7 +40,7 @@ export function validRelays(n) {
   const a=n.slideRelays;
   return Array.isArray(a) && (!a.length || (sustained(n) && a[0].hand===n.hand &&
     JSON.stringify(a[0].fingers)===JSON.stringify(n.fingers) && a.at(-1).endMs===n.endMs &&
-    a.every((s,i)=>Number.isFinite(s.endMs) && s.endMs>s.startMs && s.startMs===(i?a[i-1].endMs:n.ms)
+    a.every((s,i)=>s.slidePosition==null && Number.isFinite(s.endMs) && s.endMs>s.startMs && s.startMs===(i?a[i-1].endMs:n.ms)
       && (i?['overlap_relay','jump_relay','both_hold'].includes(s.handoffMode):s.handoffMode===null))));
 }
 export function statistics(doc,issues) {
@@ -107,6 +108,8 @@ export function validateLabelDocument(doc,expected){
       (!ref||labelKeys.every(k=>ref[k]===n[k])),'音符几何或索引不匹配 #'+i);
     checkGesture(n,i);checkGesture(n.solverBaseline,i);
     for(const label of [n,n.solverBaseline]){
+      check(label.slidePosition==null||(n.kind==='slide'&&label.contactX==null&&range(label.slidePosition,0,1)),
+        '条内位置仅限 SLIDE 的 0–1，不能同时指定横向 X #'+i);
       const tail=label.airAction?.tailMotion;
       check(tail==null||(n.kind==='airhold'&&['auto','hold','lower'].includes(tail)),'无效 AIR 尾动作 #'+i);
       check(label.holdBodyPosture==null||(groundLong(n)&&fingerCatch(label)&&
@@ -120,7 +123,7 @@ export function validateLabelDocument(doc,expected){
     n.slideRelays.forEach(s=>checkGesture(s,i));
     check(crosses.includes(n.crossIntent)&&(n.contactX===null||range(n.contactX,0,16))&&nullableString(n.gestureGroupId)&&
       typeof n.verified==='boolean'&&typeof n.ambiguous==='boolean'&&typeof n.comment==='string'&&
-      ['solver_prefill','human_edited','human_confirmed'].includes(n.source),'无效标注属性 #'+i);
+      ['solver_prefill','model_prefill','human_edited','human_confirmed'].includes(n.source),'无效标注属性 #'+i);
     const a=n.airAction;
     check(a===null||(['raise','hold','lower','wave','dip','air_dip'].includes(a.motion)&&nullableString(a.dir)&&
       range(a.peakCm,0,40)&&(a.targetX===null||range(a.targetX,0,16))),'无效 AIR 参数 #'+i);
@@ -164,6 +167,7 @@ export function exportJSONL(doc,timeline,{verifiedOnly=false}={}){
       hand:ok?n.hand:null,hand_id:ok?hands.indexOf(n.hand):-100,primitive:ok?n.primitive:null,primitive_id:ok?primitives.indexOf(n.primitive):-100,
       sub_primitive:ok?n.subPrimitive:null,fingers:ok?n.fingers:[],finger_mask_10:digits.map(f=>+(ok&&n.fingers.includes(f))),
       primary_finger_id:ok?+finger[1]-1:-100,row:ok?n.row:null,row_id:ok?row:-100,contact_x:ok?n.contactX:null,
+      slide_position:ok?n.slidePosition??null:null,
       cross_intent:ok?n.crossIntent:null,parity_id:ok?parity:-100,gesture_group_id:ok?n.gestureGroupId:null,
       slide_relays:ok?n.slideRelays:[],air_action:ok?n.airAction:null,
       hold_body_posture:ok?n.holdBodyPosture??null:null,
@@ -190,11 +194,14 @@ export function importJSONL(text,base){
       const n=doc.notes[r.event_index];
       check(r.record_type==='note_label'&&n&&n.noteId===r.note_id&&!seen.has(n.eventIndex),'JSONL 索引错误');
       seen.add(n.eventIndex);
-      if(r.train_mask===1&&!r.ambiguous)Object.assign(n,{hand:r.hand,primitive:r.primitive,subPrimitive:r.sub_primitive,fingers:r.fingers,
-        primaryFinger:(r.hand==='R'?'R':'L')+(r.primary_finger_id+1),row:r.row,contactX:r.contact_x,crossIntent:r.cross_intent,
-        gestureGroupId:r.gesture_group_id,slideRelays:r.slide_relays,airAction:r.air_action,verified:true,source:r.source,
-        ...(r.hold_body_posture!=null?{holdBodyPosture:r.hold_body_posture}:{})});
-      else n.ambiguous=!!r.ambiguous;
+      if(r.train_mask===1&&!r.ambiguous){
+        Object.assign(n,{hand:r.hand,primitive:r.primitive,subPrimitive:r.sub_primitive,fingers:r.fingers,
+          primaryFinger:(r.hand==='R'?'R':'L')+(r.primary_finger_id+1),row:r.row,contactX:r.contact_x,crossIntent:r.cross_intent,
+          gestureGroupId:r.gesture_group_id,slideRelays:r.slide_relays,airAction:r.air_action,verified:true,source:r.source,
+          ...(r.hold_body_posture!=null?{holdBodyPosture:r.hold_body_posture}:{})});
+        if(r.slide_position==null)delete n.slidePosition;
+        else n.slidePosition=r.slide_position;
+      }else n.ambiguous=!!r.ambiguous;
     }
   }
   updateSections(doc.sections,doc.notes);

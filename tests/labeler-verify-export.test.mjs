@@ -110,19 +110,21 @@ test('gold links only ground attachments by note ID and preserves independent mi
   const keep=structuredClone(relay),baseline=structuredClone(head.solverBaseline);
   Object.assign(head,{primitive:'PALM_JOIN',subPrimitive:'join'});
   const repairs=normalizeGold(s.doc.notes);
-  assert.deepEqual(repairs.map(r=>r.type),['hand','hand','primitive']);
-  assert.deepEqual([head.hand,air.hand,head.primitive,head.subPrimitive],['L','L','CLOTH_AIR','air_hold']);
+  assert.deepEqual(repairs.map(r=>r.type),['hand','primitive']);
+  assert.deepEqual([head.hand,air.hand,head.primitive,head.subPrimitive],['R','L','CLOTH_AIR','air_hold']);
   assert.deepEqual(head.solverBaseline,baseline);
   assert.deepEqual(relay,keep);
   assert.deepEqual(normalizeGold(s.doc.notes),[]);
   assert.equal(head.verified,false);
 });
 
-test('710-3 chart geometry keeps #556 independent of #551 and #649 masked',async()=>{
+test('710-3 chart geometry keeps #129 and #556 independent, and #649 masked',async()=>{
   const {input}=await loadCatalog('710-3');
   const s=await prefill(input),notes=s.doc.notes;
   const byId=id=>notes.find(n=>n.noteId===id);
   const parent=byId(551),relay=byId(556),pending=byId(649);
+  setHand(byId(128),'L');setHand(byId(129),'R');mark(byId(129));
+  const keptHead=structuredClone(byId(129));
   assert.equal(relay.parentId,parent.noteId);
   assert.equal(parent.kind,'airhold');
   assert.notEqual(relay.eventIndex,relay.noteId);
@@ -130,6 +132,7 @@ test('710-3 chart geometry keeps #556 independent of #551 and #649 masked',async
   pending.source='human_edited';pending.verified=false;
   const keep=structuredClone(relay);
   normalizeGold(notes);
+  assert.deepEqual(byId(129),keptHead);
   assert.deepEqual(relay,keep);
   weightNotes(notes,true);
   assert.equal(pending.weight,0);
@@ -185,11 +188,45 @@ test('gold vocabulary applies to ground heads and relay segments without changin
   setHand(n.slideRelays[1],n.hand==='L'?'R':'L');
   const hand=n.slideRelays[1].hand;
   const repairs=normalizeGold(s.doc.notes);
-  assert.deepEqual(repairs.map(r=>r.segmentIndex),[null,0,1]);
+  assert.deepEqual(repairs,[]);
   assert.equal(n.slideRelays[1].hand,hand);
   assert.equal(n.slideRelays[0].endMs,mid);
-  assert.ok([n,...n.slideRelays].every(a=>a.subPrimitive==='join'));
+  assert.ok([n,...n.slideRelays].every(a=>a.subPrimitive==='beat'));
+  mark(n);
+  for(const a of [n,...n.slideRelays])Object.assign(a,{primitive:'INDEP_PRESS',subPrimitive:'press'});
+  const before=structuredClone(n);
+  assert.deepEqual(normalizeGold(s.doc.notes),[]);
+  assert.deepEqual(n,before);
   validateLabelDocument(s.doc,s.parsed);
+});
+
+test('verified instantaneous child cannot inherit the hand of an unverified TAP',async()=>{
+  const {doc}=await fixture('tap 96 2-3\n  air up');
+  const [p,c]=doc.notes;
+  setHand(p,'L');setHand(c,'R');mark(c);
+  const before=structuredClone(c);
+  normalizeGold(doc.notes);
+  assert.deepEqual(c,before);
+  const gap=[{source:'human_edited',verified:false,ms:1},{source:'solver_prefill',verified:false,ms:2},
+    {source:'human_edited',verified:true,ms:3}];
+  weightNotes(gap,true);
+  assert.equal(gap[1].weight,0);
+});
+
+test('blind replay preserves solo flick pads and all frame poses across review metadata',async()=>{
+  const s=await fixture('flick 96 1-10\ntap 240 1-2\ntap 240 7-8\nslide 384 8-9 -> 576 5-6');
+  const {pc,activeNotes,timeline,doc}=s;
+  for(const n of doc.notes){setHand(n,'R');n.fingers=['R2','R3']}
+  const replay=d=>createPoseSynth(pc,activeNotes,timeline,d,'annotations_only',{ignoreProvenance:true});
+  const original=structuredClone(doc),a=replay(doc);
+  assert.deepEqual(original,doc);
+  const stroke=a.evalPoseAt(doc.notes[0].ms).R;
+  assert.deepEqual(stroke.fingers.filter(f=>f.noteId===doc.notes[0].noteId).map(f=>f.id),['R2','R3']);
+  doc.notes.forEach((n,i)=>{n.verified=!!(i%2);n.source=['model_prefill','human_edited','solver_prefill','human_confirmed'][i]});
+  const b=replay(doc);
+  assert.equal(a.count,b.count);
+  for(let i=0;i<a.count;i++)assert.deepEqual(a.evalPoseAt(i*1000/120),b.evalPoseAt(i*1000/120));
+  assert.throws(()=>createPoseSynth(pc,activeNotes,timeline,doc,'hybrid',{ignoreProvenance:true}),/annotations_only/);
 });
 
 test('fallback only weights short, time-bounded prefill runs and never promotes pending edits',()=>{
@@ -244,6 +281,8 @@ test('export recomputes diagnostics, keeps all context, writes only to the suppl
   assert.equal(gold.notes[1].subPrimitive,'air_hold');
   assert.ok(r.repairs.some(a=>a.type==='verified'));
   assert.ok(r.repairs.some(a=>a.type==='primitive'));
+  assert.deepEqual(gold.goldRepairs,r.repairs);
+  assert.equal(r.ignoreProvenance,true);
   assert.equal(r.savedStats.errorCount,65);
   const issues=diagnose(s.pc,s.activeNotes,gold,createPoseSynth(s.pc,s.activeNotes,s.timeline,gold,'annotations_only'));
   assert.deepEqual(gold.stats,statistics(gold,issues));assert.deepEqual(gold.stats,r.stats);
