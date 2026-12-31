@@ -2,13 +2,19 @@
 
 本版用于在 4401 查看和修正手法。Full 模式为未标注谱面提供实验预填。已有工程优先，模型不会重写人工标注。650 ms 仍沿用原方案。H20 历史版本与本版分开保留。
 
+## SLIDE 持条位置
+
+选中长条，打开「标注」（手机和平板点「精调」），在「SLIDE 持条位置」中选择自动、偏左、居中、偏右，或将滑杆拖到 0–100%。百分比从左边缘量起，随整条的宽度和位置一起移动，边缘保留指尖空间。拖动后松手生效，可以撤销。相对位置与绝对 X 二选一。
+
+左手按住逐渐变宽的条，拇指还要打右侧 TAP，可以先试自动，或把位置拖到 75%。如果反方向打点，可试 25%。过度偏移可能够不到另一侧的音符。模型权重和判定窗口保持不变。工程 JSON 的 slidePosition 与训练 JSONL 的 slide_position 均为 0 至 1 的数。旧版服务进程需重新启动才能导出新字段。
+
 ## 接力分段改指更新
 
 本次更新沿用 V4-R1 的权重和三份示例。单选一条带切点的长条，在「分段改指」中按时间定位，点对应段的拇、食、中、无或小指。换指只作用于所点的那一段，可以撤销。相邻长条的标签和切点分开命中。拇指压住内侧长条时，无名指可以独立敲击外侧单点。长条移到外侧后，要按新的内外位置安排持条指。
 
 ## 下载与启动
 
-1. 从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.1) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.1/DeepChuni-V4-R1-Hybrid-full.zip)** 并完整解压到新目录。程序和四个分包的数据都在 `DeepChuni-V4-R1-Hybrid/` 下。只下载 GitHub 自动生成的 Source code 会缺少发布数据。
+1. 从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.2) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.2/DeepChuni-V4-R1-Hybrid-full.zip)** 并完整解压到新目录。程序和四个分包的数据都在 `DeepChuni-V4-R1-Hybrid/` 下。只下载 GitHub 自动生成的 Source code 会缺少发布数据。
 2. 安装 [Node.js 22 或更新版本](https://nodejs.org/)。Windows 双击 `Start-Labeler.cmd`，其他系统在解压后的项目目录运行 `node tools/start-v4.mjs`。只浏览和编辑无需安装 npm 依赖、Python、PyTorch 或显卡驱动。
 3. 保留启动窗口，在 Chrome 或 Edge 打开终端显示的地址。Windows 默认自动打开浏览器。如 [4401 端口](http://127.0.0.1:4401/) 已被占用，启动器会换到其他空闲端口。示例链接中的端口也要相应修改。
 4. 打开 [Calamity Fortune MASTER](http://127.0.0.1:4401/?chart=504-3) 查看模型预填，再从曲库里选择一张人工工程对照。进入标注器后切到「3D 动画」，选中逐音列表中的音符，看对应的手别、动作和指号。点「保存」或按 `Ctrl+S` 写入 `output/labels/`。确认保存后按终端里的 `Ctrl+C` 关闭服务。
@@ -32,8 +38,8 @@
 | --- | --- | --- |
 | `-charts.zip` | 3,625 张纯谱面，配合源码内置 17 张，共 3,642 张 | `output/v4_charts/` |
 | `-prefill.zip` | 3,639 张 Full 预填，3,637,301 个动作节点 | `output/v4_library/` |
-| [`-annotations.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.1/DeepChuni-V4-R1-Hybrid-annotations.zip) | 三份作者原始标注、训练输入、分折与对照数据 | `output/v4_examples/`、`output/v4_r1_hybrid/` 和 `output/v4_r1/` |
-| [`-weights.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.1/DeepChuni-V4-R1-Hybrid-weights.zip) | 本轮最终权重、训练指标和数据清单 | `output/v4_r1_hybrid/` |
+| [`-annotations.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.2/DeepChuni-V4-R1-Hybrid-annotations.zip) | 三份作者原始标注、训练输入、分折与对照数据 | `output/v4_examples/`、`output/v4_r1_hybrid/` 和 `output/v4_r1/` |
+| [`-weights.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.2/DeepChuni-V4-R1-Hybrid-weights.zip) | 本轮最终权重、训练指标和数据清单 | `output/v4_r1_hybrid/` |
 | `SHA256SUMS.txt` | 同版 ZIP 的 SHA-256 校验值 | 下载目录 |
 
 校验时，在 Windows 下载目录运行 `Get-FileHash .\DeepChuni-V4-R1-Hybrid-full.zip -Algorithm SHA256`，将结果与发布页 `SHA256SUMS.txt` 中同名文件的值比对。四个分包不会直接解压到标注目录。所有包均不含音乐、官方美术、第三方聊天内容和登录信息。
