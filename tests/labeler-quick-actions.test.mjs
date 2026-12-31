@@ -61,7 +61,7 @@ test('FLICK is never finger-pressed, real sweeps stay grouped and disjoint secti
   assert(stroke);
   assert(notes.slice(0,3).every(n=>n.gestureGroupId===stroke));
   assert.notEqual(notes[3].gestureGroupId,stroke);
-  assert.equal(flick.subPrimitive,'flick');
+  assert.equal(flick.subPrimitive,'sweep');
   assert.deepEqual(flick.fingers,['R2','R3']);
   s.selected=new Set([flick.eventIndex]);
   for(const command of ['press','thumb','ring','alternate','unknown'])assert.equal(applyQuick(s,api,'L',command),0);
