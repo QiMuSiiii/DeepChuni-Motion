@@ -303,7 +303,7 @@ export function inspector(el,s,api){
     r=row();button(r,list.every(verified)?'取消核验 V':'核验 V',()=>run('v'),list.every(verified));
     button(r,'? 模糊跳过 M',()=>run('m'),list.every(a=>a.ambiguous));button(r,'重置为预填',()=>run('reset'));
     r=row();input(r,'备注',same('comment')?n.comment:'',v=>api.edit(a=>a.comment=v));
-    const b=n.solverBaseline;node('small',r,'预填 '+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));
+    const b=n.solverBaseline;node('small',r,(n.source==='model_prefill'?'V4-R1 预填 · 原求解器 ':'原求解器 ')+b.hand+' · '+gestures[b.primitive][b.subPrimitive]+' · '+b.fingers.join(' '));
     el.scrollTop=scroll;
   };
 }

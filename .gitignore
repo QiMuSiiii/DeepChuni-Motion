@@ -7,5 +7,6 @@ __pycache__/
 *.onnx
 *.zip
 output/
+labeler/local-v4/
 .DS_Store
 Thumbs.db

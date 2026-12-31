@@ -1,0 +1,70 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {gzipSync} from 'node:zlib';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {prefill,loadLabelDocument} from '../labeler/core/prefill.mjs';
+import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {exportJSONL} from '../labeler/core/schema.mjs';
+import {openHybridLibrary,protectSaved} from '../tools/labeler-hybrid.mjs';
+import {HYBRID} from '../labeler/core/hybrid.mjs';
+
+async function fixture(){
+  const source={id:991,d:3,chartKey:'991-3',chartText:'bpm 0 150\nbeat 0 4/4\ntap 96 1-2\ntap 576 8-9'};
+  const data=await prefill(source);
+  const {geometrySha256,chartTextSha256}=data.parsed;
+  const packet={chartKey:source.chartKey,model:HYBRID,weights:'a'.repeat(64),songId:991,diff:3,
+    geometrySha256,chartTextSha256,rows:[['R','join','23',.01,.94],['R','press','1',.91,.01]]};
+  return {source:{...source,geometrySha256,chartTextSha256},data,packet};
+}
+test('the library joins by exact chart and cannot supersede an existing project',async t=>{
+  const folder=mkdtempSync(join(tmpdir(),'dc-v4-library-'));
+  t.after(()=>rmSync(folder,{recursive:true,force:true}));
+  const {source,data,packet}=await fixture();
+  const {weights,chartKey,model}=packet;
+  const bytes=gzipSync(JSON.stringify(packet));
+  const entry={...packet,rows:undefined,count:2,hash:createHash('sha256').update(bytes).digest('hex')};
+  assert.equal(openHybridLibrary(folder),null);
+  mkdirSync(join(folder,weights));
+  const file=join(folder,weights,chartKey+'.json.gz');
+  writeFileSync(file,bytes);
+  writeFileSync(join(folder,'index.json'),JSON.stringify({weights,model,excluded:[],entries:{[chartKey]:entry},ready:1,total:1,errors:0}));
+  const lib=openHybridLibrary(folder);
+  const saved=new Set();
+  assert.equal(lib.attach({...source,geometrySha256:'outdated'},saved).hybridPrefill,undefined);
+  assert.deepEqual(lib.attach(source,saved).hybridPrefill,packet);
+  protectSaved(saved,{...data.doc.chart,chartKey:'raw-991'});
+  assert.equal(lib.attach(source,saved),source);
+  writeFileSync(file,'bad');
+  assert.throws(()=>lib.attach(source,new Set()),/checksum/);
+});
+test('Full applies the actual V4 stroke and KEEP, never counts either as reviewed',async()=>{
+  const {source,data,packet}=await fixture();
+  const next={...source,hybridPrefill:packet,solverVersion:'neutral-raw',modelVersion:HYBRID};
+  const ctx=await prefill(next);
+  const {doc,pc,activeNotes,timeline}=ctx;
+  assert.equal(doc.prefill.modelVersion,HYBRID);
+  assert.equal(doc.prefill.solverVersion,'neutral-raw');
+  assert.equal(doc.notes[0].source,'model_prefill');
+  assert.deepEqual(doc.notes[0].fingers,['R2','R3']);
+  assert.deepEqual(doc.notes[0].solverBaseline,data.doc.notes[0].solverBaseline);
+  assert.deepEqual(doc.notes[1],data.doc.notes[1]);
+  const synth=createPoseSynth(pc,activeNotes,timeline,doc);
+  assert(synth.masks.R.some(m=>m===1));
+  const rows=exportJSONL(doc,synth).trim().split('\n').map(s=>JSON.parse(s));
+  assert.equal(rows[0].prefill_model,HYBRID);
+  assert(rows.slice(1).every(r=>r.train_mask===0));
+  const reopened=await prefill(source);
+  loadLabelDocument(reopened,JSON.parse(JSON.stringify(doc)));
+  const again=createPoseSynth(reopened.pc,reopened.activeNotes,reopened.timeline,reopened.doc);
+  assert.deepEqual(again.masks.R,synth.masks.R);
+  reopened.doc.notes[1].verified=true;
+  reopened.doc.notes[1].source='human_edited';
+  assert.doesNotThrow(()=>createPoseSynth(pc,activeNotes,timeline,reopened.doc));
+  const baseline=await prefill(next,'full',{useHybrid:false});
+  assert.deepEqual(baseline.doc.notes,data.doc.notes);
+  assert.equal(baseline.doc.prefill.modelVersion,'neutral-raw');
+  await assert.rejects(prefill({...next,hybridPrefill:{...packet,chartTextSha256:'wrong'}}),/Hybrid/);
+});

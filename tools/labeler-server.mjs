@@ -1,4 +1,5 @@
 import {runInNewContext} from 'node:vm';
+import {openHybridLibrary,protectSaved} from './labeler-hybrid.mjs';
 import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules,requiredStudioModules} from '../labeler/core/lxns-extract.mjs';
 import {Readable} from 'node:stream';
 import {extractStudioCatalogFromHtml,mergeCatalog} from '../labeler/core/catalog-filter.mjs';
@@ -142,6 +143,9 @@ async function body(req,max=64*1024*1024,allowText=false){
   return text?JSON.parse(text):null;
 }
 function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
+  const library=outDir===path.resolve(root,'output/labels')&&process.env.LABELER_DISABLE_HYBRID!=='1'?
+    openHybridLibrary(path.join(root,'output/v4_library')):null;
+  const release=library?.model??catalog.version;
   let index,expires=0,loading;
   const probes=new Map();
   const studio=(url,timeout,method='GET',headers={})=>fetch(origin+url,{
@@ -378,6 +382,23 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
     try{fs.writeFileSync(tmp,text,{flag:'wx'});fs.renameSync(tmp,p)}
     finally{if(fs.existsSync(tmp))fs.unlinkSync(tmp)}
   }
+  const knownSaves=new Map();
+  function chartResponse(input){
+    if(!library)return input;
+    const protectedSet=new Set();
+    for(const key of keys()){
+      protectedSet.add(key);
+      const stat=fs.lstatSync(filename(key));
+      const rev=stat.mtimeMs+':'+stat.size+':'+stat.ino;
+      if(knownSaves.get(key)?.rev!==rev){
+        try{knownSaves.set(key,{rev,chart:read(key).chart})}
+        catch{continue}
+      }
+      const chart=knownSaves.get(key)?.chart;
+      if(chart)protectSaved(protectedSet,chart);
+    }
+    return library.attach(input,protectedSet);
+  }
   const server=http.createServer(async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     res.setHeader('X-Content-Type-Options','nosniff');
@@ -415,27 +436,32 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
           const r=await fetch(origin+'/api/health',{signal:AbortSignal.timeout(800),redirect:'error'});
           reachable=r.ok;await r.body?.cancel();
         }catch{}
-        return send({ok:true,service:'deepchuni-labeler',port,outDir,catalogCount:tracks.size,release:catalog.version,studioProxy:{enabled,origin,reachable}});
+        return send({ok:true,service:'deepchuni-labeler',port,outDir,catalogCount:tracks.size,release,
+          baseRelease:catalog.version,hybrid:library?{indexed:library.ready,weights:library.weights}:null,
+          studioProxy:{enabled,origin,reachable}});
       }
       if(get&&(p==='/api/catalog'||p==='/api/labels')){
-        const items=[];
+        const items=[],protectedSet=new Set();
         for(const key of keys()){
+          protectedSet.add(key);
           try{
             const doc=read(key),{chartKey,songId,diff,title}=doc.chart;
+            protectSaved(protectedSet,doc.chart);
             items.push({chartKey,songId,diff,title,lv:doc.chart.lv,stats:statistics(doc),updatedAt:doc.updatedAt});
           }catch{/* A damaged project must not block the catalog. Direct GET reports the error. */}
         }
         if(p==='/api/labels')return send({items});
         const remote=await studioIndex(),all=mergeCatalog(catalog.tracks,remote,items);
-        return send({version:catalog.version,tracks:all,studioCatalog:{available:!!remote,
+        if(library)for(const t of all)t.hybrid=!t.savedChartKey&&library.available(t.chartKey,protectedSet);
+        return send({version:release,hybridEnabled:!!library,tracks:all,studioCatalog:{available:!!remote,
           count:remote?.length??0,builtinCount:tracks.size,totalTracks:all.length}});
       }
       let m=/^\/api\/chart\/studio\/(\d{1,6})\/([234])$/.exec(p);
-      if(get&&m)return send(await studioChart(+m[1],+m[2]));
+      if(get&&m)return send(chartResponse(await studioChart(+m[1],+m[2])));
       m=/^\/api\/studio\/music-info\/(\d{1,6})$/.exec(p);
       if(get&&m)return send(await musicInfo(+m[1]));
       m=/^\/api\/chart\/catalog\/(\d+)\/([234])$/.exec(p);
-      if(get&&m)return send((await loadCatalog(m[1]+'-'+m[2])).input);
+      if(get&&m)return send(chartResponse((await loadCatalog(m[1]+'-'+m[2])).input));
       if(post&&p==='/api/chart/parse-raw')return send(await parseRaw(await body(req,4194304,true)));
       if(post&&p==='/api/labels/export-dataset'){
         const dest=path.join(outDir,'dataset.train.jsonl'),tmp=dest+'.'+randomUUID()+'.tmp';

@@ -1,4 +1,5 @@
 import {prefill,loadLabelDocument} from './core/prefill.mjs';
+import {attachLocal} from './core/local-library.mjs';
 import {validateLabelDocument,statistics,sections,verified,sustained,splitRelay} from './core/schema.mjs';
 import {clamp} from './core/interp.mjs';
 import {nearestRelay,relayCandidates} from './core/relays.mjs';
@@ -306,8 +307,10 @@ async function openChart(spec){
       source=await request('/api/chart/'+(remote?'studio':'catalog')+'/'+id+'/'+d);
     }
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-    const data=await prefill(source,mode,view);
     const labels=spec.jsonl||doc;
+    const useHybrid=!labels&&!(spec.reset&&onDisk);
+    if(useHybrid&&mode==='full')source=await attachLocal(source,item??catalog.find(source.id,source.d),request);
+    const data=await prefill(source,mode,{...view,useHybrid});
     const repaired=labels&&loadLabelDocument(data,labels,view);
     Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),rangeSelected:false,anchor:null,issues:[],
       index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
@@ -316,7 +319,11 @@ async function openChart(spec){
     onDisk=!!(spec.restore||spec.savedKey);
     saved=!repaired&&(onDisk||!labels&&!spec.reset)?revision:-1;
     const c=s.doc.chart;
-    $('mode').value=s.doc.prefill.mode;$('song').title=$('song').textContent=c.title+'　'+c.diffName+' '+c.lv;
+    $('mode').value=s.doc.prefill.mode;
+    const v4=s.doc.prefill.modelVersion==='v4_r1_hybrid';
+    $('mode').options[0].textContent=v4?'V4-R1 · Full':'Full';
+    $('mode').title=v4?'V4-R1 Hybrid 预填 · 实验版，请复核手法与诊断':'求解视野';
+    $('song').title=$('song').textContent=c.title+'　'+c.diffName+' '+c.lv;
     $('choose').textContent='曲库 · '+(c.songId??'TXT')+' ▾';$('choose').title='打开曲库 / 上传 .txt / 导入工程';
     $('seek').max=c.durationMs;$('duration').textContent='/ '+timecode(c.durationMs);
     setBrush(null);
@@ -447,6 +454,7 @@ document.addEventListener('keydown',e=>{
 document.addEventListener('change',e=>{if(e.target.matches('select,input[type=checkbox],input[type=range]'))e.target.blur()});
 try{
   const library=await catalog.refresh();
-  const first=library.find(t=>t.id===3&&t.d===2)??library[0];
+  const requested=new URLSearchParams(location.search).get('chart');
+  const first=library.find(t=>t.chartKey===requested)??library.find(t=>t.id===3&&t.d===2)??library[0];
   await openChart({...first,savedKey:first.savedChartKey});
 }catch(e){report(e)}

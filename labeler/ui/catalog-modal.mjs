@@ -1,4 +1,5 @@
 import {LEVEL_CHIPS,filterAndSortCatalog,searchIndex} from '../core/catalog-filter.mjs';
+import {bindLocalLibrary} from '../core/local-library.mjs';
 
 const ROW_H=38,OVERSCAN=8;
 const count=n=>n.toLocaleString('en-US');
@@ -40,7 +41,7 @@ export function catalogModal(request,openChart){
       cells[2].textContent=t.artist??'';cells[3].textContent=source??'内置';
       cells[4].className=diff;cells[4].textContent=diff+' '+t.lv+(t.base==null?'':' · '+t.base.toFixed(1));
       cells[5].className=stats?'saved':'muted';
-      cells[5].textContent=stats?'已核验 '+stats.verifiedCount+'/'+stats.totalNotes:'未保存';
+      cells[5].textContent=stats?'已核验 '+stats.verifiedCount+'/'+stats.totalNotes:t.hybrid?'V4-R1 预填':'未保存';
     }
   }
   function filter(){
@@ -67,6 +68,7 @@ export function catalogModal(request,openChart){
   $('query').oninput=$('difficulty').onchange=$('source').onchange=$('sort').onchange=filter;
   async function refresh(){
     const [data,saved]=await Promise.all([request('/api/catalog'),request('/api/labels')]);
+    await bindLocalLibrary(data);
     fullApi=!!data.studioCatalog;
     tracks=fullApi?data.tracks:data.tracks.map(t=>({...t,catalogSource:'builtin',savedChartKey:t.saved?t.chartKey:null}));
     const byId=new Map(tracks.map(t=>[t.chartKey,t]));
@@ -78,7 +80,8 @@ export function catalogModal(request,openChart){
       item.searchIndex=searchIndex(item);return item;
     });
     const meta=data.studioCatalog;
-    $('catalogBadge').textContent=meta?.available?'全量曲库 '+count(tracks.length)+' 谱 · 内置 '+meta.builtinCount:
+    const ready=tracks.filter(t=>t.hybrid&&!t.saved).length;
+    $('catalogBadge').textContent=meta?.available?'全量曲库 '+count(tracks.length)+' 谱 · '+(ready?'V4-R1 预填 '+count(ready):'内置 '+meta.builtinCount):
       '离线回退 · 内置 '+tracks.length+' 谱';
     filter();
     return tracks;

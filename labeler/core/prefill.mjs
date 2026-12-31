@@ -1,4 +1,5 @@
 import {compileChart} from '../../web/lexer.mjs';
+import {applyHybrid} from './hybrid.mjs';
 import {extractNoteFeatures} from '../../runtime/feature-extractor.mjs';
 import {buildContactTimeline} from '../../runtime/v2/contacts.mjs';
 import {IR} from '../../air-physics/air-sensor-refined.mjs';
@@ -61,7 +62,7 @@ function relays(n,timeline){
 export function solve(input,parsed,mode='full'){
   const {pc,activeNotes}=parsed;
   if(!input.predictions)mode='full';
-  const modelVersion=input.modelVersion??'neutral-raw',modelHash=input.modelHashes?.[mode]??null;
+  const modelVersion=(input.hybridPrefill?input.solverVersion:input.modelVersion)??'neutral-raw',modelHash=input.modelHashes?.[mode]??null;
   let tracks;
   const timeline=buildContactTimeline(pc,activeNotes,{predictions:input.predictions?.[mode]??[],mode,
     lookaheadMs:mode==='full'?null:650,modelVersion,modelReady:!!input.predictions,sha256:modelHash,
@@ -70,7 +71,7 @@ export function solve(input,parsed,mode='full'){
   timeline.tracks=tracks;
   return {timeline,prefill:{modelVersion,mode,modelHash,generatedAt:new Date().toISOString()}};
 }
-export async function prefill(input,mode='full',{tapAirSameHand=true}={}){
+export async function prefill(input,mode='full',{tapAirSameHand=true,useHybrid=true}={}){
   const parsed=await parseChart(input.chartText);
   const {pc,activeNotes,geometrySha256,chartTextSha256,durationMs}=parsed;
   if(input.geometrySha256&&input.geometrySha256!==geometrySha256)throw Error('geometrySha256 与预测不匹配');
@@ -107,7 +108,9 @@ export async function prefill(input,mode='full',{tapAirSameHand=true}={}){
     notes,wristAnchors:{L:[],R:[]}};
   if(!input.predictions)doc.chartText=input.chartText;
   doc.stats=statistics(doc);
-  return {pc,activeNotes,timeline,doc,parsed,airLinks};
+  const activeDoc=useHybrid&&mode==='full'&&input.hybridPrefill?
+    applyHybrid(doc,parsed,input.hybridPrefill,{tapAirSameHand}):doc;
+  return {pc,activeNotes,timeline,doc:activeDoc,parsed,airLinks};
 }
 
 // Resolve sparse rows first. A verified parent can change the hand of a
