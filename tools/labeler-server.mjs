@@ -474,17 +474,19 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled,preview}){
           baseRelease:catalog.version,hybrid:library?{indexed:library.ready,weights:library.weights}:null,
           studioProxy:{enabled,origin,reachable}});
       }
-      if(get&&(p==='/api/catalog'||p==='/api/labels')){
+      if(get&&(p==='/api/catalog'||p==='/api/labels'||p==='/api/motion-labels/progress')){
         const items=[],protectedSet=new Set();
         for(const key of keys()){
           protectedSet.add(key);
           try{
             const doc=read(key),{chartKey,songId,diff,title}=doc.chart;
             protectSaved(protectedSet,doc.chart);
-            items.push({chartKey,songId,diff,title,lv:doc.chart.lv,stats:statistics(doc),updatedAt:doc.updatedAt});
+            items.push({chartKey,songId,diff,title,geometrySha256:doc.chart.geometrySha256,lv:doc.chart.lv,stats:statistics(doc),updatedAt:doc.updatedAt});
           }catch{/* A damaged project must not block the catalog. Direct GET reports the error. */}
         }
         if(p==='/api/labels')return send({items});
+        if(p==='/api/motion-labels/progress')return send({ok:true,items:items.map(({chartKey,geometrySha256,stats})=>
+          ({chartKey,geometrySha256,reviewed:stats.verifiedCount,total:stats.totalNotes}))});
         const remote=await studioIndex();
         const available=offline?[...(remote??[]),...offline.tracks]:remote;
         const all=mergeCatalog(catalog.tracks,available,items);
