@@ -4,9 +4,9 @@
 
 ## 获取与使用
 
-从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.3) 下载整合包。Windows 解压后双击 `Start-Labeler.cmd`，其他系统从项目根目录运行 `node tools/start-v4.mjs`。标注器会导入三份示例，读取已算好的全库索引。点击动作或触屏「多选」即可校正，按小节核验。只查看和标注需要 Node.js 22 以上及现代浏览器。启动和移动端操作见 [V4 使用说明](../V4-RELEASE.md)。
+从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.4) 下载整合包。Windows 解压后双击 `Start-Labeler.cmd`，其他系统从项目根目录运行 `node tools/start-v4.mjs`。标注器会导入三份示例，读取已算好的全库索引。点击动作或触屏「多选」即可校正，按小节核验。只查看和标注需要 Node.js 22 以上及现代浏览器。启动和移动端操作见 [V4 使用说明](../V4-RELEASE.md)。
 
-单独下载时，[授权标注与训练输入](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.3/DeepChuni-V4-R1-Hybrid-annotations.zip) 包含 B.B.K.K.B.K.K. EXP、Solstånd MAS 和 Air MAS 三份工程、编译好的监督数据、分折与对照预测。[权重与指标](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.3/DeepChuni-V4-R1-Hybrid-weights.zip) 包含 `output/v4_r1_hybrid/hybrid.pt`、`metrics.json` 和 `manifest.json`。两者都包含在整合包中。GitHub 自动生成的源码压缩包不含这些附件。
+单独下载时，[授权标注与训练输入](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-annotations.zip) 包含 B.B.K.K.B.K.K. EXP、Solstånd MAS 和 Air MAS 三份工程、编译好的监督数据、分折与对照预测。[权重与指标](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-weights.zip) 包含 `output/v4_r1_hybrid/hybrid.pt`、`metrics.json` 和 `manifest.json`。两者都包含在整合包中。GitHub 自动生成的源码压缩包不含这些附件。
 
 ## 4401 全库预填
 

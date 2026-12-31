@@ -119,3 +119,58 @@ test('switching Web Audio contexts discards the old graph and releases ended voi
   assert.equal(fresh.started[0].bus,null);
   dispose();assert.equal(fresh.started[0].stopped,undefined);
 });
+
+test('tap, gold, flick, AIR and long heads have distinct finite transients at both device rates',()=>{
+  for(const rate of [44100,48000]){
+    const sounds=[{}, {isEx:true}, {kind:'flick'}, {kind:'air',sensor:'ir'}, {kind:'hold'}];
+    const {ctx,update}=fixture(sounds.map((kind,i)=>tap(1000+i*15,kind)));
+    ctx.sampleRate=rate;update({seconds:1});
+    assert.equal(ctx.started.length,5);
+    const sizes=new Set();
+    for(const [i,source] of ctx.started.entries()){
+      near(source.at,4+i*.015);
+      const data=source.buffer.getChannelData(0);
+      assert(data.every(x=>Number.isFinite(x)&&Math.abs(x)<1));
+      assert(data.some(x=>Math.abs(x)>.05));
+      assert.equal(data.at(-1),0);
+      assert(source.buffer.duration<.1);
+      sizes.add(data.length);
+    }
+    assert.equal(sizes.size,5);
+  }
+});
+
+test('long feedback is subdued, marks only one break per loss and excludes body ticks from guides',()=>{
+  const held={kind:'slide',noteId:18};
+  const events=[tap(1000,held),...[1050,1120,1140,1240,1320,1440,1580].map(ms=>
+    tap(ms,{...held,role:'tick',tier:[1240,1320].includes(ms)?3:0}))];
+  for(const mode of ['guides','judgments']){
+    const {ctx,update}=fixture(events,mode);
+    for(let i=0;i<=30;i++){
+      ctx.currentTime=4+i*.02;update({seconds:1+i*.02});
+    }
+    if(mode==='guides'){assert.equal(ctx.started.length,1);continue}
+    const [head,rub,loss,recovered,release]=ctx.started;
+    assert.deepEqual(ctx.started.map(n=>Math.round((n.at-4)*1000)),[0,120,240,440,580]);
+    assert.equal(rub.buffer,recovered.buffer);
+    assert.equal(new Set([head,rub,loss,release].map(n=>n.buffer)).size,4);
+    const peak=src=>Math.max(...src.buffer.getChannelData(0).map(Math.abs));
+    for(const src of [rub,loss,release])assert(peak(src)>0&&peak(src)<peak(head)*.5);
+  }
+});
+
+test('dense strikes use a symmetric soft knee with no scheduling delay and detach it on disposal',()=>{
+  const {ctx,update,dispose}=fixture(Array.from({length:100},(_,i)=>tap(1000+i*.5)),'all');
+  const limiter={connect(node){this.to=node},disconnect(){this.to=null}};
+  ctx.createWaveShaper=()=>limiter;
+  update({seconds:1,rate:2});
+  assert.equal(ctx.gains[0].to,limiter);assert.equal(limiter.to,ctx.destination);
+  assert.equal(ctx.started[0].at,4);
+  const {curve}=limiter,mid=(curve.length-1)/2;
+  assert.equal(curve[mid],0);assert.equal(curve[mid+mid/2],.5);
+  assert(curve.at(-1)<.9&&curve.at(-1)>.6);
+  for(let i=1;i<curve.length;i++){
+    assert(curve[i]>=curve[i-1]);near(curve[i],-curve[curve.length-1-i]);
+  }
+  dispose();assert.equal(limiter.to,null);
+});
