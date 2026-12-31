@@ -107,6 +107,26 @@ test('a single palm owns both chord heads and plans reachable targets before IK'
   }
 });
 
+test('same-hand strikes cover both adjacent TAPs even when their widths differ',async()=>{
+  for(const side of ['L','R'])for(const [sub,digits] of [['beat','234'],['join','23'],['palm','2345']]){
+    const ranges=side==='L'?['0-3','4-11']:['4-11','12-15'];
+    const m=await fixture('tap 96 '+ranges[0]+' ex up\ntap 96 '+ranges[1]+' ex up');
+    for(const n of m.doc.notes){
+      assign(n,side,sub);
+      n.fingers=[...digits].map(d=>side+d);
+    }
+    for(const mode of modes){
+      const t=synth(m,mode),k=Math.round(m.doc.notes[0].ms/dt);
+      const tips=t.tracks[side].tips.filter(tip=>tip.note[k]);
+      assert.equal(tips.length,digits.length);
+      assert.deepEqual(createJudgment(m.pc,t,m.doc).final.counts,[2,0,0,0],side+' '+sub+' '+mode);
+      for(const n of m.doc.notes)
+        assert.ok(tips.some(p=>p.note[k]===n&&p.x[k]>=n.l&&p.x[k]<n.r+1));
+      assert.deepEqual(errors(m,t),[]);
+    }
+  }
+});
+
 test('an open key does not force a four-finger palm to splay',async()=>{
   const m=await fixture('tap 96 6-9\ntap 288 0-15');
   for(const n of m.doc.notes)assign(n,'R','palm');
