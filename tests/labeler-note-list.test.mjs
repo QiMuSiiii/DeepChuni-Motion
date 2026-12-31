@@ -1,22 +1,66 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {loopFor,noteSelection,describeNote} from '../labeler/ui/note-list.mjs';
+import {noteList} from '../labeler/ui/note-list.mjs';
 
-test('range labels preserve a fixed origin, skip filtered rows and support reverse selection',()=>{
-  const rows=[1,2,5,8,10];
-  assert.deepEqual(noteSelection(rows,new Set([8]),8,2,true,false),{anchor:8,ids:[2,5,8]});
-  assert.deepEqual(noteSelection(rows,new Set([1,5,8]),8,2,true,true),{anchor:8,ids:[1,5,8,2]});
-  assert.deepEqual(noteSelection(rows,new Set([2]),2,2,false,true),{anchor:2,ids:[]});
-  assert.deepEqual(noteSelection(rows,new Set([4]),4,2,true,false),{anchor:2,ids:[2]});
-});
-test('a loop covers the current measure or complete selected holds and stays inside the song',()=>{
-  const s={doc:{chart:{durationMs:4000},notes:[{ms:100,endMs:120},{ms:1230,endMs:3800}]},
-    selected:new Set([1]),pc:{measures:[{startMs:1000,endMs:2000}]}};
-  assert.deepEqual(loopFor(s,0),{start:1000,end:2000});
-  s.selected.add(0);
-  assert.deepEqual(loopFor(s,0),{start:0,end:4000});
-});
-test('note list keeps both hands and the per-hand finger order',()=>{
-  const row=describeNote({kind:'tap',isEx:true,hand:'BOTH',fingers:['L2','L3','R2','R3'],primitive:'PALM_JOIN',subPrimitive:'join',ms:1230});
-  assert.deepEqual(row,{kind:'EX',action:'并指拍',hand:'双',digits:'23/23',time:'00:01.230'});
+class Element {
+  children=[];attrs={};style={};dataset={};
+  classes=new Set();
+  classList={toggle:(name,value)=>value?this.classes.add(name):this.classes.delete(name)};
+  get firstChild(){return this.children[0]}
+  get lastChild(){return this.children.at(-1)}
+  get childElementCount(){return this.children.length}
+  setAttribute(k,v){this.attrs[k]=v}
+  remove(){if(this.parent)this.parent.children.splice(this.parent.children.indexOf(this),1)}
+  append(...nodes){for(const n of nodes){n.remove();n.parent=this;this.children.push(n)}}
+  prepend(n){n.remove();n.parent=this;this.children.unshift(n)}
+  replaceChildren(...nodes){this.children=[];this.append(...nodes)}
+}
+const note=i=>({eventIndex:i,noteId:i,ms:i*80,l:1,r:3,kind:'tap',hand:'L',fingers:['L2'],
+  primitive:'INDEP_PRESS',subPrimitive:'press',source:'solver_prefill'});
+
+test('playback reuses note buttons without measuring on every frame and editing never leaves stale rows',t=>{
+  const pending=new Element(),layer=new Element();
+  let reads=0,y=0,resize;
+  const el={firstElementChild:layer,focus(){},get clientHeight(){reads++;return 160},
+    get scrollTop(){reads++;return y},set scrollTop(value){y=value}};
+  const old={document:globalThis.document,ResizeObserver:globalThis.ResizeObserver};
+  t.after(()=>Object.assign(globalThis,old));
+  globalThis.document={getElementById:id=>id==='eventRows'?el:pending,createElement:()=>new Element()};
+  globalThis.ResizeObserver=class{constructor(cb){resize=height=>cb([{contentRect:{height}}])}observe(){}};
+  const s={doc:{notes:Array.from({length:200},(_,i)=>note(i))},now:0,selected:new Set([0])};
+  const {refresh}=noteList(s,{seek(ms){s.now=ms},select(ids){s.selected=new Set(ids)}});
+  refresh(1);resize(160);
+  const initial=new Set(layer.children);
+  reads=0;
+  for(let i=0;i<120;i++){s.now=i*16;refresh(1)}
+  assert.equal(reads,0);
+  assert.deepEqual(new Set(layer.children),initial);
+  assert.equal(layer.children.find(b=>b.classes.has('playing')).dataset.id,24);
+  const click=(b,shiftKey=false)=>el.onclick({target:{closest:()=>b},shiftKey});
+  y=2400;el.onscroll();
+  const row=layer.children[4];
+  assert.equal(row.dataset.id,60);
+  y+=40;el.onscroll();
+  assert.equal(layer.children[3],row);
+  click(row);refresh(1);
+  assert.deepEqual([...s.selected],[60]);
+  const find=id=>layer.children.find(b=>b.dataset.id===id);
+  click(find(62),true);refresh(1);
+  assert.deepEqual([...s.selected],[60,61,62]);
+  assert.equal(find(61).attrs['aria-pressed'],true);
+  Object.assign(s.doc.notes[61],{verified:true,hand:'R',fingers:['R4']});refresh(2);
+  assert.match(find(61).title,/右手独立指压 4/);
+  assert.equal(find(61).lastChild.textContent,'✓');
+  pending.onclick();assert.equal(find(61),undefined);
+  for(const n of s.doc.notes)n.verified=true;
+  refresh(3);assert.equal(layer.firstChild.className,'complete');
+  s.doc.notes[40].verified=false;refresh(4);
+  assert.equal(layer.firstChild.dataset.id,40);
+  pending.onclick();
+  resize(0);
+  s.doc={notes:[{...note(0),kind:'flick'},note(1)]};s.selected=new Set([0]);s.now=0;
+  refresh(4);resize(160);
+  assert.equal(layer.children.length,2);
+  assert.equal(layer.firstChild.children[1].textContent,'FLICK');
+  assert.equal(layer.firstChild.attrs['aria-pressed'],true);
 });
