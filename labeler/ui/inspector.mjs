@@ -244,7 +244,7 @@ export function inspector(el,s,api){
         button(r,t,()=>setTailMotion(api,tails,v),tails.every(a=>tailMotion(a)===v))
           .title='自动跟随同手地键 · Alt+单击粉尾切换，重复操作恢复自动';
     }
-    r=row('原语');
+    r=row('动作');
     ['并指 J','滑扫 S','搓 R','指压 F','AIR 布 A'].forEach((t,i)=>button(r,t,()=>run('jsrfa'[i]),same('primitive')&&n.primitive===primitives[i]));
     r=row('细分');
     for(const [sub,label] of Object.entries(gestures[n.primitive]))if(sub!=='palm_flick')
@@ -273,7 +273,8 @@ export function inspector(el,s,api){
     r=row('触板');
     for(const [k,t] of Object.entries({auto:'自动',upper:'上排 U',lower:'下排 D',both:'双排'}))
       button(r,t,()=>api.edit(a=>{a.row=k;a.slideRelays.forEach(q=>q.row=k)}),same('row')&&n.row===k);
-    node('small',r,'落点 X');input(r,'自动',same('contactX')?n.contactX:'',v=>api.edit(a=>a.contactX=v),0,16);
+    r=row('落点');input(r,'横向 X',same('contactX')?n.contactX:'',v=>api.edit(a=>a.contactX=v),0,16);
+    node('small',r,'留空自动 · 0–16');
     r=row('出张');
     for(const [k,t] of Object.entries({auto:'自动',none:'正常',L_over_R:'左压右',R_over_L:'右压左'}))
       button(r,t,()=>api.edit(a=>a.crossIntent=k),same('crossIntent')&&n.crossIntent===k);

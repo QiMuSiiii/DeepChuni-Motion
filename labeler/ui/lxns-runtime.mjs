@@ -102,7 +102,11 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   }
   const visible=()=>s.view.viewMode==='stage3d';
   function show(text){
-    status.hidden=!text;status.textContent=text;
+    // The fallback canvas remains fully interactive. Leave the loader/error
+    // description available to assistive technology without covering notes.
+    status.hidden=true;status.textContent=text;
+    if(text)canvas.setAttribute('aria-describedby',status.id);
+    else canvas.removeAttribute('aria-describedby');
   }
   function dispose(){
     seq++;life?.abort();life=null;
@@ -112,7 +116,8 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
   }
   function failure(reason){
     dispose();failed=true;
-    show('落雪 3D 暂不可用 · '+reason+'\n请确认浏览器已启用 WebGL2，并启动本机 4399 以加载资源，或切换到多列座学 / 单列精修。');
+    show('本地 3D · '+reason);
+    invalidate();
   }
   function invalidate(){
     if(!frame&&visible())frame=requestAnimationFrame(()=>{frame=null;if(visible())draw()});
@@ -123,6 +128,7 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
     if(key&&key!==identity())dispose();
   }
   async function mount(){
+    if(location.pathname.startsWith('/motion/'))return failure('站内模式');
     key=identity();
     const id=++seq,{signal}=life=new AbortController(),{doc,input}=s;
     show('正在载入落雪 3D 舞台与双手…');
@@ -165,10 +171,10 @@ export function cabinetController({canvas,deck,status,s,poseAt,draw,rate}){
     }catch(error){failure(error.message);return null}
   }
   canvas.addEventListener('webglcontextlost',e=>{
-    e.preventDefault();lost=true;dispose();show('WebGL2 上下文已丢失，正在等待恢复…');
+    e.preventDefault();lost=true;dispose();show('本地 3D · 等待 WebGL2 恢复');invalidate();
   });
   canvas.addEventListener('webglcontextrestored',()=>{lost=failed=false;invalidate()});
   window.addEventListener('pagehide',dispose);
   window.addEventListener('pageshow',e=>{if(e.persisted)invalidate()});
-  return {render,onChartChanged,retry(){failed=false}};
+  return {render,onChartChanged,get loading(){return !failed&&!lost&&!cabinet},retry(){failed=false}};
 }

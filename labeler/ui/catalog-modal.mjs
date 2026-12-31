@@ -1,5 +1,5 @@
 import {LEVEL_CHIPS,filterAndSortCatalog,searchIndex} from '../core/catalog-filter.mjs';
-import {bindLocalLibrary} from '../core/local-library.mjs';
+import {rankedSearch,siteMode} from './site.mjs';
 
 const ROW_H=38,OVERSCAN=8;
 const count=n=>n.toLocaleString('en-US');
@@ -44,9 +44,17 @@ export function catalogModal(request,openChart){
       cells[5].textContent=stats?'已核验 '+stats.verifiedCount+'/'+stats.totalNotes:t.hybrid?'V4-R1 预填':'未保存';
     }
   }
-  function filter(){
+  let generation=0;
+  async function filter(){
+    const ticket=++generation,query=$('query').value;
     const source=$('source').value,items=source==='saved'?projects:tracks;
-    filtered=filterAndSortCatalog(items,{source,level,diff:+$('difficulty').value,query:$('query').value,sort:$('sort').value});
+    const ranking=siteMode&&query.trim()?await rankedSearch(query,items).catch(()=>null):null;
+    if(ticket!==generation)return;
+    filtered=filterAndSortCatalog(items,{source,level,diff:+$('difficulty').value,query:ranking?'':query,sort:$('sort').value});
+    if(ranking){
+      filtered=filtered.filter(t=>ranking.has(t.chartKey));
+      if($('sort').value==='id_asc')filtered.sort((a,b)=>ranking.get(a.chartKey)-ranking.get(b.chartKey));
+    }
     $('catalogCount').textContent='显示 '+count(filtered.length)+' / '+count(items.length);
     if(scroll)results.scrollTop=scroll=0;
     first=-1;spacer.style.height=filtered.length*ROW_H+'px';render(0);
@@ -68,7 +76,10 @@ export function catalogModal(request,openChart){
   $('query').oninput=$('difficulty').onchange=$('source').onchange=$('sort').onchange=filter;
   async function refresh(){
     const [data,saved]=await Promise.all([request('/api/catalog'),request('/api/labels')]);
-    await bindLocalLibrary(data);
+    // The serving process must understand the annotation sources it emits.
+    // Never inject a V4 cache into a legacy server from a browser-only overlay.
+    if(!siteMode&&data.studioCatalog&&typeof data.hybridEnabled!=='boolean')
+      throw Error('标注服务版本过旧，请保留当前编辑页，重启本地标注服务再打开曲库。');
     fullApi=!!data.studioCatalog;
     tracks=fullApi?data.tracks:data.tracks.map(t=>({...t,catalogSource:'builtin',savedChartKey:t.saved?t.chartKey:null}));
     const byId=new Map(tracks.map(t=>[t.chartKey,t]));

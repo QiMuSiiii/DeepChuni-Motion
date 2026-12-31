@@ -18,7 +18,8 @@ export const verified = n=>!n.ambiguous && (n.verified===undefined
 export const sustained = n=>['hold','slide','airhold','airslide'].includes(n.kind) && n.endMs>n.ms;
 export const airborne = n=>['air','airhold','airslide','airaction','crush'].includes(n.kind);
 export const groundLong = n=>sustained(n)&&(n.kind==='hold'||n.kind==='slide');
-export const flickStroke = n=>n.subPrimitive==='flick'||n.subPrimitive==='palm_flick'||(n.kind==='flick'&&n.subPrimitive==='palm');
+export const flickStroke = n=>n.subPrimitive==='flick'||n.subPrimitive==='palm_flick'||
+  (n.kind==='flick'&&(n.subPrimitive==='palm'||n.primitive==='LOCKED_RUB'));
 export const fingerCatch = n=>n.primitive==='INDEP_PRESS'||n.subPrimitive==='join';
 export const fields = ['hand','primitive','subPrimitive','fingers','row','contactX','crossIntent','gestureGroupId','slideRelays','airAction','holdBodyPosture'];
 export const labelKeys = ['noteId','kind','isEx','tick','ms','endTick','endMs','l','r','airDir','parentId','measureIndex'];

@@ -13,7 +13,8 @@ export function propose(base,parsed,rows,{tapAirSameHand=true}={}){
   const doc=structuredClone(base),prev={};
   for(const [i,n] of doc.notes.entries()){
     const [hand,subPrimitive,digits,keep,confidence]=rows[i];
-    assert(Number.isFinite(keep)&&keep>=0&&keep<=1&&Number.isFinite(confidence));
+    assert((rows[i].length===4&&typeof keep==='boolean')||
+      (Number.isFinite(keep)&&keep>=0&&keep<=1&&Number.isFinite(confidence)));
     if(keep>=.5){
       if(!airborne(n))prev[n.hand]=n;
       continue;

@@ -135,8 +135,10 @@ function planFlicks(h,notes,contacts,clusters,restrikes){
     // A tail re-strike also breaks contact *before* the new swipe.
     // Otherwise the preceding flick stays planted across the transfer.
     while(j<strokes.length&&!flights.has(strokes[j-1].start)&&!restrikes.has(strokes[j].n.ms)&&
+      (strokes[j].n.kind==='flick')===(strokes[j-1].n.kind==='flick')&&
       (strokes[j].start-strokes[j-1].start)*dt<=flickChainMs)j++;
     const chain=strokes.slice(i,j),chained=chain.length>1;
+    const pivot=rubPivot(chain,h);
     let prevDir=sign(h);
     for(let c=0;c<chain.length;c++){
       const cur=chain[c],next=chain[c+1],gap=next?Math.max(1,next.start-cur.start):flickFrames;
@@ -147,10 +149,13 @@ function planFlicks(h,notes,contacts,clusters,restrikes){
       const amp=chained?Math.min(2,Math.max(.35,laneStep*frames*.88/travel)):2;
       const stop=next?Math.max(cur.start,next.start-1):cur.start+frames;
       const plan={dir,amp,frames,stop,chain:chained,index:c,prev:c?plans.get(chain[c-1].n.noteId):null,cur};
+      if(pivot!=null){
+        plan.rock={x:pivot-dir*.5,next:next?.start};
+      }
       // Alternating across different keys also travels between their
       // centres. Use spare time after the preceding swipe to wind up.
       const prev=plan.prev;
-      if(prev&&cur.center==null&&prev.cur.center==null){
+      if(prev&&!plan.rock&&cur.center==null&&prev.cur.center==null){
         const end=p=>(p.cur.n.l+p.cur.n.r+1)/2+p.dir*p.amp;
         const need=Math.ceil(Math.abs(end(plan)-end(prev))/(laneStep*.92));
         plan.lead=clamp(need-frames,0,Math.max(0,cur.start-prev.cur.start-prev.frames-1));
@@ -161,6 +166,23 @@ function planFlicks(h,notes,contacts,clusters,restrikes){
     i=j;
   }
   return plans;
+}
+// Rapid overlapping FLICKs can be rubbed with the same joined fingers.
+// Rock across three shared lanes, entering one new outer cell per beat.
+// Following each wide key's centre plus a full two-lane throw instead
+// produces extra edges in the following key's early window.
+function rubPivot(chain,h){
+  if(chain.length<2)return null;
+  const digits=chain[0].s.fingers.join();
+  let l=0,r=16;
+  for(const [i,{n,s,chord,start}] of chain.entries()){
+    if(n.kind!=='flick'||chord.length!==1||n.contactX!=null||s.hand!==h||
+       s.fingers.length!==2||s.fingers.join()!==digits||s.row!==chain[0].s.row||
+       s.subPrimitive==='palm_flick'||s.subPrimitive==='palm'||
+       (i&&(start-chain[i-1].start>11||start-chain[i-1].start<4)))return null;
+    l=Math.max(l,n.l);r=Math.min(r,n.r+1);
+  }
+  return r-l>=3?Math.floor((l+r)/2)+.5:null;
 }
 function follow(prev,raw,snap=.12,gain=.42){
   if(!Number.isFinite(prev))return raw;
@@ -514,7 +536,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
     // Width on a lone key is freedom of placement. Reserve a full fan
     // for an explicit five-pad strike or a chord (merged below).
     const relaxed=palm&&n.kind==='tap'&&!ids.includes(0);
-    const strokeShape=relaxed?'palm':flick&&plan?.chain&&wideFlick(s,r0-l0,ids.length)?'wide_palm':classifyShape(s,r0-l0);
+    const strokeShape=plan?.rock?'join':relaxed?'palm':flick&&plan?.chain&&wideFlick(s,r0-l0,ids.length)?'wide_palm':classifyShape(s,r0-l0);
     const baseOff=POSTURES[strokeShape].off;
     let meanOff=0;
     if(ids.length){
@@ -528,7 +550,7 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
           if(tip.note[k]?.primitive==='INDEP_PRESS'&&!groundLong(tip.note[k]))tip.note[k]=null;
         lastPress[i]=start+1;
       }
-      const from=plan?.lead?start-plan.lead:prev&&prev.end<start?prev.end+1:start;
+      const from=plan?.rock?start:plan?.lead?start-plan.lead:prev&&prev.end<start?prev.end+1:start;
       for(let k=Math.max(0,from);k<=stop;k++){
         const [l,r]=chord??spanAt(p,k*dt);
         const shape=palm&&!relaxed?classifyShape(s,r-l):strokeShape;
@@ -555,7 +577,12 @@ function targets(h,count,notes,active,mask,markRange,slideTails,relays,rawFlick,
           if(flickX!=null)tx+=flickX-(l0+r0)/2;
           const lead=plan?.lead??0;
           const u=clamp((k-start+lead)/((plan?.frames??flickFrames)+lead),0,1);
-          if(plan?.chain&&plan.prev){
+          if(plan?.rock){
+            const {x,next}=plan.rock;
+            const lead=next==null?0:Math.min(7,next-start);
+            const progress=lead?clamp(1-(next-k)/lead,0,1):0;
+            tx=x+plan.dir*(1-Math.cos(Math.PI*progress))/2+direction*(j-.5)*.62;
+          }else if(plan?.chain&&plan.prev){
             const prevPlan=plan.prev,prevNote=prevPlan.cur.n,prevP=active[prevNote.eventIndex];
             const prevCenter=prevNote.contactX??mid(prevP);
             const spread=ids.length>1?direction*(off[i]-curMean):0;
@@ -1509,9 +1536,18 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid',{ignoreP
       for(let k=Math.max(0,start-before);k<=Math.min(count-1,end+after);k++)
         m[k]=Math.max(m[k],cosine(1-Math.max((start-k)/before,(k-end)/after,0)));
     };
+    // Include unedited AIR and use the same sampled frame as the mask, even
+    // when two events have slightly different timestamps.
+    const airByFrame=new Map();
+    const airStroke=n=>airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
+    for(const n of doc.notes)if(airStroke(n)){
+      const k=frame(n.ms);
+      if(!airByFrame.has(k))airByFrame.set(k,[]);
+      airByFrame.get(k).push(n);
+    }
     for(const n of doc.notes){
       if(!isEdited(n)&&!(n.kind==='airhold'&&tailMotion(n)!=='auto'))continue;
-      const air=airborne(n)||n.airAction||n.primitive==='CLOTH_AIR';
+      const air=airStroke(n);
       const dip=isDip(n),{up,down}=dip?flightFrames(n.airAction?.peakCm??IR.peak):{};
       if(n.slideRelays.length&&n.kind==='airhold'){
         for(const seg of n.slideRelays){
@@ -1531,9 +1567,8 @@ export function createPoseSynth(pc,activeNotes,solver,doc,mode='hybrid',{ignoreP
       let end=frame(n.endMs)+(dip?up+2+down:air?24:5);
       // A verified palm with simultaneous AIR must keep the edited center through
       // takeoff; otherwise hybrid blend snaps back to the unedited solver x.
-      if(!air)for(const o of doc.notes){
-        if(frame(o.ms)!==frame(n.ms)||!sides(o.hand).some(side=>sides(n.hand).includes(side)))continue;
-        if(!(airborne(o)||o.airAction||o.primitive==='CLOTH_AIR'))continue;
+      if(!air)for(const o of airByFrame.get(frame(n.ms))??[]){
+        if(!sides(o.hand).some(side=>sides(n.hand).includes(side)))continue;
         const odip=isDip(o),flight=odip?flightFrames(o.airAction?.peakCm??IR.peak):null;
         end=Math.max(end,frame(o.endMs)+(odip?flight.up+2+flight.down:24));
       }

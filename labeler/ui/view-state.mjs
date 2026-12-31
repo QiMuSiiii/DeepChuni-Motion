@@ -14,7 +14,7 @@ export const DEFAULT_VIEW_STATE=Object.freeze({
 function sanitize(data){
   const v={...DEFAULT_VIEW_STATE,scrollByChart:{}};
   if(!data||typeof data!=='object')return v;
-  if(['single','stage3d'].includes(data.viewMode))v.viewMode=data.viewMode;
+  if(['multi','single','stage3d'].includes(data.viewMode))v.viewMode=data.viewMode;
   if(MEASURES_PER_COL_OPTIONS.includes(data.measuresPerCol))v.measuresPerCol=data.measuresPerCol;
   for(const k of ['fitMode','wristCollapsed','overlay','muted','stageMarks','tapAirSameHand'])if(typeof data[k]==='boolean')v[k]=data[k];
   for(const [k,min,max] of [['zoom',LAYOUT_CONST.MIN_ZOOM,LAYOUT_CONST.MAX_ZOOM],['singleScale',.045,1.5],

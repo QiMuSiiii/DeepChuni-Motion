@@ -1,5 +1,9 @@
 import {prefill,loadLabelDocument} from './core/prefill.mjs';
-import {attachLocal} from './core/local-library.mjs';
+import {noteList,loopFor} from './ui/note-list.mjs';
+import {quickActions} from './ui/quick-actions.mjs';
+import {workbench} from './ui/workbench.mjs';
+import {mobileWorkbench} from './ui/mobile.mjs';
+import {siteMode,siteRequest,siteWorkspace} from './ui/site.mjs';
 import {validateLabelDocument,statistics,sections,verified,sustained,splitRelay} from './core/schema.mjs';
 import {clamp} from './core/interp.mjs';
 import {nearestRelay,relayCandidates} from './core/relays.mjs';
@@ -20,12 +24,19 @@ import {progressPanel,timecode} from './ui/progress-panel.mjs';
 import {isEditingText,loadViewState,saveViewState,DEFAULT_VIEW_STATE} from './ui/view-state.mjs';
 
 const view=loadViewState();
+// Give the enlarged stage the initial workspace. Keep later editor choices.
+try{
+  if(!localStorage.getItem('deepchuni-workbench-layout')){
+    view.viewMode='stage3d';view.wristCollapsed=true;
+    saveViewState(view);localStorage.setItem('deepchuni-workbench-layout','1');
+  }
+}catch{}
 const $=id=>document.getElementById(id);
 const s={view,selected:new Set(),now:0,issues:[],anchor:null,playing:false};
 const audio=audioController(s,request),catalog=catalogModal(request,openChart),undo=[],redo=[];
 s.audio??=audio;
 let clipboard,strokeFrame;
-let serial=0,revision=0,saved=0,onDisk=false,timer,notice,tick,busy=false;
+let serial=0,revision=0,saved=0,onDisk=false,timer,notice,tick,busy=false,pendingMotion=0;
 function toast(message){
   $('toast').textContent=message;$('toast').hidden=false;clearTimeout(notice);
   notice=setTimeout(()=>$('toast').hidden=true,3500);
@@ -35,6 +46,7 @@ function report(e){
   else toast(e.message);
 }
 async function request(url,method='GET',data){
+  if(siteMode)return siteRequest(url);
   const r=await fetch(url,{method,headers:data?{'Content-Type':'application/json'}:{},body:data?JSON.stringify(data):undefined});
   if(!r.ok)throw Error((await r.json()).error||r.statusText);
   return r.json();
@@ -43,14 +55,19 @@ function previewStroke(){
   if(strokeFrame)return;
   strokeFrame=requestAnimationFrame(()=>{
     strokeFrame=null;
-    s.synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,$('preview').value);
-    inspect();draw();
+    // Dragging only needs the changed labels. Score the full stroke on release.
+    inspect();chart.draw();
   });
 }
 const api={rate:()=>parseFloat($('rate').value),previewStroke,select,seek,draw,edit,commit,snapshot,mark,split,verifyRange,pause,gotoIssue,
   inspect:()=>inspect(),remove:()=>wrist.remove(),editAnchors:fn=>{if(!s.doc)return;const before=snapshot([]);fn();commit(before)}};
 const chart=chartCanvas($('chart'),s,api),wrist=wristCanvas($('wrist'),s,api);
-const hands=handPreview($('hands'),s),inspect=inspector($('inspector'),s,api),panel=progressPanel(s,api);
+const hands=handPreview($('hands'),s),inspectFields=inspector($('inspector'),s,api),panel=progressPanel(s,api);
+const quick=quickActions($('quickActions'),s,api,{toast,next:()=>step('note')});
+const notes=noteList(s,api),workspace=workbench(s,draw);
+const mobile=mobileWorkbench(s,api,{workspace,toast});
+const site=siteWorkspace(s,api,{save,isDirty:()=>revision!==saved,toast:msg=>report(Error(msg))});
+function inspect(){inspectFields();quick.render()}
 const judgmentFields=[...document.querySelectorAll('#judgment b')];
 function draw(){
   if(!s.doc)return;
@@ -65,7 +82,8 @@ function draw(){
     if(node.textContent!==text)node.textContent=text;
   }
   $('judgment').title='最高连击 '+live.maxCombo+' · 全谱 '+s.judgment.final.score+' 分';
-  chart.draw();wrist.draw();hands();
+  chart.draw();if(!view.wristCollapsed)wrist.draw();if(!$('monitor').hidden)hands();
+  notes.refresh(revision);
   $('clock').textContent=timecode(s.now);$('seek').value=s.now;
   updateReview();
 }
@@ -74,8 +92,11 @@ function updateReview(){
   const m=measure();
   if(reviewCache?.m===m&&reviewCache.revision===revision&&reviewCache.selected===s.selected)return;
   reviewCache={m,revision,selected:s.selected};
+  mobile.refresh();
+  site?.position(m);
   const {ids,count,selection}=verificationTarget(s,m);
   const button=$('review'),scope=selection?'选区':'本小节';
+  $('acceptNext').disabled=!s.selected.size;
   $('measure').textContent='M'+(m+1)+(selection?' · 选区':'')+' ✓ '+count+'/'+ids.length;
   button.textContent=(ids.length&&count===ids.length?'取消核验':'核验')+scope;
   button.disabled=!ids.length;
@@ -85,25 +106,42 @@ function measure(){return s.pc.tickToMeasure(s.pc.msToTick(s.now)).measureIndex}
 function state(){
   $('undo').disabled=!undo.length;$('redo').disabled=!redo.length;
   $('save').classList.toggle('dirty',revision!==saved||!onDisk);
+  site?.notify(revision!==saved);
   $('save').textContent=revision!==saved||!onDisk?' 保存':'✓ 已保存';
 }
 function scan(){
+  flushMotion();
   clearTimeout(timer);timer=null;
   s.issues=diagnose(s.pc,s.activeNotes,s.doc,s.synth);
   s.doc.stats=statistics(s.doc,s.issues);panel.render();draw();
 }
-function rebuild(){
-  s.synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,$('preview').value);
+function rebuild(lazy=false){
+  clearTimeout(pendingMotion);pendingMotion=0;clearTimeout(timer);timer=null;
   s.doc.stats=statistics(s.doc,s.issues);s.doc.sections=sections(s.pc,s.doc.notes);
-  clearTimeout(timer);timer=setTimeout(scan,120);
-  state();inspect();panel.render();draw();
+  state();inspect();panel.render();
+  if(lazy&&!s.playing){
+    document.body.classList.add('motion-updating');
+    pendingMotion=setTimeout(flushMotion,130);
+    notes.refresh(revision);updateReview();chart.draw();
+  }else computeMotion();
+}
+function computeMotion(){
+  s.synth=createPoseSynth(s.pc,s.activeNotes,s.timeline,s.doc,$('preview').value);
+  document.body.classList.remove('motion-updating');
+  timer=setTimeout(scan,360);
+  draw();
+}
+function flushMotion(){
+  if(!pendingMotion)return;
+  clearTimeout(pendingMotion);pendingMotion=0;
+  computeMotion();
 }
 function snapshot(ids=[...s.selected]){
   return {ids,revision,selected:[...s.selected],rangeSelected:s.rangeSelected,notes:ids.map(i=>structuredClone(s.doc.notes[i])),wrist:ids.length?null:structuredClone(s.doc.wristAnchors),anchor:s.anchor};
 }
 function commit(before){
   cancelAnimationFrame(strokeFrame);strokeFrame=null;
-  undo.push(before);if(undo.length>150)undo.shift();redo.length=0;revision=++serial;rebuild();
+  undo.push(before);if(undo.length>150)undo.shift();redo.length=0;revision=++serial;rebuild(true);
 }
 function restore(from,to){
   if(!from.length)return;
@@ -124,6 +162,7 @@ function edit(...args){
 }
 function select(ids,rangeSelected=false){
   s.rangeSelected=rangeSelected;s.selected=new Set(ids);updateReview();s.anchor=null;$('inspector').scrollTop=0;inspect();chart.draw();
+  notes.refresh(revision);
 }
 function verifyRange(start,end){
   const ids=s.doc.notes.filter(n=>n.measureIndex>=start&&n.measureIndex<=end).map(n=>n.eventIndex);
@@ -141,23 +180,41 @@ function split(ms){
   edit(n=>splitRelay(n,cuts.get(n.eventIndex)),true,[...cuts.keys()]);
 }
 function pause(){
-  s.playing=false;cancelAnimationFrame(s.raf);audio.pause();$('play').textContent='▶ 播放';
+  s.playing=false;cancelAnimationFrame(s.raf);audio.pause();$('play').textContent='播放';
+  $('play').setAttribute('aria-pressed','false');
 }
+let loop=null;
+function setLoop(range){
+  loop=range;
+  $('loop').setAttribute('aria-pressed',!!loop);
+  $('loopWindow').hidden=!loop;
+  if(loop)$('loopWindow').textContent=timecode(loop.start)+' – '+timecode(loop.end);
+}
+bind('loop',()=>{
+  if(loop)return setLoop(null);
+  setLoop(loopFor(s,measure()));
+  if(loop)seek(loop.start);
+});
 function animate(t){
   if(!s.playing)return;
   const elapsed=Math.max(0,t-tick);tick=t;
   s.now=audio.step(elapsed);
+  if(loop&&s.now>=loop.end){s.now=loop.start;audio.seek(s.now)}
   draw();if(s.now>=s.doc.chart.durationMs)pause();else s.raf=requestAnimationFrame(animate);
 }
 function play(){
   if(!s.doc)return;
+  flushMotion();
   if(s.playing)return pause();
   if(s.now>=s.doc.chart.durationMs)s.now=0;
-  s.playing=true;tick=performance.now();$('play').textContent='Ⅱ 暂停';audio.seek(s.now);s.raf=requestAnimationFrame(animate);
+  if(loop&&(s.now<loop.start||s.now>=loop.end))s.now=loop.start;
+  s.playing=true;tick=performance.now();$('play').textContent='暂停';$('play').setAttribute('aria-pressed','true');
+  audio.seek(s.now);s.raf=requestAnimationFrame(animate);
 }
 function seek(ms,reveal=true){
   if(!s.doc||!Number.isFinite(ms))return;
   pause();s.now=clamp(ms,0,s.doc.chart.durationMs);
+  if(loop&&(s.now<loop.start||s.now>loop.end))setLoop(null);
   audio.seek(s.now);if(reveal)chart.revealTime();
   draw();
 }
@@ -168,7 +225,7 @@ function gotoIssue(i){
 function step(type,back=false){
   if(!s.doc)return;
   if(type==='issue'){
-    if(timer)scan();
+    if(pendingMotion||timer)scan();
     const items=s.issues.filter(i=>i.severity!=='info');
     if(!items.length)return toast('没有符合条件的错误或警告');
     return gotoIssue(back?items.findLast(i=>i.ms<s.now-.01)??items.at(-1):items.find(i=>i.ms>s.now+.01)??items[0]);
@@ -187,6 +244,12 @@ function step(type,back=false){
   if(n){seek(n.ms);select(list.filter(a=>Math.abs(a.ms-n.ms)<=2).map(a=>a.eventIndex))}
 }
 function bind(id,fn){$(id).onclick=()=>{if(s.doc)fn()}}
+function acceptNext(){
+  if(!s.selected.size)return step('note');
+  reviewNotes(s,api,[...s.selected],true);
+  step('note');
+}
+bind('acceptNext',acceptNext);
 bind('play',play);bind('minus',()=>seek(s.now-dt));bind('plus',()=>seek(s.now+dt));
 bind('back',()=>step('group',true));bind('next',()=>step('group'));
 bind('unverified',()=>step('note'));bind('issue',()=>step('issue'));
@@ -212,7 +275,7 @@ function applyPanels(){
   else root.style.setProperty('--aside',clamp(view.asideWidth,310,asideLimit())+'px');
   left.classList.toggle('wrist-collapsed',view.wristCollapsed);
   root.style.setProperty('--wrist-h',clamp(view.wristHeight,150,wristLimit())+'px');
-  $('toggleWrist').textContent=view.wristCollapsed?'▴ 展开腕轨':'▾ 收起';
+  $('toggleWrist').classList.toggle('active',!view.wristCollapsed);
   $('toggleWrist').setAttribute('aria-expanded',!view.wristCollapsed);
 }
 $('toggleWrist').onclick=()=>{
@@ -236,6 +299,7 @@ applyPanels();
 window.addEventListener('resize',applyPanels);
 window.addEventListener('pagehide',()=>saveViewState(view));
 new ResizeObserver(()=>{draw();panel.heat()}).observe($('chart').parentElement);
+new ResizeObserver(()=>{if(s.doc&&!$('monitor').hidden)hands()}).observe($('hands'));
 window.addEventListener('beforeunload',e=>{if(revision!==saved){e.preventDefault();e.returnValue=''}});
 function download(text,name,type){
   const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');
@@ -243,12 +307,12 @@ function download(text,name,type){
 }
 async function save(){
   if(!s.doc)return;
-  if(timer)scan();
+  if(pendingMotion||timer)scan();
   s.doc.updatedAt=new Date().toISOString();
   validateLabelDocument(s.doc,s.parsed);
   const rev=revision,doc=s.doc;
-  const result=await request('/api/labels/'+doc.chart.chartKey,'PUT',doc);
-  if(doc===s.doc){onDisk=true;saved=rev;state();toast('已保存 · '+result.path)}
+  const result=site?await site.persist(doc):await request('/api/labels/'+doc.chart.chartKey,'PUT',doc);
+  if(doc===s.doc){onDisk=true;saved=rev;state();toast(result.message??'已保存 · '+result.path)}
   return result;
 }
 bind('save',()=>save().catch(report));
@@ -258,7 +322,7 @@ $('export').onchange=async e=>{
   try{
     const key=s.doc.chart.chartKey;
     if(type==='json'){
-      if(timer)scan();
+      if(pendingMotion||timer)scan();
       s.doc.updatedAt=new Date().toISOString();
       validateLabelDocument(s.doc,s.parsed);
       download(JSON.stringify(s.doc,null,2),key+'.label.json','application/json');return;
@@ -283,8 +347,8 @@ async function choose(){
 }
 async function openChart(spec){
   if(busy)return;
-  if(revision!==saved&&!confirm('当前修改尚未保存，确定放弃并切换谱面？'))return;
-  busy=true;pause();$('loadError').textContent='正在解析谱面并生成动作…';
+  if(site?!(await site.confirmExit()):revision!==saved&&!confirm('当前修改尚未保存，确定放弃并切换谱面？'))return;
+  busy=true;pause();flushMotion();$('loadError').textContent='正在解析谱面并生成动作…';
   const prev=$('song').textContent;$('song').textContent='正在载入 / 预填…';
   try{
     let doc=spec.doc,source=spec.input,mode=$('mode').value;
@@ -309,25 +373,28 @@ async function openChart(spec){
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     const labels=spec.jsonl||doc;
     const useHybrid=!labels&&!(spec.reset&&onDisk);
-    if(useHybrid&&mode==='full')source=await attachLocal(source,item??catalog.find(source.id,source.d),request);
     const data=await prefill(source,mode,{...view,useHybrid});
     const repaired=labels&&loadLabelDocument(data,labels,view);
+    const restored=site&&await site.open(data,source);
     Object.assign(s,data,{input:source,now:data.doc.notes[0].ms,selected:new Set([0]),rangeSelected:false,anchor:null,issues:[],
       index:new Map(data.activeNotes.map((p,i)=>[p.id,i])),mines:data.pc.notes.filter(n=>n.kind==='mine')});
     chart.onChartChanged();
     undo.length=redo.length=0;revision=++serial;
-    onDisk=!!(spec.restore||spec.savedKey);
+    onDisk=!!(restored||spec.restore||spec.savedKey);
     saved=!repaired&&(onDisk||!labels&&!spec.reset)?revision:-1;
-    const c=s.doc.chart;
+    const c=s.doc.chart;setLoop(null);
     $('mode').value=s.doc.prefill.mode;
     const v4=s.doc.prefill.modelVersion==='v4_r1_hybrid';
     $('mode').options[0].textContent=v4?'V4-R1 · Full':'Full';
     $('mode').title=v4?'V4-R1 Hybrid 预填 · 实验版，请复核手法与诊断':'求解视野';
-    $('song').title=$('song').textContent=c.title+'　'+c.diffName+' '+c.lv;
+    $('song').title=$('song').textContent=c.title;
+    $('level').className=c.diffName;$('level').textContent=c.diffName+' '+c.lv;
+    $('origin').textContent=v4?'V4-R1':onDisk?'已存工程':s.doc.prefill.mode==='lookahead'?'650 ms':'原预填';
+    $('origin').title=s.doc.prefill.modelVersion;
     $('choose').textContent='曲库 · '+(c.songId??'TXT')+' ▾';$('choose').title='打开曲库 / 上传 .txt / 导入工程';
     $('seek').max=c.durationMs;$('duration').textContent='/ '+timecode(c.durationMs);
     setBrush(null);
-    if(catalog.fullApi)audio.load(source.weOrigin??item?.weOrigin,c.songId);
+    if(catalog.fullApi&&!siteMode)audio.load(source.weOrigin??item?.weOrigin,c.songId);
     else audio.load(null,null);
     $('library').close();$('loadError').textContent='';$('inspector').scrollTop=0;
     rebuild();
@@ -407,6 +474,10 @@ function paste(){
   stroke.finish();toast('已应用至 '+s.selected.size+' 个音符 · '+describe(clipboard));
 }
 for(const [keys,desc] of [
+  ['Enter','核验选中音符并定位下一个待核验音符'],
+  ['逐音动作','点行跳至音符，Shift 连选，Ctrl 加减选。点 3D 手法标签可定位到音符时刻。'],
+  ['左右起交替','选中多拍 TAP，按拍交替分配左右手。Ctrl+Z 撤销整批。'],
+  ['循环','选中多个音符后点循环可反复练习选段，单选时循环当前小节。'],
   ['Space · ← → · ⇧← →','播放 / 暂停，逐帧或 50 ms 移动'],['↑ ↓ · [ ]','上一组 / 下一组'],
   ['N / ⇧N · E / ⇧E','前后定位待核验音符或物理问题'],['点击 · Ctrl · Shift','单选、加减选、首尾连选，空白处拖动框选'],
   ['重叠键','点击标签单选，重复点击键身或标签间隙轮换，也可在右侧切换并同步手别'],
@@ -436,7 +507,18 @@ document.addEventListener('keydown',e=>{
   if(e.key==='?'&&!$('library').open){e.preventDefault();help();return}
   if(document.querySelector('dialog[open]')||!s.doc||busy)return;
   const key=e.key.toLowerCase(),shift=e.shiftKey;
-  const run=k=>command(s,api,k,shift);
+  if(e.key==='Escape'&&document.body.classList.contains('focus-stage')){
+    e.preventDefault();$('focusStage').click();return;
+  }
+  if(e.key==='Enter'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+    if(e.target.closest('button')&&e.target.matches(':focus-visible')&&!e.target.closest('.event,#acceptNext'))return;
+    e.preventDefault();if(!e.repeat)acceptNext();return;
+  }
+  const run=k=>{
+    const before=revision;
+    command(s,api,k,shift);
+    if(before!==revision&&quick.autoNext&&s.selected.size===1&&['j','p','s','f','r'].includes(k))step('note');
+  };
   let action;
   if(e.ctrlKey||e.metaKey)action=({c:copy,v:paste,s:()=>save().catch(report),a:()=>select(chart.visible(),true),
     z:()=>shift?restore(redo,undo):restore(undo,redo),y:()=>restore(redo,undo)})[key];

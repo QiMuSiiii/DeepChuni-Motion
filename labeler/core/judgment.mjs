@@ -149,6 +149,15 @@ export function createJudgment(pc,synth,doc){
     const slideTier=slideQ==null?3:tierFor(windows.flickSlide,slideOffsetMs);
     if(slideTier===3)return {...tap,tapOffsetMs,tier:2,offsetMs:windows.flickSlide.at(-1)[1],
       reason:'late-no-slide',heaven:false};
+    // Community-observed early FLICK entry (CHUNITHM wiki, Game System 1,
+    // section l90ed1c8). Limit the approximation to a fresh lane entered
+    // by a continuous lateral swipe on the same sample. Never rescue a
+    // separate early press, a late touch, or a chord with no motion.
+    if(tap.tier===1&&tapOffsetMs<0&&slideTier===0&&slideQ===tap.q&&tap.q>0){
+      const prior=lanes(frame(tap.q-1).padMask);
+      if(lanes(tap.pressedMask)&~prior&adjacent(prior))
+        return {...tap,tapOffsetMs,slideOffsetMs,slideQ,tier:0,reason:'early-sweep-entry'};
+    }
     return {...tap,tapOffsetMs,slideOffsetMs,slideQ,heaven:tap.heaven&&slideTier===0,
       tier:Math.max(slideTier,tap.tier),offsetMs:slideTier>tap.tier?slideOffsetMs:tapOffsetMs};
   }

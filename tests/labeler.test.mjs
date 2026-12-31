@@ -3095,6 +3095,11 @@ test('FLICK tap and slide windows, sweep entry, worse phase and Late ATTACK fall
   assert.equal(flick(131,132).tier,3);
   const [sweep]=cabinet([rowAt('flick')],k=>({R:padsAt(k<120?2.5:3.5)}));
   assert.equal(sweep.tier,0);assert.equal(sweep.slideQ,120);
+  const entry=q=>cabinet([rowAt('flick')],k=>({R:padsAt(k<q?2.5:3.5)}))[0];
+  assert.equal(entry(111).reason,'early-sweep-entry');
+  assert.equal(entry(111).tier,0);
+  assert.equal(entry(109).tier,3);
+  assert.equal(entry(129).tier,1);
   const [early]=cabinet([rowAt('flick')],k=>({R:k<111?{}:padsAt(k<120?3.5:4.5)}));
   assert.equal(early.tier,1);assert.equal(early.tapOffsetMs,-75);
   for(const pose of [

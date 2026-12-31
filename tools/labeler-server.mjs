@@ -1,5 +1,6 @@
 import {runInNewContext} from 'node:vm';
 import {openHybridLibrary,protectSaved} from './labeler-hybrid.mjs';
+import {openOfflineCharts} from './offline-charts.mjs';
 import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules,requiredStudioModules} from '../labeler/core/lxns-extract.mjs';
 import {Readable} from 'node:stream';
 import {extractStudioCatalogFromHtml,mergeCatalog} from '../labeler/core/catalog-filter.mjs';
@@ -143,6 +144,7 @@ async function body(req,max=64*1024*1024,allowText=false){
   return text?JSON.parse(text):null;
 }
 function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
+  const offline=outDir===path.resolve(root,'output/labels')?openOfflineCharts(path.join(root,'output/v4_charts')):null;
   const library=outDir===path.resolve(root,'output/labels')&&process.env.LABELER_DISABLE_HYBRID!=='1'?
     openHybridLibrary(path.join(root,'output/v4_library')):null;
   const release=library?.model??catalog.version;
@@ -347,6 +349,10 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
     return value;
   }
   async function studioChart(id,d){
+    // A published chart pack is tied to the exact version of the predictions.
+    // Still allow the local studio to provide newer, additional charts.
+    const local=offline?.input(id,d);
+    if(local)return local;
     if(!enabled)fail('Studio 代理已关闭',503);
     let text;
     try{
@@ -451,10 +457,12 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
           }catch{/* A damaged project must not block the catalog. Direct GET reports the error. */}
         }
         if(p==='/api/labels')return send({items});
-        const remote=await studioIndex(),all=mergeCatalog(catalog.tracks,remote,items);
+        const remote=await studioIndex();
+        const available=offline?[...(remote??[]),...offline.tracks]:remote;
+        const all=mergeCatalog(catalog.tracks,available,items);
         if(library)for(const t of all)t.hybrid=!t.savedChartKey&&library.available(t.chartKey,protectedSet);
-        return send({version:release,hybridEnabled:!!library,tracks:all,studioCatalog:{available:!!remote,
-          count:remote?.length??0,builtinCount:tracks.size,totalTracks:all.length}});
+        return send({version:release,hybridEnabled:!!library,tracks:all,studioCatalog:{available:!!available,
+          offlineCount:offline?.tracks.length??0,count:remote?.length??0,builtinCount:tracks.size,totalTracks:all.length}});
       }
       let m=/^\/api\/chart\/studio\/(\d{1,6})\/([234])$/.exec(p);
       if(get&&m)return send(chartResponse(await studioChart(+m[1],+m[2])));
