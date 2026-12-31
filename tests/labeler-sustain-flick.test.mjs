@@ -88,6 +88,14 @@ for(const h of ['L','R']){
     for(let j=0;j<=5;j++)assert.deepEqual(down(pose(j)).map(f=>f.id),[h+'2',h+'3']);
     assert(pose(10).irMask);
   });
+  test(h+' overhanging FLICKs use only the playable part of the strip',async()=>{
+    const edge=h==='L'?'-12-3':'12-27';
+    const m=await scenario([96,128,160,192].map(t=>'flick '+t+' '+edge),h,150,true);
+    const q=frame(m.doc.notes[0]);
+    const trace=Array.from({length:9},(_,j)=>centroid(m.synth.evalPoseAt((q+j)*dt)[h]));
+    assert.ok(trace.every(v=>h==='L'?v>=0&&v<=4:v>=12&&v<=16));
+    assert.ok(Math.abs(trace[8]-trace[0])>=2);
+  });
   test(h+' bezel flick uses open travel, hold release continues into the broad stroke',async()=>{
     for(const lines of [['flick 96 '+narrow],['hold 96..192 '+(h==='L'?'4-7':'8-11'),'flick 192 '+wide]]){
       const {synth,doc}=await scenario(lines,h);
@@ -107,10 +115,11 @@ test('local MuniPlay SDK confirms broad consecutive swipes without loading media
     const names=readdirSync(sdk);
     const load=name=>import(pathToFileURL(join(sdk,names.find(f=>f.startsWith(name+'-')&&f.endsWith('.js')))).href);
     const {p:parse}=await load('arbiter'),{S:Simulation}=await load('engine');
-    for(const [hand,width] of [['BOTH',16],['L',8]]){
-      const m=await scenario(streak.map(t=>'flick '+t+' 0-'+(width-1)),hand);
+    for(const [hand,width,step,rub] of [['BOTH',16,16,true],['L',8,16,false],['L',8,16,true],['R',8,48,true],['BOTH',15,24,true]]){
+      const steps=streak.map((_,i)=>96+i*step);
+      const m=await scenario(steps.map(t=>'flick '+t+' 0-'+(width-1)),hand,190,rub);
       const chart=parse(['VERSION\t1.00.00','MUSIC\t0','DIFFICULT\t3','BPM_DEF\t190\t190\t190\t190',
-        'BPM\t0\t0\t190',...streak.map(t=>'FLK\t0\t'+t+'\t0\t'+width)].join('\n'));
+        'BPM\t0\t0\t190',...steps.map(t=>'FLK\t0\t'+t+'\t0\t'+width)].join('\n'));
       const sim=new Simulation(chart,{mode:'autoplay'});
       const {judgment,replay}=buildMuniReplay({getBaseChart:()=>chart,getSimulationEngine:()=>sim,
         getPlayOptions:()=>sim.getOptions()},m);
