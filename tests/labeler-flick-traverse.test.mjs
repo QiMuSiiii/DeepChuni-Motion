@@ -69,14 +69,23 @@ test('MuniPlay grades each of four contiguous sweep strips on both hands',
     const files=readdirSync(sdk);
     const load=name=>import(pathToFileURL(join(sdk,files.find(f=>f.startsWith(name+'-')&&f.endsWith('.js')))).href);
     const {p:parse}=await load('arbiter'),{S:Simulation}=await load('engine');
-    for(const hand of ['L','R'])for(const bpm of [202,225]){
-      const m=await run(hand,192,bpm);
+    for(const hand of ['L','R'])for(const bpm of [202,225,625]){
+      // With 1 ms ticks the last, narrower strip needs its local exit.
+      const mixed=bpm===625;
+      const m=mixed?await prefill({chartText:[
+        'bpm 0 625','beat 0 4/4',
+        ...[[500,0,3],[533,4,6],[572,7,10],[605,11,13]].map(([t,l,r])=>
+          'flick '+t+' '+(hand==='L'?l+'-'+r:(15-r)+'-'+(15-l)))
+      ].join('\n')}):await run(hand,192,bpm);
+      if(mixed)for(const n of m.doc.notes){
+        setHand(n,hand);chooseTechnique(n,'sweep');mark(n);
+      }
       m.synth=createPoseSynth(m.pc,m.activeNotes,m.timeline,m.doc,'hybrid');
       // Isolate the four FLICK judgments but retain all simultaneous
       // contacts from the two-hand simulation, including the HOLD tails.
       const chart=parse(['VERSION\t1.00.00','MUSIC\t0','DIFFICULT\t3',
         ['BPM_DEF',bpm,bpm,bpm,bpm].join('\t'),'BPM\t0\t0\t'+bpm,
-        ...m.doc.notes.filter(n=>n.kind==='flick').map(n=>['FLK',0,n.tick,n.l,4].join('\t'))].join('\n'));
+        ...m.doc.notes.filter(n=>n.kind==='flick').map(n=>['FLK',Math.floor(n.tick/384),n.tick%384,n.l,n.r-n.l+1].join('\t'))].join('\n'));
       const sim=new Simulation(chart,{mode:'play',playOptions:{inputRateHz:120,trackSkip:'OFF'}});
       const {judgment,replay}=buildMuniReplay({getBaseChart:()=>chart,getSimulationEngine:()=>sim,
         getPlayOptions:()=>sim.getOptions()},m);
