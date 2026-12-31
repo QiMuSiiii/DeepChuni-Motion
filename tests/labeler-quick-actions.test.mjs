@@ -64,7 +64,7 @@ test('FLICK is never finger-pressed, real sweeps stay grouped and disjoint secti
   assert.equal(flick.subPrimitive,'flick');
   assert.deepEqual(flick.fingers,['R2','R3']);
   s.selected=new Set([flick.eventIndex]);
-  for(const command of ['press','alternate','unknown'])assert.equal(applyQuick(s,api,'L',command),0);
+  for(const command of ['press','thumb','ring','alternate','unknown'])assert.equal(applyQuick(s,api,'L',command),0);
   assert.equal(history.length,1);
   assert.equal(applyQuick(s,api,'R','rub'),1);
   assert.equal(flick.subPrimitive,'rub_protect');
@@ -78,6 +78,26 @@ test('FLICK is never finger-pressed, real sweeps stay grouped and disjoint secti
   applyQuick(s,api,'R','press');
   assert(notes.slice(0,2).every(n=>n.fingers.join()==='R2'&&!n.gestureGroupId));
   validateLabelDocument(s.doc,s.parsed);
+});
+
+test('thumb and ring apply a single press to ground heads without rewriting the next handoff or flick',async()=>{
+  const {s,notes,api,history}=await fixture('tap 96 1-2\nhold 144..168 8-9\nslide 192 3-4 -> 672 13-14\nflick 288 12-15');
+  const slide=notes.find(n=>n.kind==='slide');
+  slide.slideRelays=[];
+  assert(splitRelay(slide,(slide.ms+slide.endMs)/2));
+  const old=structuredClone(notes);
+  for(const [h,action,digit] of [['R','ring',4],['L','thumb',1],['L','ring',4],['R','thumb',1]]){
+    assert.equal(applyQuick(s,api,h,action),3);
+    for(const n of notes.slice(0,3)){
+      assert.equal(n.hand,h);assert.equal(n.primitive,'INDEP_PRESS');
+      assert.equal(n.subPrimitive,'press');assert.deepEqual(n.fingers,[h+digit]);
+    }
+    assert.deepEqual(slide.slideRelays[0].fingers,[h+digit]);
+    assert.deepEqual(slide.slideRelays[1],old[slide.eventIndex].slideRelays[1]);
+    assert.deepEqual(notes.at(-1),old.at(-1));
+    validateLabelDocument(s.doc,s.parsed);
+  }
+  assert.equal(history.length,4);
 });
 
 test('quick action controls optionally advance single edits once, never selections or anchors',async t=>{
@@ -100,10 +120,15 @@ test('quick action controls optionally advance single edits once, never selectio
   assert.equal(next,1);
   toggle.onclick();join.onclick();
   assert.equal(next,1);
+  for(const [key,shift,finger] of [['i',false,'L1'],['o',true,'R4'],['o',false,'L4'],['i',true,'R1']]){
+    panel.shortcut(key,shift);
+    assert.deepEqual(s.doc.notes[0].fingers,[finger]);
+  }
   s.anchor='wrist';panel.render();
+  panel.shortcut('i',false);
   assert(join.disabled);
   assert.equal(applyQuick(s,api,'L','join'),0);
-  assert.equal(history.length,3);
+  assert.equal(history.length,7);
 });
 
 test('quick alternation rejects a far chord atomically and sweep does not bridge an unselected red key',async()=>{
