@@ -11,13 +11,13 @@ import {diagnose} from '../labeler/core/diagnostics.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
 import {buildMuniReplay} from '../labeler/core/muni-replay.mjs';
 
-async function scenario(lines,hand,bpm=190){
+async function scenario(lines,hand,bpm=190,rub=false){
   const m=await prefill({chartText:['bpm 0 '+bpm,'beat 0 4/4',...lines].join('\n')});
   for(const n of m.doc.notes){
     const both=hand==='BOTH';
     Object.assign(n,{hand,row:'auto',fingers:both?['L2','L3','R2','R3']:[hand+'2',hand+'3'],
       source:'human_edited',verified:true,contactX:null});
-    if(n.kind==='flick')Object.assign(n,both?{primitive:'LOCKED_RUB',subPrimitive:'rub_protect'}:
+    if(n.kind==='flick')Object.assign(n,both||rub?{primitive:'LOCKED_RUB',subPrimitive:'rub_protect'}:
       {primitive:'SWEEP_BLADE',subPrimitive:'flick'});
     if(n.kind==='hold')Object.assign(n,{primitive:'PALM_JOIN',subPrimitive:'join'});
   }
@@ -67,6 +67,20 @@ test('broad bilateral rub keeps four contiguous pads on each row without changin
 
 for(const h of ['L','R']){
   const wide=h==='L'?'0-7':'8-15',narrow=h==='L'?'0-1':'14-15';
+  test(h+' solo rub opens four fingers only on an unobstructed broad passage',async()=>{
+    const lines=streak.map(t=>'flick '+t+' '+wide);
+    const {doc,synth}=await scenario(lines,h,190,true);
+    const first=frame(doc.notes[0]),last=frame(doc.notes.at(-1))+5;
+    const x=[];
+    for(let k=first;k<=last;k++){
+      const p=synth.evalPoseAt(k*dt)[h];
+      assert.equal(new Set(down(p).map(f=>Math.floor(f.tip.x))).size,4);
+      x.push(centroid(p));
+    }
+    assert.ok(Math.max(...x)-Math.min(...x)>=2);
+    const guarded=await scenario([...lines,'tap 180 '+wide],h,190,true);
+    assert.equal(down(guarded.synth.evalPoseAt(first*dt)[h]).length,2);
+  });
   test(h+' wide flick brakes before takeoff and still travels two lanes',async()=>{
     const {synth,doc}=await scenario(['flick 96 '+wide,'  air up'],h);
     const q=frame(doc.notes[0]),pose=i=>synth.evalPoseAt((q+i)*dt)[h];
