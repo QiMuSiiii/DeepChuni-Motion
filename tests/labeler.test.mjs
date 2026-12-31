@@ -1426,7 +1426,7 @@ const wristPath=(t,h,from,to)=>{
 const motionErrors=(m,mode='annotations_only')=>issues(m,mode).filter(i=>
   ['OVERSPEED_X','OVERSPEED_ARM','AIR_FLIGHT_SHORT'].includes(i.code));
 
-test('overlapping same-hand AIR notes merge into one continuous flight',async()=>{
+test('overlapping same-hand AIR returns to the deck for attached keys, including an explicit dip',async()=>{
   const labelAir=(n,sub)=>Object.assign(n,{verified:true,source:'human_edited',hand:'L',primitive:'CLOTH_AIR',
     subPrimitive:sub,fingers:['L2','L3'],slideRelays:[],
     airAction:{motion:n.endMs>n.ms?'hold':'raise',dir:n.airDir??'up',peakCm:IR.peak,targetX:(n.l+n.r+1)/2},row:'upper'});
@@ -1440,8 +1440,9 @@ test('overlapping same-hand AIR notes merge into one continuous flight',async()=
   for(const mode of ['annotations_only','hybrid']){
     const t=synth(staggered,mode),path=wristPath(t,'L',airs[0].ms,airs[1].ms+180);
     assert.ok(path.maxDx<0.45,mode+' staggered AIR max|dx|='+path.maxDx);
-    for(let ms=airs[0].ms+80;ms<=airs[1].ms+40;ms+=dt)
-      assert.ok(t.evalPoseAt(ms).L.palmHeightCm>IR.beams[0].z,mode+' landed between merged AIR notes at '+ms);
+    for(const arrow of airs)assert.ok(t.evalPoseAt(arrow.ms).L.contact);
+    assert.ok(t.evalPoseAt(airs[1].ms+80).L.palmHeightCm>IR.beams[0].z);
+    assert.ok(createJudgment(staggered.pc,t,staggered.doc).events.every(e=>e.tier===0));
     assert.deepEqual(motionErrors(staggered,mode),[]);
   }
   const holds=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-6\n  airhold -> 576\ntap 288 5-7\n  airhold -> 576\ntap 768 8-10'});
@@ -1453,7 +1454,10 @@ test('overlapping same-hand AIR notes merge into one continuous flight',async()=
   const holdNotes=holds.doc.notes.filter(n=>n.kind==='airhold');
   const holdPath=wristPath(synth(holds,'annotations_only'),'L',holdNotes[0].ms,holdNotes[0].endMs);
   assert.ok(holdPath.maxDx<0.45,'overlapping AIR-HOLD max|dx|='+holdPath.maxDx);
-  assert.ok(holdPath.zs.every((z,i)=>i===0||holdPath.zs[i-1]<IR.peak-1||z>IR.beams[0].z));
+  const second=holdNotes[1].ms,held=synth(holds,'annotations_only');
+  assert.ok(held.evalPoseAt(second).L.contact);
+  for(const ms of [second-120,second+120])assert.ok(held.evalPoseAt(ms).L.palmHeightCm>IR.beams[0].z);
+  assert.ok(createJudgment(holds.pc,held,holds.doc).events.every(e=>e.tier===0));
   assert.deepEqual(motionErrors(holds),[]);
   const dipChart=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 6-8\n  airhold -> 576\ntap 384 4-6\n  air up\ntap 768 4-6'});
   const hold=dipChart.doc.notes.find(n=>n.kind==='airhold'),dip=dipChart.doc.notes.find(n=>n.kind==='air');

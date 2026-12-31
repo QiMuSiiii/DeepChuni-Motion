@@ -315,7 +315,8 @@ function checkTailStrike(m,mode,h,parentId,hitId,airIds){
   assert.ok(body.length>0);
   for(const e of body)assert.deepEqual([e.tier,e.dropMs],[0,0]);
   assert.equal(frame(k-1)[h].padMask,0);
-  for(let q=body.at(-1).q;q<k;q++)assert.equal(frame(q)[h].irMask,0);
+  const down=airIds.filter(id=>m.doc.notes.find(n=>n.noteId===id)?.airDir?.startsWith('down'));
+  if(!down.length)for(let q=body.at(-1).q;q<k;q++)assert.equal(frame(q)[h].irMask,0);
   assert.ok(frame(k).pressedMask&frame(k)[h].padMask&mask,mode+' missing edge #'+hitId);
   assert.deepEqual([hit.tier,hit.q,hit.hand],[0,k,h]);
   if(hit.kind==='flick')assert.ok(hit.slideQ>k&&hit.slideQ<=k+5);
@@ -323,7 +324,10 @@ function checkTailStrike(m,mode,h,parentId,hitId,airIds){
   for(let q=k;q<=release;q++)assert.ok(frame(q)[h].padMask&&!frame(q)[h].irMask);
   for(const id of airIds){
     const wave=events.find(e=>e.noteId===id&&e.role==='wave');
-    assert.ok(wave.q>release&&frame(wave.q)[h].irMask&&!frame(wave.q)[h].padMask);
+    if(down.includes(id)){
+      assert.ok(wave.q<k&&wave.leaveMask&&frame(wave.q-1)[h].irMask);
+      for(let q=wave.q;q<k;q++)assert.ok(!frame(q)[h].padMask&&!frame(q)[h].irMask);
+    }else assert.ok(wave.q>release&&frame(wave.q)[h].irMask&&!frame(wave.q)[h].padMask);
   }
   return events;
 }
