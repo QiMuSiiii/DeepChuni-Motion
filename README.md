@@ -4,6 +4,12 @@
 
 ## 使用 V4 标注器
 
+曲库默认把 10 级及以上的未完成谱面放在最前。站内按当前谱面版本合并大家已核验的音符，同一颗只算一次。打开已发布谱面会先载入参考手法，再恢复自己的草稿。
+
+看完连续几节，只需改错的音符，然后点「确认到本小节」。确认后从开头到该节的未改手法也会记作已认可，存疑音符与后面的小节保持原样。只看过零散片段时，用「核验本小节」或选区核验。保存后才会计入站内进度。
+
+在左右手指行横拖可连续选指，点「全选」选中该手五指。手元面板可按判定前后跳转，同一帧结算的判定一起选中。
+
 1. 安装 [Node.js 22 或更新版本](https://nodejs.org/)，从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.6) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.6/DeepChuni-V4-R1-Hybrid-full.zip)**，解压到新目录。整合包已含程序、谱面、预填、人工标注、权重及实验数据，无需另下分包。GitHub 自动生成的 Source code 只含源码与内置示例。
 2. Windows 双击 `Start-Labeler.cmd`。其他系统在解压后的 `DeepChuni-V4-R1-Hybrid` 文件夹中运行 `node tools/start-v4.mjs`。保留启动窗口，在 Chrome 或 Edge 打开终端显示的网址。默认地址为 [127.0.0.1:4401](http://127.0.0.1:4401/)，端口占用时会另选空闲端口。浏览和标注无需 Python、GPU、Colab 或安装 npm 依赖。
 3. 在「曲库」里打开 [Calamity Fortune · MAS](http://127.0.0.1:4401/?chart=504-3)，看到「V4-R1」就能开始修改。首次启动还会导入 B.B.K.K.B.K.K. EXP、Solstånd MAS、Air MAS 三份原始工程，已有同谱存档会跳过。打开已存工程时优先使用其标注。
