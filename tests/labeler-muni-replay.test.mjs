@@ -7,6 +7,9 @@ import {buildMuniReplay} from '../labeler/core/muni-replay.mjs';
 import {matchesGeometry,openPublishedChart} from '../labeler/ui/muni-stage.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
 import {prefill} from '../labeler/core/prefill.mjs';
+import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
+import {mark,setHand} from '../labeler/core/note-edits.mjs';
+import {chooseTechnique} from '../labeler/ui/inspector.mjs';
 
 const tip=(x,deckV)=>({tip:{x,deckV,z:0}});
 function state(rows,pads,ir=()=>0){
@@ -139,6 +142,27 @@ test('an incorrect lane, head type, extra note or timing change rejects mismatch
   for(const change of [{lane:3},{width:3},{kind:'SLIDE'},{msec:50}])
     assert(!matchesGeometry({notes:[{...notes[0],...change},...notes.slice(1)]},s));
 });
+
+test('real SDK sees a single five-key FLICK sweep, including the reversal, with no manual grouping',
+  sdkOnly,async()=>{
+    const {parse,Simulation}=await loadSDK();
+    const lanes=[9,6,3,6,9];
+    const chart=parse(['VERSION\t1.00.00','MUSIC\t0','DIFFICULT\t3','BPM_DEF\t175\t175\t175\t175',
+      'BPM\t0\t0\t175','TAP\t0\t96\t12\t4',...lanes.map((l,i)=>['FLK',0,112+i*16,l,3].join('\t')),
+      'TAP\t0\t192\t12\t4'].join('\n'));
+    const m=await prefill({chartText:['bpm 0 175','beat 0 4/4','tap 96 12-15',
+      ...lanes.map((l,i)=>'flick '+(112+i*16)+' '+l+'-'+(l+2)),'tap 192 12-15'].join('\n')});
+    for(const n of m.doc.notes){
+      setHand(n,'R');mark(n);n.gestureGroupId=null;
+      chooseTechnique(n,n.kind==='flick'?'sweep':'press');
+      if(n.kind==='tap')n.fingers=['R4'];
+    }
+    m.synth=createPoseSynth(m.pc,m.activeNotes,m.timeline,m.doc,'hybrid');
+    const live=new Simulation(chart,{mode:'play',playOptions:{inputRateHz:120,trackSkip:'OFF'}});
+    const {judgment,replay}=buildMuniReplay(makePlayer(chart,live),m);
+    assert.deepEqual(judgment.final.counts,[7,0,0,0]);
+    assert.ok(live.verifyReplay(replay).valid);
+  });
 
 test('one beam pulse and a one-lane wide flick differ between native and local judgments',
   sdkOnly,async()=>{
