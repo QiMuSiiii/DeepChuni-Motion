@@ -9,6 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {localPreview,previewResource,release} from '../tools/labeler-preview.mjs';
 
 const kit='/chart-kit/'+release+'/',statusPath='/api/motion-labels/preview';
+const nativeSdk=kit+'sdk/preview-01e1c70ec2c2c673/',arcade=kit+'assets/arcade-5a5d60d68c8fd54b/';
 
 test('only the pinned preview SDK and published resource paths can be requested',()=>{
   const origin='https://deepchuni.xyz';
@@ -30,6 +31,23 @@ test('only the pinned preview SDK and published resource paths can be requested'
   });
   query.set('revision','-1');
   assert.throws(()=>previewResource('/api/chart-key',query),{status:400});
+});
+
+test('the native stage player pins its dependencies without enabling unrelated kit files',()=>{
+  for(const name of ['chart.js','player.js','chunks/arbiter-Dab_KZYv.js','chunks/engine-hLlUEXjW.js',
+    'chunks/chart-diff-l4sWlA5l.js','chunks/note-model-batcher-DakegzcB.js']){
+    const path=nativeSdk+name,spec=previewResource(path);
+    assert.equal(spec.url,'https://deepchuni.xyz'+path);
+    assert.match(spec.digest,/^[a-f0-9]{64}$/);
+  }
+  assert.equal(previewResource(nativeSdk+'chunks/engine-hLlUEXjW.js').digest,
+    previewResource(kit+'sdk/chunks/engine-hLlUEXjW.js').digest);
+  for(const path of [kit+'sdk/preview-other/player.js',nativeSdk+'viewer.js',nativeSdk+'chunks/unknown.js',
+    kit+'assets/arcade-other/manifest.json',arcade+'catalog/chara.png',arcade+'hud/other.js',
+    arcade+'stages/000013/scene.json',arcade+'stages/000013/scene.mesh.json',arcade+'stages/000100/backdrop.png',
+    arcade+'stages/000010/music.audio.json',arcade+'hud/tracks.bin',arcade+'hud/../manifest.json']){
+    assert.throws(()=>previewResource(path),{status:404},path);
+  }
 });
 
 test('disabled or mismatched previews never serve modules, and failed digests never reach the browser',async()=>{
@@ -56,7 +74,8 @@ test('disabled or mismatched previews never serve modules, and failed digests ne
   assert.deepEqual(calls,[]);
   assert.deepEqual(await Promise.all([preview.version(),preview.version()]),[release,release]);
   await assert.rejects(preview.serve(sdk,query,noBytes),{status:502});
-  assert.deepEqual(calls,[statusPath,sdk]);
+  await assert.rejects(preview.serve(nativeSdk+'player.js',query,noBytes),{status:502});
+  assert.deepEqual(calls,[statusPath,sdk,nativeSdk+'player.js']);
 });
 
 // All server fetches, including version checks, are intercepted before the
@@ -75,7 +94,7 @@ async function withServer(flag,run){
     writeFileSync(stub,`
       globalThis.fetch=async input=>{
         const url=new URL(input?.url??input);
-        process.send({request:url.pathname});
+        process.send({request:url.pathname+url.search});
         if(url.pathname==='${statusPath}')return Response.json({ok:true,version:'${release}'});
         return new Response('invalid fixture');
       };
@@ -108,6 +127,8 @@ test('--offline disables all upstream requests and still serves private local ra
   const calls=await withServer('--offline',async get=>{
     assert.deepEqual(await (await get(statusPath)).json(),{ok:true,version:null});
     assert.equal((await get(kit+'sdk/chart.js')).status,503);
+    assert.equal((await get(nativeSdk+'player.js')).status,503);
+    assert.equal((await get(arcade+'hud/layout.json')).status,503);
     assert.equal((await get('/api/chart-key?id=0003_02&revision=1')).status,503);
     assert.equal((await get('/api/studio/music/3')).status,503);
     const url='/chart-kit/music/0003.mp3';
@@ -131,6 +152,26 @@ test('--offline disables all upstream requests and still serves private local ra
     assert.equal((await get('/chart-kit/music/0999.mp3')).status,404);
   });
   assert.deepEqual(calls,[]);
+});
+
+test('native HUD and stage data use the published media types and do not forward query strings',async()=>{
+  const paths=[
+    ['manifest.json','application/json'],['hud/layout.json','application/json'],['hud/playing_00.png','image/png'],
+    ['stages/000000/scene.mesh.json','application/octet-stream'],['stages/000009/deck.png','image/png'],
+    ['stages/000012/scene/small_0.png','image/png']
+  ];
+  const calls=await withServer('--no-studio-proxy',async get=>{
+    assert.equal((await get(arcade+'stages/000013/scene.json')).status,404);
+    assert.equal((await get(arcade+'music/0003.mp3')).status,404);
+    assert.equal((await get(arcade+'hud/layout.json',{headers:{Origin:'https://other.invalid'}})).status,403);
+    for(const [path,type] of paths){
+      const response=await get(arcade+path+'?ignored=local');
+      assert.equal(response.status,200,path);
+      assert.equal(response.headers.get('content-type'),type,path);
+      assert.equal(await response.text(),'invalid fixture');
+    }
+  });
+  assert.deepEqual(calls,[statusPath,...paths.map(([file])=>arcade+file)]);
 });
 
 test('with preview enabled, missing tracks never fall through to a remote fetch',async()=>{
