@@ -2,11 +2,17 @@
 
 本版用于在 4401 查看和修正手法。Full 模式为未标注谱面提供实验预填。已有工程优先，模型不会重写人工标注。650 ms 仍沿用原方案。H20 历史版本与本版分开保留。
 
-## Hybrid.4 · 站内谱面预览和手元判定
+## Hybrid.5 · 本机与站内共用 MuniPlay
+
+本机 4401 和站内标记都默认显示 HUD。点击「动作标签」旁的 HUD 可关闭，浏览器会保留偏好。粉色 AIR 动作点会在滞空中挥击，同拍并排的条共用一次动作，普通维持点继续悬停。宽 FLICK 和接抬手的拨动增大横移。全宽连续双搓可用分排宽触面完成，叠在一起的滑条在同一握法下保持接触。修改的是手元轨迹和预览，未重新训练权重，也未改变判定窗口。
+
+本机启动器从 deepchuni.xyz 读取已发布的播放器、公开谱面和音效，核对版本与模块摘要。仅请求所选曲号所需的公开数据，不上传手标或登录信息。曲目音频从本机已有缓存或环境变量 `DEEPCHUNI_MUSIC_DIR` 指向的目录按曲号读取，如 `3.mp3`。也可在设置里临时导入音频。使用 `node tools/start-v4.mjs --offline` 可关闭在线预览和 Studio 代理。
+
+## 站内谱面预览和手元判定
 
 在 [DeepChuni](https://deepchuni.xyz) 打开「工具箱 → 抽曲与谱面 → 谱面标记」，选谱后点播放。站内使用「谱面查看」同一版本的 MuniPlay 动画、配乐和击打音效，无需导入目录。在「手元」中可查看当前引擎、实时分数和连击。标记工具把手元生成的双排触点和六束 AIR 以 120 Hz 送入 MuniPlay 判定，改动手法后重新回放。普通谱面查看仍为自动演示。
 
-未收录同难度、谱面不匹配或播放器不可用时，工作台自动切到内置画面、判定和合成击打声。仅缺配乐时保留原动画和音效。两个引擎对 AIR、宽 FLICK 和长条断接的判定可能不同。判断结果不会写回手标。独立版 4401 仍使用本地播放和判定，公开包不附带曲目音频、第三方播放器或官方素材。
+未收录同难度、谱面不匹配或播放器不可用时，工作台自动切到内置画面、判定和合成击打声。仅缺配乐时保留原动画和音效。两个引擎对 AIR、宽 FLICK 和长条断接的判定可能不同。判断结果不会写回手标。公开包不附带曲目音频、第三方播放器或官方素材。
 
 ## 手法回放与诊断
 
@@ -28,7 +34,7 @@ DeepChuni 站内曲库按谱面版本显示自己和其他玩家各自标记的�
 
 ## 下载与启动
 
-1. 从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.4) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-full.zip)** 并完整解压到新目录。程序和四个分包的数据都在 `DeepChuni-V4-R1-Hybrid/` 下。只下载 GitHub 自动生成的 Source code 会缺少发布数据。
+1. 从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.5) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-full.zip)** 并完整解压到新目录。程序和四个分包的数据都在 `DeepChuni-V4-R1-Hybrid/` 下。只下载 GitHub 自动生成的 Source code 会缺少发布数据。
 2. 安装 [Node.js 22 或更新版本](https://nodejs.org/)。Windows 双击 `Start-Labeler.cmd`，其他系统在解压后的项目目录运行 `node tools/start-v4.mjs`。只浏览和编辑无需安装 npm 依赖、Python、PyTorch 或显卡驱动。
 3. 保留启动窗口，在 Chrome 或 Edge 打开终端显示的地址。Windows 默认自动打开浏览器。如 [4401 端口](http://127.0.0.1:4401/) 已被占用，启动器会换到其他空闲端口。示例链接中的端口也要相应修改。
 4. 打开 [Calamity Fortune MASTER](http://127.0.0.1:4401/?chart=504-3) 查看模型预填，再从曲库里选择一张人工工程对照。进入标注器后切到「3D 动画」，选中逐音列表中的音符，看对应的手别、动作和指号。点「保存」或按 `Ctrl+S` 写入 `output/labels/`。确认保存后按终端里的 `Ctrl+C` 关闭服务。
@@ -52,8 +58,8 @@ DeepChuni 站内曲库按谱面版本显示自己和其他玩家各自标记的�
 | --- | --- | --- |
 | `-charts.zip` | 3,625 张纯谱面，配合源码内置 17 张，共 3,642 张 | `output/v4_charts/` |
 | `-prefill.zip` | 3,639 张 Full 预填，3,637,301 个动作节点 | `output/v4_library/` |
-| [`-annotations.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-annotations.zip) | 三份作者原始标注、训练输入、分折与对照数据 | `output/v4_examples/`、`output/v4_r1_hybrid/` 和 `output/v4_r1/` |
-| [`-weights.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-weights.zip) | 本轮最终权重、训练指标和数据清单 | `output/v4_r1_hybrid/` |
+| [`-annotations.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-annotations.zip) | 三份作者原始标注、训练输入、分折与对照数据 | `output/v4_examples/`、`output/v4_r1_hybrid/` 和 `output/v4_r1/` |
+| [`-weights.zip`](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-weights.zip) | 本轮最终权重、训练指标和数据清单 | `output/v4_r1_hybrid/` |
 | `SHA256SUMS.txt` | 同版 ZIP 的 SHA-256 校验值 | 下载目录 |
 
 校验时，在 Windows 下载目录运行 `Get-FileHash .\DeepChuni-V4-R1-Hybrid-full.zip -Algorithm SHA256`，将结果与发布页 `SHA256SUMS.txt` 中同名文件的值比对。四个分包不会直接解压到标注目录。所有包均不含音乐、官方美术、第三方聊天内容和登录信息。
@@ -69,7 +75,7 @@ node tools/labeler-server.mjs --no-studio-proxy
 
 - **打开后只有 17 张谱面**　检查是否误开了根目录的 H20 `index.html`，或只下载了源代码。确认 V4 的 `output/v4_charts/index.json` 与 `output/v4_library/index.json` 都在项目目录内。
 - **看不到 V4 预填**　选择 Full 模式和一张没有存档的谱面。三份人工工程不在 3,639 份模型预填里。若要比较旧存档与模型，另开一份完整解压的目录，保留原存档。
-- **没有声音或官方背景**　整合包使用本地谱面预览。可在设置里导入有使用权的音频文件。
+- **没有声音或官方背景**　本机没有歌曲文件时只播放击打音效。先检查「手元」显示的判定引擎，再确认曲号文件或在设置中选择有权使用的音频。
 
 ## 三份公开标注
 

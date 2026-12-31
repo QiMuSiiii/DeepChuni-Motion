@@ -4,19 +4,19 @@
 
 ## 使用 V4 标注器
 
-1. 安装 [Node.js 22 或更新版本](https://nodejs.org/)，从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.4) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-full.zip)**，解压到新目录。整合包已含程序、谱面、预填、人工标注、权重及实验数据，无需另下分包。GitHub 自动生成的 Source code 只含源码与内置示例。
+1. 安装 [Node.js 22 或更新版本](https://nodejs.org/)，从 [V4-R1 Hybrid 发布页](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/tag/v4-r1-hybrid.5) 下载 **[DeepChuni-V4-R1-Hybrid-full.zip](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-full.zip)**，解压到新目录。整合包已含程序、谱面、预填、人工标注、权重及实验数据，无需另下分包。GitHub 自动生成的 Source code 只含源码与内置示例。
 2. Windows 双击 `Start-Labeler.cmd`。其他系统在解压后的 `DeepChuni-V4-R1-Hybrid` 文件夹中运行 `node tools/start-v4.mjs`。保留启动窗口，在 Chrome 或 Edge 打开终端显示的网址。默认地址为 [127.0.0.1:4401](http://127.0.0.1:4401/)，端口占用时会另选空闲端口。浏览和标注无需 Python、GPU、Colab 或安装 npm 依赖。
 3. 在「曲库」里打开 [Calamity Fortune · MAS](http://127.0.0.1:4401/?chart=504-3)，看到「V4-R1」就能开始修改。首次启动还会导入 B.B.K.K.B.K.K. EXP、Solstånd MAS、Air MAS 三份原始工程，已有同谱存档会跳过。打开已存工程时优先使用其标注。
 
 ### 标一段谱面
 
-- **看清动作**　选择「3D 动画」，按放大按钮扩大谱面。点「逐音动作」中的一项定位，切到「手元」看两排触板、左右手与手指。需要音频时，在设置里导入有使用权的本地文件。
-- **连续校对**　预填正确就按 `Enter` 核验并继续。要改时直接点左右手对应的「并指」「掌击」「滑扫」「食指」或「搓键」。打开「改后跳转」可在单选改标后自动前进。`N` 跳到下个未核验，`E` 跳到下个诊断提示。
+- **看清动作**　选择「3D 动画」，按放大按钮扩大谱面。点「逐音动作」中的一项定位，切到「手元」看两排触板、左右手与手指。联网时会加载 DeepChuni 站内的 MuniPlay 动画、音效和判定，HUD 默认显示。配乐取自本机原有缓存、`DEEPCHUNI_MUSIC_DIR` 指向的曲号文件夹或手动导入的本地文件。完全离线运行可用 `node tools/start-v4.mjs --offline`。
+- **连续校对**　预填正确就按 `Enter` 核验并继续。要改时直接点左右手对应的「并指」「掌击」「滑扫」「拇指」「食指」「无名指」或「搓键」。打开「改后跳转」可在单选改标后自动前进。`N` 跳到下个未核验，`E` 跳到下个诊断提示。
 - **批量处理**　框选连续 TAP 后点「左起交替」或「右起交替」。同拍多键按一掌分配，长条与 FLICK 保留分工。连续滑过的短键可选中后一次应用同手滑扫。`Ctrl+Z` 撤销整批。
 - **手机与平板**　点音符选择，拖动翻谱。点「多选」后可逐个增减或拖框，点小节号选中整节。用「精调」改指号或接力，点「核验本节」确认整节。触屏界面可在支持此标注器的网页使用。本机启动器只监听回环地址，手机上的 127.0.0.1 指向手机本身。
 - **保留成果**　点「保存」或按 `Ctrl+S`，本机工程写入 `output/labels/`。备份或换机请导出工程 JSON。启动器不会自动公开你新增的标注。
 
-[V4 下载、移动编辑与常见问题](V4-RELEASE.md) · [授权人工标注分包](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-annotations.zip) · [模型权重分包](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.4/DeepChuni-V4-R1-Hybrid-weights.zip) · [训练和验证结果](training/README.md)
+[V4 下载、移动编辑与常见问题](V4-RELEASE.md) · [授权人工标注分包](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-annotations.zip) · [模型权重分包](https://github.com/QiMuSiiii/DeepChuni-Motion/releases/download/v4-r1-hybrid.5/DeepChuni-V4-R1-Hybrid-weights.zip) · [训练和验证结果](training/README.md)
 
 ## 历史 H20 动作浏览器
 

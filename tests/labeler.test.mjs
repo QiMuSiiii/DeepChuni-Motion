@@ -2071,14 +2071,19 @@ test('Air 317-3 final TAP #1471 launches UP AIR #1472 after the playback endpoin
   }
 });
 
-test('terminal AIR-HOLD gets its ACTION on a real curtain transition during release',async()=>{
+test('terminal AIR-HOLD actively strokes through the curtain at the node before release',async()=>{
   const m=await prefill({chartText:'bpm 0 150\nbeat 0 4/4\ntap 192 4-5\n  airhold -> 384'});
   for(const n of m.doc.notes)n.verified=true;
   for(const mode of ['hybrid','annotations_only']){
     const t=synth(m,mode),j=createJudgment(m.pc,t,m.doc),action=j.events.at(-1);
     assert.equal(j.final.score,1010000);
     assert.equal(action.variant,'action');
-    assert.ok(action.q>atFrame(action.ms)&&action.offsetMs<=windows.action[0][1]);
+    assert.ok(Math.abs(action.q-atFrame(action.ms))<=2);
+    assert.ok(action.enterMask||action.leaveMask||action.beamDir);
+    const hand=m.doc.notes.at(-1).hand;
+    const peak=t.evalPoseAt(action.ms-4*dt)[hand],stable=t.evalPoseAt(action.ms-16*dt)[hand];
+    assert.ok(peak.airStrike&&peak.irMask&&!peak.contact);
+    assert.ok(peak.palmHeightCm-stable.palmHeightCm>4);
     checkTail(m,t,action.ms);
   }
 });

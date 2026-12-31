@@ -1,6 +1,7 @@
 import {runInNewContext} from 'node:vm';
 import {openHybridLibrary,protectSaved} from './labeler-hybrid.mjs';
 import {openOfflineCharts} from './offline-charts.mjs';
+import {localPreview} from './labeler-preview.mjs';
 import {embeddedAssetSlice,extractStudioModulesFromHtml,extractEmbeddedAssetFromHtml,studioModules,requiredStudioModules} from '../labeler/core/lxns-extract.mjs';
 import {Readable} from 'node:stream';
 import {extractStudioCatalogFromHtml,mergeCatalog} from '../labeler/core/catalog-filter.mjs';
@@ -102,9 +103,10 @@ function options(){
   const args=process.argv.slice(2),opt={port:process.env.LABELER_PORT??4401,
     'studio-origin':'http://127.0.0.1:4399',
     'lxns-cdn-origin':process.env.LXNS_CDN_ORIGIN??'https://assets2.lxns.net'};
-  let enabled=true;
+  let enabled=true,preview=true;
   for(let i=0;i<args.length;i++){
     if(args[i]==='--no-studio-proxy'){enabled=false;continue}
+    if(args[i]==='--offline'){preview=false;enabled=false;continue}
     const m=/^--(port|out-dir|studio-origin|lxns-cache-dir|lxns-cdn-origin)(?:=(.*))?$/.exec(args[i]);
     if(!m)fail('未知参数 '+args[i]);
     const value=m[2]??args[++i];
@@ -131,7 +133,7 @@ function options(){
   }
   fs.mkdirSync(outDir,{recursive:true});guard(fs.realpathSync(outDir));
   fs.mkdirSync(cacheDir,{recursive:true});guard(fs.realpathSync(cacheDir));
-  return {port,outDir,cacheDir,origin:origin.origin,cdnOrigin:cdn.origin,enabled};
+  return {port,outDir,cacheDir,origin:origin.origin,cdnOrigin:cdn.origin,enabled,preview};
 }
 async function body(req,max=64*1024*1024,allowText=false){
   const parts=[];let bytes=0;
@@ -143,7 +145,15 @@ async function body(req,max=64*1024*1024,allowText=false){
   if(allowText&&!text.trimStart().startsWith('{'))return {chartText:text};
   return text?JSON.parse(text):null;
 }
-function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
+function start({port,outDir,cacheDir,origin,cdnOrigin,enabled,preview}){
+  const kit=localPreview({enabled:preview});
+  const musicDir=process.env.DEEPCHUNI_MUSIC_DIR&&path.resolve(process.env.DEEPCHUNI_MUSIC_DIR);
+  function track(id){
+    const local=cached(cdnRel('music',id));
+    if(local||!musicDir)return local;
+    const pathName=path.join(musicDir,id+'.mp3');
+    return fs.lstatSync(pathName,{throwIfNoEntry:false})?.isFile()?fs.readFileSync(pathName):null;
+  }
   const offline=outDir===path.resolve(root,'output/labels')?openOfflineCharts(path.join(root,'output/v4_charts')):null;
   const library=outDir===path.resolve(root,'output/labels')&&process.env.LABELER_DISABLE_HYBRID!=='1'?
     openHybridLibrary(path.join(root,'output/v4_library')):null;
@@ -298,7 +308,7 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
     res.setHeader('Accept-Ranges','bytes');
     res.setHeader('Content-Type',type);
     res.setHeader('X-LXNS-Source',source);
-    res.setHeader('Cache-Control','public, max-age=86400');
+    res.setHeader('Cache-Control',source==='local'?'private, no-store':'public, max-age=86400');
     if(range){
       const m=/^bytes=(\d*)-(\d*)$/.exec(range);
       if(!m)fail('无效 Range',416);
@@ -420,6 +430,24 @@ function start({port,outDir,cacheDir,origin,cdnOrigin,enabled}){
       const p=decodeURIComponent(req.url.split('?')[0]);
       if(p.includes('..')||/[\\:\0%]/.test(p)||!p.startsWith('/'))fail('非法路径',403);
       const query=new URL(req.url,'http://'+host).searchParams,only=query.get('verifiedOnly')==='1';
+      const jacket=/^\/jacket\/(\d{1,4})$/.exec(p);
+      if(get&&jacket){
+        const image=cached(cdnRel('jacket',+jacket[1]));
+        if(!image)return send('','image/png',204);
+        return sendMedia(req,res,image,'image/png','local');
+      }
+      if(p==='/api/motion-labels/preview'||p.startsWith('/chart-kit/')||p==='/api/chart-key'){
+        if(req.headers['sec-fetch-site']==='cross-site')fail('仅限本机同源请求',403);
+        const music=/^\/chart-kit\/music\/(\d{4})\.mp3$/.exec(p);
+        if(!get&&!(music&&method==='HEAD'))fail('不支持此操作',405);
+        if(p==='/api/motion-labels/preview')return send({ok:true,version:await kit.version()});
+        if(music){
+          const bytes=track(+music[1]);
+          if(!bytes)fail('本机没有该曲音频',404);
+          return sendMedia(req,res,bytes,'audio/mpeg','local');
+        }
+        return await kit.serve(p,query,res);
+      }
       if(p.startsWith(prefix)&&(get||method==='HEAD')){
         if(req.headers['sec-fetch-site']==='cross-site')fail('仅限本机同源请求',403);
         const route=p.slice(prefix.length);

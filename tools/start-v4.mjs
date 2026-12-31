@@ -1,4 +1,4 @@
-// Launch the local release without asking for remote assets or GPU access.
+// Standalone editor. The optional preview only reads the public DeepChuni kit.
 import {existsSync} from 'node:fs';
 import {spawn,spawnSync,fork} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -14,7 +14,8 @@ const port=await new Promise((resolve,reject)=>{
   probe.once('error',e=>e.code==='EADDRINUSE'?resolve(0):reject(e));
   probe.listen(4401,'127.0.0.1',()=>probe.close(()=>resolve(4401)));
 });
-const child=fork('tools/labeler-server.mjs',['--port',String(port),'--no-studio-proxy'],{windowsHide:true});
+const mode=process.argv.includes('--offline')?'--offline':'--no-studio-proxy';
+const child=fork('tools/labeler-server.mjs',['--port',String(port),mode],{windowsHide:true});
 child.once('message',({port})=>{
   const address='http://127.0.0.1:'+port+'/';
   console.log('请保留此窗口。按 Ctrl+C 关闭本地标注器。');
