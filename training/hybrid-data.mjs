@@ -7,7 +7,8 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {trainKeys,geometry,stress,dir as retired} from './prepare.mjs';
 import {verify,loadCatalog} from '../tools/labeler-server.mjs';
-import {airborne,verified} from '../labeler/core/schema.mjs';
+import {playbackDocument} from '../labeler/ui/site.mjs';
+import {airborne,verified,exportJSONL,importJSONL,validateLabelDocument} from '../labeler/core/schema.mjs';
 import {prefill,loadLabelDocument} from '../labeler/core/prefill.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
 import {createJudgment} from '../labeler/core/judgment.mjs';
@@ -31,8 +32,9 @@ export function approvedAt(key){
 }
 export function labelState(n){
   if(n.ambiguous)return 'skip';
-  if(verified(n))return 'edit';
-  return n.source==='solver_prefill'?'keep':'skip';
+  // Review status is independent of the decision to reuse a solver stroke.
+  if(n.source==='solver_prefill')return 'keep';
+  return verified(n)?'edit':'skip';
 }
 export function inventory(){
   return Object.fromEntries(fs.readdirSync('output/labels').filter(p=>p.endsWith('.label.json')).map(p=>{
@@ -59,8 +61,19 @@ export async function teacher(key){
   const ctx=await prefill({...raw.chart,...input},'full');
   const base=structuredClone(ctx.doc);
   loadLabelDocument(ctx,raw);
-  const synth=createPoseSynth(ctx.pc,ctx.activeNotes,ctx.timeline,ctx.doc,'hybrid');
+  const synth=createPoseSynth(ctx.pc,ctx.activeNotes,ctx.timeline,playbackDocument(ctx.doc),'hybrid');
   return {ctx,base,synth};
+}
+// The full motion reference stays offline, separate from the three
+// classification targets. It must never be fed to a model or prefill.
+export function motionReference(doc,base,parsed,timeline){
+  assert(doc.notes.every(verified),'Motion reference requires complete review');
+  assert.equal(doc.chart.chartKey,base.chart.chartKey);
+  validateLabelDocument(doc,parsed);
+  const jsonl=exportJSONL(doc,timeline);
+  const restored=importJSONL(jsonl,base);
+  assert(restored.notes.every(verified));
+  return {jsonl,playback:playbackDocument(restored)};
 }
 function capture(synth){
   const frames=[];
@@ -80,6 +93,15 @@ export async function prepare(){
     const {ctx,base,synth}=await teacher(key),{doc,parsed}=ctx;
     const normalized=read(retired+'gold/'+key+'.gold.json');
     const frames=capture(synth),states=doc.notes.map(labelState);
+    // teacher() checked the immutable whole-chart approval. Preserve
+    // accepted KEEP gestures on a copy without changing the source.
+    if(!states.includes('skip')){
+      const approved={...doc,notes:doc.notes.map(n=>({...n,verified:true}))};
+      const {playback,jsonl}=motionReference(approved,base,ctx.parsed,synth);
+      const restored=createPoseSynth(ctx.pc,ctx.activeNotes,ctx.timeline,playback,'hybrid');
+      assert.deepEqual(capture(restored),frames,'Motion changed on round trip: '+key);
+      fs.writeFileSync(dir+key+'.motion.jsonl',jsonl);
+    }
     const y=doc.notes.map((n,i)=>{
       const g=normalized.notes[i];assert.equal(n.noteId,g.noteId);
       if(states[i]==='skip')return null;
