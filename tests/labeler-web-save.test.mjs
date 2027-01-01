@@ -23,7 +23,7 @@ test('a complete imported draft retains unreviewed siblings without uploading or
  let own=[...all.values()];
  const globals={location:{pathname:'/motion/index.html'},window:win,parent:win,setInterval(){},
   document:{body:{classList:{add(){}}},querySelectorAll:()=>[],addEventListener(){},
-   getElementById:id=>elements[id]??={querySelector:()=>({}),replaceChildren(...nodes){this.children=nodes}},
+   getElementById:id=>elements[id]??={closest:()=>({}),querySelector:()=>({}),replaceChildren(...nodes){this.children=nodes}},
    createElement:()=>({dataset:{},setAttribute(){}})},
   fetch:async(path,init)=>{
    if(init.method==='PUT'){

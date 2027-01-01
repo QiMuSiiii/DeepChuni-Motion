@@ -4,7 +4,7 @@ import {prefill} from '../labeler/core/prefill.mjs';
 import {mark,setHand} from '../labeler/core/note-edits.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
 import {createSensorStream} from '../labeler/core/arcade-sensors.mjs';
-import {publishedReference,partition,playbackDocument} from '../labeler/ui/site.mjs';
+import {publishedReference,partition,playbackDocument,restoreDraft} from '../labeler/ui/site.mjs';
 
 const chartText='bpm 0 150\nbeat 0 4/4\ntap 96 0-3\n  air up\ntap 240 10-13\ntap 480 4-7';
 const starts=[0,1600,3200];
@@ -42,13 +42,55 @@ test('hybrid preview preserves the author’s motion but exports no private comm
   }
 });
 
+test('reviewing unchanged solver notes preserves every hybrid contact for owners and viewers',async()=>{
+  const {m,doc}=await fixture();
+  const before=structuredClone(doc);
+  for(const n of doc.notes)n.verified=true;
+  const rows=[...partition(doc,starts).values()];
+  const owner=structuredClone(m.doc),accepted=restoreDraft(owner,rows,m.parsed);
+  const viewer=publishedReference(m.doc,rows,[],m.parsed);
+  assert.equal(accepted.size,0,'the completed draft has no unreviewed prefills');
+  const local=playbackDocument(owner,null,accepted);
+  const shared=playbackDocument(viewer.doc,viewer.originals);
+  for(const playback of [local,shared]){
+    assert.equal(playback.notes[0].verified,true,'an authored action retains its priority');
+    assert.equal(playback.notes[2].source,'solver_prefill');
+    assert.equal(playback.notes[2].verified,false,'only the playback copy leaves the solver in control');
+  }
+  assert.equal(owner.stats.verifiedCount,owner.notes.length);
+  assert.deepEqual([...partition(owner,starts).values()],rows,'all approval flags remain saved');
+  assert.equal(viewer.doc.stats.verifiedCount,0);
+  assert.equal(partition(viewer.doc,starts,viewer).size,0);
+  const trace=d=>{
+    const stream=createSensorStream(createPoseSynth(m.pc,m.activeNotes,m.timeline,d,'hybrid'));
+    return Array.from({length:stream.maxFrame+1},(_,k)=>{
+      const {padMask,irMask,pressedMask}=stream.frame(k);
+      return [padMask,irMask,pressedMask];
+    });
+  };
+  const reference=trace(before);
+  assert.deepEqual(trace(local),reference);
+  assert.deepEqual(trace(shared),reference);
+});
+
+test('reviewed model proposals stay active and ordinary projects keep the zero-copy path',async()=>{
+  const {doc}=await fixture();
+  assert.equal(playbackDocument(doc),doc);
+  Object.assign(doc.notes[2],{source:'model_prefill',verified:true});
+  doc.notes[3].verified=true;
+  const playback=playbackDocument(doc);
+  assert.equal(playback.notes[2].verified,true);
+  assert.equal(playback.notes[3].verified,false);
+  assert.equal(doc.notes[3].verified,true);
+});
+
 test('one personal edit to a published measure remains sparse, with personal rows restored first in priority',async t=>{
   const {m,rows}=await fixture(),writes=[],notices=[];
   const win={addEventListener(){}},elements={};
   let mine=[],shared=rows;
   const env={location:{pathname:'/motion/index.html'},window:win,parent:win,setInterval(){},
     document:{body:{classList:{add(){}}},querySelectorAll:()=>[],addEventListener(){},
-      getElementById:id=>elements[id]??={querySelector:()=>({}),replaceChildren(...items){this.children=items}},
+      getElementById:id=>elements[id]??={closest:()=>({}),querySelector:()=>({}),replaceChildren(...items){this.children=items}},
       createElement:()=>({dataset:{},setAttribute(){}})},
     fetch:async(path,opts)=>{
       if(opts.method==='PUT'){
