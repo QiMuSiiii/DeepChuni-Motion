@@ -13,6 +13,7 @@ import {gunzipSync} from 'node:zlib';
 import {createHash,randomUUID} from 'node:crypto';
 import {parseChart,solve} from '../labeler/core/prefill.mjs';
 import {validateLabelDocument,exportJSONL,statistics,sections} from '../labeler/core/schema.mjs';
+import {playbackDocument} from '../labeler/ui/site.mjs';
 import {createPoseSynth} from '../labeler/core/pose-synth.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -92,7 +93,7 @@ async function training(doc,key,verifiedOnly){
     cache.clear();
     cache.set(id,solve(input,parsed,doc.prefill.mode).timeline);
   }
-  const synth=createPoseSynth(parsed.pc,parsed.activeNotes,cache.get(id),doc);
+  const synth=createPoseSynth(parsed.pc,parsed.activeNotes,cache.get(id),playbackDocument(doc));
   const text=exportJSONL(doc,synth,{verifiedOnly});
   const s=doc.stats;
   return {text,lines:text.split('\n').length-1,totalNotes:s.totalNotes,verifiedNotes:s.verifiedCount,
